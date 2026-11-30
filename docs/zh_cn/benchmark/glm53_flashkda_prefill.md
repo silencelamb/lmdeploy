@@ -2,6 +2,8 @@
 
 此分支将历史执行分支中 `7b28f6db` 的 FlashKDA 适配移到上游 `3d6f0bbf`。可独立启用；默认仍使用 FLA。适配器用于 SM90 的 indexed prefill、BF16 查询、128 维 head、有下界的 gate，以及支持的 FP32/BF16 递归状态布局。模型从 mixed QKV 直接取带步长的视图，将输入状态读出后再导出末态和中间 checkpoint。终点快照取该请求的末态，内部快照要求 64-token tile 对齐。
 
+完整记录包含普通状态与 indexed 状态的对照、原三组计时、FP64 参考实验，以及 45 层 × 8 个 chunk 的误差矩阵。[详细实验记录（英文）](../../en/benchmark/glm53_flashkda_prefill.md)
+
 ## 启用与验证
 
 使用 `--build-arg CUDA_VERSION=cu130` 构建的生产和开发镜像分别安装两个独立的 wheel。默认走原 indexed FLA。下表适用于 H200 上满足条件的 compact indexed prefill，环境变量在启动 worker 前设置。
