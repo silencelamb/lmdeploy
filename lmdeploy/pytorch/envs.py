@@ -266,6 +266,10 @@ with set_envs():
 
     store_prefill_checkpoint_interval = env_to_int('LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL', 0)
 
+    # Hybrid-engine latency control: bound prefill service while decode is runnable.
+    interleaved_prefill_tokens = env_to_int('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS', 0)
+    dp_prefill_period = env_to_int('LMDEPLOY_DP_PREFILL_PERIOD', 0)
+
     # opt-ttft
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})
     opt_ttft_short_turns = max(1, env_to_int('LMDEPLOY_PT_TTFT_SHORT_TURNS', 3))
