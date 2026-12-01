@@ -1,6 +1,8 @@
-# Five incremental AgentX optimizations for GLM-5.3-Flash on 8×H200
+# GLM-5.3-Flash AgentX and GSM8K on 8×H200
 
-The final stack passed at **C110** with **2,101.24 decode tok/s, 2.3647 completed requests/s and 1.4076 good requests/s**. C120 reached 2,289.28 tok/s and missed the 25 ms median TPOT gate at 25.29 ms. Among its measured windows, C100 delivered the highest request-level goodput, **1.4766 good requests/s**.
+The five-PR stack passed at **C110** with **2,101.24 decode tok/s, 2.3647 completed requests/s and 1.4076 good requests/s**. C120 reached 2,289.28 tok/s and missed the 25 ms median TPOT gate at 25.29 ms. Among its measured windows, C100 delivered the highest request-level goodput, **1.4766 good requests/s**.
+
+[Follow-up: nine-PR serving results and GSM8K](#nine-pr-stack-with-two-sparse-mla-backends)
 
 ## Tested revisions
 
@@ -94,3 +96,72 @@ The original period-2 run had seven fewer correct answers than period 4. On 51 q
 Replaying those 51 selected questions serially on a fixed rank after the C32 runs still gave 22 differing verdicts. Starting both services with an empty store and using that same rank and serial request order from the start gave identical full output text on 51/51. The serving runs show sensitivity to execution and cache history. They did not establish a consistent accuracy loss for period 2.
 
 [Per-PR scores, follow-up counts, truncation audit and paired statistics](../../../benchmark/glm53_mega_moe/results/glm53_five_prs_gsm8k.json)
+
+<!-- glm53-nine-pr-agentx -->
+## Nine-PR stack with two sparse MLA backends
+
+At C120, bounded FlashMLA measured **2,309.78 output tok/s**, 2.5957 completed req/s and 1.2359 good req/s. Its unrounded median TPOT was **25.0166 ms** against the strict 25 ms gate. FlashInfer FA3 delivered 2,049.59 tok/s initially and 2,192.76 tok/s with the earlier Triton cache. Their median TPOTs were 31.83 and 27.09 ms, respectively.
+
+Starting from the five current PR heads and period-four prefill admission, we merged four Hopper decode changes in the order below. The expert backend is DeepGEMM MegaMoE. Both attention choices used the same nine-PR source, cu130 runtime image, BF16 KV cache, native MTP3 and the same locally staged FlashInfer 0.7.4 dependency.
+
+The five starting heads were #5186 `0647531c`, #5211 `3fdb16bb`, #5212 `a0784181`, #5216 `99add054`, #5187 `b45dad94`. The full component SHAs and integrated tree hash are in the data file below.
+
+| Added PR | Change on eligible steps | Tested head |
+|---|---|---|
+| [#5221](https://github.com/InternLM/lmdeploy/pull/5221) | One packed BF16 projection of KDA beta and gate inputs for 1–32 local SM90 decode rows | [`4a5b25b8`](https://github.com/InternLM/lmdeploy/commit/4a5b25b8d355c63cad478c50cdefaaf716231558) |
+| [#5222](https://github.com/InternLM/lmdeploy/pull/5222) | One shared causal index when all closed KPool groups fit across the DP step | [`3a4bb2d7`](https://github.com/InternLM/lmdeploy/commit/3a4bb2d7450a1f758ea7ebbf266828b2b079caa8) |
+| [#5223](https://github.com/InternLM/lmdeploy/pull/5223) | Map sparse indices and compute a per-row live upper bound in FlashMLA | [`24d38205`](https://github.com/InternLM/lmdeploy/commit/24d38205bc842b9f47ecca9612b9d8572fe00b6c) |
+| [#5224](https://github.com/InternLM/lmdeploy/pull/5224) | Select FlashInfer FA3 sparse MLA for supported Hopper BF16 decode and clamp its planned work on replay | [`8289676d`](https://github.com/InternLM/lmdeploy/commit/8289676d326d78b56fbd1a4bd078a9f9e0f539d8) |
+
+The nine-PR source includes all four changes. `LMDEPLOY_SPARSE_MLA_BACKEND=flashmla` selects the #5223 path. Setting it to `flashinfer` selects #5224 for eligible decode calls, with FlashMLA available for fallback. These are alternative executions of the same attention layer. The independent single-request kernel timings in the component PRs measure a different workload.
+
+### AgentX at C120 and above
+
+| Configuration | C | Decode tok/s | Requests/s | Good req/s | TTFT P50 / P95 (ms) | TPOT P50 / P95 (ms) | Median gate |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Previous five PRs | 120 | 2,289.28 | 2.5875 | 1.1783 | 760.3 / 3,525.3 | 25.29 / 40.92 | Miss |
+| Nine PRs, FlashMLA | 120 | 2,309.78 | 2.5957 | 1.2359 | 760.4 / 3,427.5 | 25.02 / 41.20 | Miss |
+| Nine PRs, FlashInfer FA3 | 120 | 2,049.59 | 2.3636 | 0.5408 | 887.8 / 4,063.6 | 31.83 / 50.97 | Miss |
+| Nine PRs, FlashInfer FA3, reused compile cache | 120 | 2,192.76 | 2.5071 | 0.9239 | 793.5 / 3,747.8 | 27.09 / 42.60 | Miss |
+
+Every row is an independent 1,800 s window with the Weka 256K trace, seed 20260707, DP8/EP8/TP1, MTP3, prefill limit 8192, 4096 busy prefill tokens, admission period 4, RDMA Mooncake and 3,071,936 usable GPU KV tokens per rank. The control row is the previously published five-PR C120 window. The new sweep starts at C120 and increases by 10 while both unrounded medians meet TTFT < 3000 ms and TPOT < 25 ms. Goodput counts individual requests meeting both per-request thresholds.
+
+- With FlashMLA, C120 decode throughput changed +0.90%, requests/s +0.32%, and goodput +4.89% relative to the five-PR C120 run. C120 missed the TPOT gate.
+- With FlashInfer FA3, C120 decode throughput changed -10.47%, requests/s -8.65%, and goodput -54.11% relative to the five-PR C120 run. C120 missed the TPOT gate.
+- With FlashInfer FA3, reused compile cache, C120 decode throughput changed -4.22%, requests/s -3.11%, and goodput -21.59% relative to the five-PR C120 run. C120 missed the TPOT gate.
+
+In the FlashMLA C120 window, 103 of 4,776 completed turns (2.16%) started with at most 2,051 prompt tokens. The KPool shortcut also requires the whole decode group's longest KV to fit. This prompt-length count is an upper bound on the number of potentially eligible turns. The FlashMLA C120 window contained 1 empty scored response.
+
+The additional FlashInfer C120 run started with **2,280** compiled packing variants from the first run. Its service, router, model and Mooncake store were restarted. Relative to the first FlashInfer C120 window, decode throughput changed +6.99%, RPS +6.07% and goodput +70.85%. The same closed-loop seed can still realize different page-table widths.
+
+### Sparse index JIT specialization
+
+The compile cache was separate for each backend. The first C120 run had the previous five-PR Triton cache and the normal QA warmup. Its new sparse-index kernels could still compile during profiling. For each C120 arm, we counted cache entries by cubin creation time (file modification time within the AIPerf scoring interval) and inspected the table-column bounds in their Triton IR. Each count is a distinct on-disk specialization shared across ranks. The count alone does not quantify JIT wall time.
+
+| C120 backend | Kernel | Entries captured at the end of the window | New entries during scoring | Distinct table widths recovered from new IR |
+|---|---|---:|---:|---:|
+| FlashMLA | `_map_sparse_prefix` | 3 | 0 | — |
+| FlashInfer FA3 | `_pack_sparse_slots` | 2,280 | 2,185 | 2185 |
+| FlashInfer FA3, reused compile cache | `_pack_sparse_slots` | 2,735 | 442 | 442 |
+
+In #5224, `_pack_sparse_slots` takes `table_width: tl.constexpr`. In #5223, `_map_sparse_prefix` takes the page count as a runtime argument. AgentX encounters many page-table widths as requests advance through long contexts, while the single-request microbenchmark samples a small set of shapes.
+
+### GSM8K on the nine-PR source
+
+Full test set, five training demonstrations, greedy decoding, seed 42, `/v1/completions`, C32 and a maximum of 1,024 generated tokens per question. Numeric exact match uses the last parsable `####` marker. Each new backend was evaluated on a fresh service and store.
+
+| Configuration | Correct / 1,319 | Accuracy | Missing answer | Outputs at limit | HTTP errors |
+|---|---:|---:|---:|---:|---:|
+| Previous five PRs, period 4 | 1,220 / 1,319 | 92.49% | 0 | 0 | 0 |
+| Nine PRs, FlashMLA | 1,212 / 1,319 | 91.89% | 0 | 0 | 0 |
+| Nine PRs, FlashInfer FA3 | 1,209 / 1,319 | 91.66% | 1 | 1 | 0 |
+
+The largest realized prompt plus completion among both GSM8K runs was 1,543 tokens. The AgentX trace includes much longer histories. These workloads therefore exercise the short-context eligibility condition at different rates.
+
+Scores are single whole-model runs. Changes in the group of questions answered correctly can be larger than changes in the total score.
+
+- FlashMLA changed 13 answers from wrong to correct and 21 from correct to wrong relative to the five-PR run (-0.61 percentage points).
+- FlashInfer FA3 changed 23 answers from wrong to correct and 34 from correct to wrong relative to the five-PR run (-0.83 percentage points).
+
+[Nine-PR per-window measurements, configuration and score evidence](../../../benchmark/glm53_mega_moe/results/glm53_h200_nine_prs.json)
+<!-- /glm53-nine-pr-agentx -->
