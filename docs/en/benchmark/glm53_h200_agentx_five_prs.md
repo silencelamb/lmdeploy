@@ -59,4 +59,38 @@ Each point is a separate 1,800 s Weka 256K AgentX profiling window (seed 2026070
 
 A request counts toward goodput when TTFT is at most 3 s and average per-user generation speed is at least 40 tok/s. A concurrency level passes when its unrounded TTFT P50 is below 3,000 ms and its TPOT P50 is below 25 ms. The number of completed turns and cache-hit lengths can change between closed-loop windows. The observed percentages come from one formal window per configuration.
 
-[Per-window counters, latencies and source commits](../../../benchmark/glm53_mega_moe/results/glm53_h200_agentx_five_prs.json) · [GSM8K scores for individual PR heads](../../../benchmark/glm53_mega_moe/results/glm53_five_prs_gsm8k.json)
+[Per-window counters, latencies and source commits](../../../benchmark/glm53_mega_moe/results/glm53_h200_agentx_five_prs.json)
+
+## Full-set GSM8K accuracy and repeatability
+
+With all five PRs enabled and DP admission period 4, GLM-5.3-Flash FP8 scored **1,220/1,319 (92.49%)**. The historical QA image (`3437245cf520`) scored **91.74% / 91.58%** on the exact same model checkpoint (mean **91.66%**). The full stack ran once. Its observed difference from that mean is +0.83 percentage points. Both per-baseline paired 95% intervals include zero.
+
+Each percentage below is one full run on the same 1,319 test questions. A slash separates independent cold starts. The original standalone PR suite and the later repeatability blocks are labeled separately.
+
+| GLM-5.3-Flash FP8 configuration | Original standalone PR run | Follow-up runs, in block order |
+|---|---:|---|
+| Historical QA image, same weights | — | 91.74% / 91.58% |
+| [#5186](https://github.com/InternLM/lmdeploy/pull/5186) MegaMoE | 92.27% | — |
+| [#5211](https://github.com/InternLM/lmdeploy/pull/5211) 16K checkpoint | 92.27% | — |
+| [#5212](https://github.com/InternLM/lmdeploy/pull/5212) FlashKDA | 92.04% | — |
+| [#5216](https://github.com/InternLM/lmdeploy/pull/5216) mHC | 92.04% | — |
+| #5187, optimization disabled on the same head | — | 91.74% / 91.66% / 91.58% |
+| [#5187](https://github.com/InternLM/lmdeploy/pull/5187), period 2 | 91.81% | 92.34% / 92.57% / 92.27% |
+| [#5187](https://github.com/InternLM/lmdeploy/pull/5187), period 4 | 92.34% | 91.51% / 92.49% / 91.89% |
+| **All five PRs, period 4** | — | **92.49%** |
+
+All accuracy runs used 8×H200, DP8/EP8/TP1, native MTP3, RDMA Mooncake, C32, five training examples, greedy decoding and seed 42. Each standalone row enables its named feature. The combined GSM8K row uses the PR heads `0647531c`, `3fdb16bb`, `a0784181`, `99add054` and `b45dad94`, in the order shown above. The AgentX revisions are listed separately under Tested revisions.
+
+### How the output limit affects scoring
+
+The historical QA client explicitly sets `max_tokens=1024` on every completions request. This is a per-question generation budget. Prompt tokens, including the five demonstrations, are counted separately. Generation can end earlier at EOS or the configured stop string (`Question`). The grader compares the last parsable number following `####` with the gold answer and keeps every question in the denominator. Reaching the cap triggers a truncation count. Correctness still depends on the returned answer.
+
+Across the 12 follow-up runs, all 15,828 requests completed. Completion lengths at P50 / P95 / P99 were 62 / 128 / 166 tokens. One output reached 1,024 tokens (period 2, follow-up block 1, zero-based item 153). It contained no parsable final number and counted as incorrect. The full-stack run had zero truncated outputs and zero missing answers.
+
+### Interpreting the scheduling results
+
+The original period-2 run had seven fewer correct answers than period 4. On 51 questions the verdict changed. Of these, 29 favored period 4 and 22 favored period 2. In three new counterbalanced blocks, period 2 had **11 / 1 / 5 more** correct answers than period 4. Their follow-up means were **92.39% / 91.96%** (period 2 minus period 4, +0.43 percentage points, paired question-bootstrap 95% interval −0.23 to +1.09 points). The comparison uses the same scheduler head and the native expert path in each arm.
+
+Replaying those 51 selected questions serially on a fixed rank after the C32 runs still gave 22 differing verdicts. Starting both services with an empty store and using that same rank and serial request order from the start gave identical full output text on 51/51. The serving runs show sensitivity to execution and cache history. They did not establish a consistent accuracy loss for period 2.
+
+[Per-PR scores, follow-up counts, truncation audit and paired statistics](../../../benchmark/glm53_mega_moe/results/glm53_five_prs_gsm8k.json)
