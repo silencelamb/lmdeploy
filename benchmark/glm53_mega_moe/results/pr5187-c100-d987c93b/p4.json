@@ -1,0 +1,101 @@
+{
+  "run": "pr5187-d987c93b-p4-c100-r1",
+  "head": "d987c93b154ae6883cf37f07d29e89cd93777090",
+  "env": {
+    "PYTHONPATH": "/src",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "HF_HUB_OFFLINE": "1",
+    "HF_DATASETS_OFFLINE": "1",
+    "HF_HOME": "/artifacts/cache/hf",
+    "OMP_NUM_THREADS": "6",
+    "MKL_NUM_THREADS": "6",
+    "TRITON_CACHE_DIR": "/artifacts/cache/triton",
+    "DG_JIT_CACHE_DIR": "/artifacts/cache/deep_gemm",
+    "LMDEPLOY_DP_MASTER_ADDR": "127.0.0.1",
+    "LMDEPLOY_DP_MASTER_PORT": "39897",
+    "NCCL_IB_DISABLE": "1",
+    "NCCL_SOCKET_IFNAME": "lo",
+    "GLOO_SOCKET_IFNAME": "lo",
+    "NVSHMEM_IB_ENABLE_IBGDA": "1",
+    "MOONCAKE_CONFIG_PATH": "/qa/mooncake.json",
+    "RAY_USAGE_STATS_ENABLED": "0",
+    "LMDEPLOY_FLASH_KDA_LIB": "1",
+    "FLA_FLASH_KDA": "0",
+    "LMDEPLOY_FUSED_MHC_DECODE": "1",
+    "RAY_DEDUP_LOGS": "0",
+    "LMDEPLOY_INTERLEAVED_PREFILL_TOKENS": "4096",
+    "LMDEPLOY_DP_PREFILL_PERIOD": "4"
+  },
+  "server_args": [
+    "--num-gpu-blocks",
+    "48000",
+    "--log-level",
+    "DEBUG"
+  ],
+  "image": "sha256:ea90d808b2b5d43a2fed3a346981cbce887bf037cd1f998d921d065d859ff6f6",
+  "client": {
+    "concurrency": 100,
+    "seed": 20260707,
+    "duration_s": 1826.3885061120002,
+    "valid": true,
+    "completed": 3465.0,
+    "good_requests": 2115.0,
+    "goodput_rps": 1.1494551924766612,
+    "decode_tok_s": 1675.279584398474,
+    "ttft_ms": {
+      "p50": 748.6088699999999,
+      "p95": 4172.724126199995,
+      "p99": 13387.604750440063
+    },
+    "tpot_ms": {
+      "p50": 21.514720234332422,
+      "p95": 38.71373166850753,
+      "p99": 49.290673686095815
+    },
+    "user_tps_p50": 46.41509563795757,
+    "formal_seconds": 1800,
+    "both_medians_pass": true,
+    "attainment": 0.6103896103896104,
+    "cached_token_ratio": 0.9075976712816182,
+    "worker_counter_delta_over_replay": {
+      "external_prefix_cache_queries_total": 41874803.0,
+      "external_prefix_cache_hits_total": 5025280.0,
+      "spec_decode_num_drafts_total": 1019091.0,
+      "spec_decode_num_draft_tokens_total": 3057273.0,
+      "spec_decode_num_accepted_tokens_total": 1995680.0
+    },
+    "mean_submitted_per_draft": 2.958294205326119,
+    "outcomes": {
+      "warmup": {
+        "completed": 33,
+        "InvalidInferenceResultError": 64
+      },
+      "profiling": {
+        "completed": 3465
+      }
+    },
+    "request_rps": 1.8831499961851683
+  },
+  "clock_ns": {
+    "start": 1796301707326873378,
+    "end": 1796303507327617707,
+    "drain": 1796303547329001206
+  },
+  "actual_prefill_rounds": 4661,
+  "ranks_per_prefill_round": 1.7697918901523277,
+  "histogram": {
+    "1": 2308,
+    "2": 1428,
+    "3": 665,
+    "4": 219,
+    "5": 32,
+    "6": 9,
+    "7": 0,
+    "8": 0
+  },
+  "even": 4558,
+  "local_log_events": 4987,
+  "driver_log_events": 4987,
+  "rounds_mod2_zero": 4558,
+  "rounds_mod4_zero": 4542
+}
