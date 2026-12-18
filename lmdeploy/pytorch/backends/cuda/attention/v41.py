@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import torch
+import triton
+import triton.language as tl
 
 from lmdeploy.pytorch.backends.attention import V4AttentionMetadata
 from lmdeploy.pytorch.backends.cuda.attention.v4 import (
@@ -55,6 +57,8 @@ class V41AttentionMetadata(V4AttentionMetadata):
     prefill_shared: _V4PrefillSharedMeta | None = None
     ratio_meta: dict[int, _V4RatioMeta] = field(default_factory=dict)
     kv_floor: torch.Tensor | None = None
+    decode_ones: torch.Tensor | None = None
+    decode_comp_cache: dict[int, tuple[V4IndexerOutput, torch.Tensor, torch.Tensor]] = field(default_factory=dict)
 
     def get_ratio_meta(self, ratio: int) -> _V4RatioMeta:
         ratio_meta = self.ratio_meta.get(ratio)
@@ -133,7 +137,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
 
         if window_size > 0 and slot is not None:
             if is_decoding:
-                cls._precompute_decode(meta, window_size, slot < 0)
+                cls._precompute_decode(meta, window_size, slot)
             else:
                 cls._precompute_prefill(meta, window_size, slot.to(torch.long))
         return meta
@@ -247,13 +251,24 @@ class V41AttentionMetadata(V4AttentionMetadata):
         )
 
     @staticmethod
-    def _precompute_decode(meta: V41AttentionMetadata, window_size: int, is_padded: torch.Tensor) -> None:
+    def _precompute_decode(meta: V41AttentionMetadata, window_size: int, slot: torch.Tensor) -> None:
         kv_seqlens = meta.kv_seqlens
         block_offsets = meta.block_offsets
         block_size = meta.block_size
+        is_padded = slot < 0
+        bsz = kv_seqlens.numel()
+        device = kv_seqlens.device
 
         window_indices, window_topk_length, window_pos, disabled_indices, disabled_topk_length = (
             build_decode_window_sparse_indices(kv_seqlens, meta.start_pos, is_padded, window_size))
+        if bsz > 0:
+            # Offset window indices once per step so decode indexes window_state_fp8
+            # directly as extra_k_cache without a per-layer index_select copy.
+            slot_safe = slot.clamp_min(0).to(torch.int32)
+            batch_idx = torch.arange(bsz, dtype=torch.int32, device=device)
+            delta = (slot_safe - batch_idx).view(bsz, 1, 1) * window_size
+            window_indices = torch.where(window_indices >= 0, window_indices + delta, window_indices)
+        meta.decode_ones = torch.ones((bsz, ), dtype=torch.int32, device=device)
         meta.decode_window = _V4DecodeWindowMeta(
             is_padded=is_padded,
             window_pos=window_pos,
@@ -395,6 +410,37 @@ class V41AttentionMetadata(V4AttentionMetadata):
             )
 
 
+@triton.jit(do_not_specialize=['num_tokens', 'stride_q_t'])
+def _pad_q_and_sink_kernel(
+    q_ptr,
+    sink_ptr,
+    out_q_ptr,
+    out_s_ptr,
+    stride_q_t,
+    stride_q_h: tl.constexpr,
+    stride_oq_t: tl.constexpr,
+    stride_oq_h: tl.constexpr,
+    num_tokens,
+    NUM_HEADS: tl.constexpr,
+    PADDED_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Copy query heads and zero-pad ``attn_sink`` in one fused Triton launch."""
+    tok = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    if tok >= num_tokens:
+        return
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < HEAD_DIM
+    val = tl.load(q_ptr + tok * stride_q_t + head * stride_q_h + offs_d, mask=mask_d, other=0.0)
+    tl.store(out_q_ptr + tok * stride_oq_t + head * stride_oq_h + offs_d, val, mask=mask_d)
+    if tok == 0 and head == 0:
+        offs_s = tl.arange(0, PADDED_HEADS)
+        s_val = tl.load(sink_ptr + offs_s, mask=offs_s < NUM_HEADS, other=0.0)
+        tl.store(out_s_ptr + offs_s, s_val)
+
+
 def _pad_query_heads(query: torch.Tensor, attn_sink: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Pad query heads to 64 or 128 for FlashMLA SM90 sparse kernels."""
     num_heads = query.size(2) if query.dim() == 4 else query.size(1)
@@ -407,16 +453,41 @@ def _pad_query_heads(query: torch.Tensor, attn_sink: torch.Tensor) -> tuple[torc
     else:
         raise RuntimeError(f'Unsupported h_q for FlashMLA sparse attention: {num_heads}.')
 
+    head_dim = query.size(-1)
     if query.dim() == 4:
-        padded_q = torch.empty(query.size(0), query.size(1), padded_heads, query.size(3),
+        padded_q = torch.empty(query.size(0), query.size(1), padded_heads, head_dim,
                                dtype=query.dtype, device=query.device)
-        padded_q[:, :, :num_heads, :].copy_(query)
+        q_3d = query.view(-1, num_heads, head_dim)
+        oq_3d = padded_q.view(-1, padded_heads, head_dim)
     else:
-        padded_q = torch.empty(query.size(0), padded_heads, query.size(2),
+        padded_q = torch.empty(query.size(0), padded_heads, head_dim,
                                dtype=query.dtype, device=query.device)
-        padded_q[:, :num_heads, :].copy_(query)
-    padded_s = torch.zeros(padded_heads, dtype=attn_sink.dtype, device=attn_sink.device)
-    padded_s[:num_heads].copy_(attn_sink)
+        q_3d = query
+        oq_3d = padded_q
+    padded_s = torch.empty(padded_heads, dtype=attn_sink.dtype, device=attn_sink.device)
+    num_tokens = q_3d.size(0)
+    if num_tokens == 0:
+        padded_s[:num_heads].copy_(attn_sink)
+        padded_s[num_heads:].zero_()
+        return padded_q, padded_s, num_heads
+    if q_3d.stride(-1) != 1:
+        q_3d = q_3d.contiguous()
+    _pad_q_and_sink_kernel[(num_tokens, num_heads)](
+        q_3d,
+        attn_sink,
+        oq_3d,
+        padded_s,
+        q_3d.stride(0),
+        q_3d.stride(1),
+        oq_3d.stride(0),
+        oq_3d.stride(1),
+        num_tokens,
+        NUM_HEADS=num_heads,
+        PADDED_HEADS=padded_heads,
+        HEAD_DIM=head_dim,
+        BLOCK_D=triton.next_power_of_2(head_dim),
+        num_warps=4,
+    )
     return padded_q, padded_s, num_heads
 
 
@@ -474,10 +545,10 @@ class V41AttentionRunner:
 
         decode_window = meta.decode_window
         # Pass unclamped slot so pack_window_tokens_fp8 skips padded (slot < 0)
-        # rows without overwriting slot 0's ring buffer.
+        # rows without overwriting slot 0's ring buffer. Index the global ring
+        # buffer directly via slot-offset decode_window.indices (zero copy).
         self._pack_window_fp8(kv_dec, window_state_fp8, slot, decode_window.window_pos)
-        selected_win = window_state_fp8.index_select(0, slot.clamp_min(0).to(torch.long))
-        extra_k_cache = selected_win.view(bsz, self.window_size, 1, -1)
+        extra_k_cache = window_state_fp8.unsqueeze(2) if window_state_fp8.dim() == 3 else window_state_fp8
 
         is_padded = decode_window.is_padded
         if self.compress_ratio and meta.block_offsets.size(1) > 0:
@@ -485,17 +556,31 @@ class V41AttentionRunner:
                 raise ValueError(f'compressed_kv_cache is required for compress_ratio={self.compress_ratio}.')
             block_offsets = meta.block_offsets
             block_size = meta.block_size
+            ones_b = meta.decode_ones
             if index_out is not None:
-                logical = index_out.indices_in_kvcache.unsqueeze(1)
-                topk_length = index_out.topk_length
-                indices_in_kvcache = build_decode_compressed_sparse_indices(
-                    logical, block_offsets, block_size, self.compress_ratio)
+                cache_key = id(index_out)
+                cached = meta.decode_comp_cache.get(cache_key)
+                if cached is not None and cached[0] is index_out:
+                    _, indices_in_kvcache, topk_length = cached
+                else:
+                    logical = index_out.indices_in_kvcache.unsqueeze(1)
+                    indices_in_kvcache = build_decode_compressed_sparse_indices(
+                        logical, block_offsets, block_size, self.compress_ratio)
+                    if ones_b is None:
+                        ones_b = torch.ones_like(index_out.topk_length)
+                    topk_length = torch.where(is_padded, ones_b, index_out.topk_length)
+                    meta.decode_comp_cache[cache_key] = (index_out, indices_in_kvcache, topk_length)
             else:
                 decode_ratio = meta.get_ratio_meta(self.compress_ratio).decode
                 topk_length = decode_ratio.topk_length
-                indices_in_kvcache = build_decode_prefix_compressed_sparse_indices(
-                    topk_length, block_offsets, block_size, self.compress_ratio)
-            topk_length = torch.where(is_padded, torch.ones_like(topk_length), topk_length)
+                indices_in_kvcache = decode_ratio.indices
+                if indices_in_kvcache is None:
+                    indices_in_kvcache = build_decode_prefix_compressed_sparse_indices(
+                        topk_length, block_offsets, block_size, self.compress_ratio)
+                    decode_ratio.indices = indices_in_kvcache
+                if ones_b is None:
+                    ones_b = torch.ones_like(topk_length)
+                topk_length = torch.where(is_padded, ones_b, topk_length)
             k_cache = compressed_kv_cache if compressed_kv_cache.dim() == 4 else compressed_kv_cache.unsqueeze(2)
         else:
             indices_in_kvcache = decode_window.disabled_indices
