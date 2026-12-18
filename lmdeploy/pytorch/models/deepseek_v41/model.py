@@ -1,0 +1,1376 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
+from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
+from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
+from lmdeploy.pytorch.configurations.deepseek_v41 import (
+    get_v41_compress_ratios,
+    get_v41_index_source_layer_ids,
+    get_v41_kv_source_layer_ids,
+)
+from lmdeploy.pytorch.consts import (
+    V4_PACKED_TOKEN_DIM,
+    V41_COMPRESS_STATE_R2_CACHE_NAME,
+    V41_COMPRESSED_KV_R1_CACHE_NAME,
+    V41_COMPRESSED_KV_R2_CACHE_NAME,
+    V41_ENGRAM_HISTORY_CACHE_NAME,
+    V41_INDEX_KV_R1_CACHE_NAME,
+    V41_INDEX_KV_R2_CACHE_NAME,
+    V41_WINDOW_KV_CACHE_NAME,
+    v4_packed_index_cache_shape,
+)
+from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
+from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
+from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
+from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner
+from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
+from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, Expert, V4Caches, _load_vector_shard
+from lmdeploy.pytorch.models.patch import get_build_model_context
+from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
+from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
+from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm
+from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_o_proj
+from lmdeploy.pytorch.nn.moe import FusedMoEV4FP4
+from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
+from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+from lmdeploy.utils import get_logger
+
+from .engram import EngramHasher, EngramLayout, V41Engram
+
+logger = get_logger('lmdeploy')
+
+_LAYER_PREFIX_RE = re.compile(r'^layers\.(\d+)\.')
+_EXPERT_PARAM_RE = re.compile(r'\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)$')
+_IMAGE_EXACT_KEYS = frozenset({'image_start', 'image_end', 'image_newline'})
+_UNUSED_PREFIXES = ('mtp.', 'vision.', 'aligner.')
+_STACKED_SHARED_EXPERT_MAPPING = (
+    ('.w13', '.w1', 0),
+    ('.w13', '.w3', 1),
+)
+
+
+@contextmanager
+def _set_default_dtype(dtype: torch.dtype):
+    prev = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(prev)
+
+
+def _dequantize_wo_a_shard(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    world_size: int = 1,
+    rank: int = 0,
+) -> torch.Tensor:
+    """Dequantize block-FP8 ``wo_a`` weight+scale into BF16, inferring block size."""
+    if weight.ndim != 2 or scale.ndim != 2:
+        raise ValueError(f'Expected 2D wo_a weight and scale, got {tuple(weight.shape)} and {tuple(scale.shape)}.')
+    if weight.size(0) % scale.size(0) != 0 or weight.size(1) % scale.size(1) != 0:
+        raise ValueError(f'Incompatible wo_a weight {tuple(weight.shape)} and scale {tuple(scale.shape)} shapes.')
+    block_m = weight.size(0) // scale.size(0)
+    block_n = weight.size(1) // scale.size(1)
+    if world_size > 1:
+        weight = weight.chunk(world_size, dim=0)[rank].contiguous()
+        scale = scale.chunk(world_size, dim=0)[rank].contiguous()
+    dequant = weight.unflatten(0, (-1, block_m)).unflatten(-1, (-1, block_n)).float()
+    dequant = dequant * scale[:, None, :, None].float()
+    return dequant.flatten(2, 3).flatten(0, 1).bfloat16()
+
+
+def _resolve_engram_placement() -> str:
+    """Resolve Engram placement from ``LMDEPLOY_ENGRAM_PLACEMENT`` (auto|cpu|gpu)."""
+    raw = os.environ.get('LMDEPLOY_ENGRAM_PLACEMENT', 'auto').strip().lower()
+    if raw not in ('auto', 'cpu', 'gpu'):
+        raise ValueError(f'Invalid LMDEPLOY_ENGRAM_PLACEMENT={raw!r}; expected auto, cpu, or gpu.')
+    if raw == 'auto':
+        tp_world_size, _ = get_tp_world_rank('attn')
+        return 'cpu' if tp_world_size < 8 else 'gpu'
+    return raw
+
+
+def _has_tokenizer_json(model_path: str | None) -> bool:
+    if not model_path:
+        return False
+    return os.path.isfile(os.path.join(model_path, 'tokenizer.json'))
+
+
+def _map_v41_expert_param_name(name: str) -> tuple[str, int, str] | None:
+    """Map checkpoint ``layers.L.ffn.experts.E.w{1,2,3}.{weight,scale}`` to FusedMoEV4FP4."""
+    match = _EXPERT_PARAM_RE.search(name)
+    if match is None:
+        return None
+    expert_id = int(match.group(1))
+    proj = match.group(2)
+    suffix = match.group(3)
+    prefix = name[:match.start()]
+    if proj == 'w1':
+        return f'{prefix}.ffn.experts.gate_up.{suffix}', expert_id, 'gate'
+    if proj == 'w3':
+        return f'{prefix}.ffn.experts.gate_up.{suffix}', expert_id, 'up'
+    return f'{prefix}.ffn.experts.down.{suffix}', expert_id, 'down'
+
+
+@dataclass
+class V41Args:
+    dim: int
+    n_heads: int
+    vocab_size: int
+    moe_inter_dim: int
+    n_layers: int
+    n_routed_experts: int
+    n_shared_experts: int
+    n_activated_experts: int
+    score_func: str
+    norm_topk_prob: bool
+    route_scale: float
+    swiglu_limit: float
+    q_lora_rank: int
+    head_dim: int
+    rope_head_dim: int
+    norm_eps: float
+    o_groups: int
+    o_lora_rank: int
+    window_size: int
+    compress_ratios: tuple[int, ...]
+    kv_source_layer_ids: tuple[int, ...]
+    index_source_layer_ids: tuple[int, ...]
+    compress_rope_theta: float
+    original_seq_len: int
+    max_position_embeddings: int
+    rope_theta: float
+    rope_factor: float
+    beta_fast: int
+    beta_slow: int
+    index_n_heads: int
+    index_head_dim: int
+    index_topk: int
+    candidate_source_layer_id: int
+    candidate_topk_blocks: int
+    candidate_block_size: int
+    hc_mult: int
+    hc_sinkhorn_iters: int
+    hc_eps: float
+    attention_bias: bool
+    engram_compressed_vocab_size: int
+    engram_pad_token_id: int
+
+    @classmethod
+    def from_config(cls, config: Any) -> V41Args:
+        text_cfg = getattr(config, 'text_config', config)
+        rope_scaling = getattr(text_cfg, 'rope_scaling', None) or getattr(text_cfg, 'rope_parameters', None) or {}
+        if not isinstance(rope_scaling, Mapping):
+            rope_scaling = {}
+        original_seq_len = int(rope_scaling.get('original_max_position_embeddings', 0) or 0)
+        rope_factor = float(rope_scaling.get('factor', 1.0))
+        beta_fast = int(rope_scaling.get('beta_fast', 32))
+        beta_slow = int(rope_scaling.get('beta_slow', 1))
+        return cls(
+            dim=text_cfg.hidden_size,
+            n_heads=text_cfg.num_attention_heads,
+            vocab_size=text_cfg.vocab_size,
+            moe_inter_dim=text_cfg.moe_intermediate_size,
+            n_layers=text_cfg.num_hidden_layers,
+            n_routed_experts=text_cfg.n_routed_experts,
+            n_shared_experts=getattr(text_cfg, 'n_shared_experts', 1),
+            n_activated_experts=text_cfg.num_experts_per_tok,
+            score_func=getattr(text_cfg, 'scoring_func', 'sqrtsoftplus'),
+            norm_topk_prob=getattr(text_cfg, 'norm_topk_prob', True),
+            route_scale=float(getattr(text_cfg, 'routed_scaling_factor', 1.5)),
+            swiglu_limit=float(getattr(text_cfg, 'swiglu_limit', 10.0)),
+            q_lora_rank=text_cfg.q_lora_rank,
+            head_dim=text_cfg.head_dim,
+            rope_head_dim=text_cfg.qk_rope_head_dim,
+            norm_eps=float(getattr(text_cfg, 'rms_norm_eps', 1e-20)),
+            o_groups=text_cfg.o_groups,
+            o_lora_rank=text_cfg.o_lora_rank,
+            window_size=text_cfg.sliding_window,
+            compress_ratios=tuple(get_v41_compress_ratios(config)),
+            kv_source_layer_ids=tuple(get_v41_kv_source_layer_ids(config)),
+            index_source_layer_ids=tuple(get_v41_index_source_layer_ids(config)),
+            compress_rope_theta=float(getattr(text_cfg, 'compress_rope_theta', 160000.0)),
+            original_seq_len=original_seq_len,
+            max_position_embeddings=int(getattr(text_cfg, 'max_position_embeddings', 1048576)),
+            rope_theta=float(getattr(text_cfg, 'rope_theta', 10000.0)),
+            rope_factor=rope_factor,
+            beta_fast=beta_fast,
+            beta_slow=beta_slow,
+            index_n_heads=text_cfg.index_n_heads,
+            index_head_dim=text_cfg.index_head_dim,
+            index_topk=text_cfg.index_topk,
+            candidate_source_layer_id=int(getattr(text_cfg, 'candidate_source_layer_id', -1)),
+            candidate_topk_blocks=int(getattr(text_cfg, 'candidate_topk_blocks', 2048)),
+            candidate_block_size=int(getattr(text_cfg, 'candidate_block_size', 8)),
+            hc_mult=text_cfg.hc_mult,
+            hc_sinkhorn_iters=text_cfg.hc_sinkhorn_iters,
+            hc_eps=float(text_cfg.hc_eps),
+            attention_bias=bool(getattr(text_cfg, 'attention_bias', False)),
+            engram_compressed_vocab_size=int(getattr(text_cfg, 'engram_compressed_vocab_size', 99092)),
+            engram_pad_token_id=int(getattr(text_cfg, 'engram_pad_token_id', 2)),
+        )
+
+
+@dataclass
+class V41SharedStepState:
+    """Per-forward cross-layer attention sharing state (never persisted on ``self``)."""
+
+    main_kv: torch.Tensor | None = None
+    index_k: torch.Tensor | None = None
+    index_out: Any = None
+    candidate_blocks: torch.Tensor | None = None
+
+
+class V41CacheOwner(nn.Module):
+    """Block-cache owner attached solely to ``kv_source_layer_ids``."""
+
+    def __init__(self, compress_ratio: int, head_dim: int, index_head_dim: int):
+        super().__init__()
+        if compress_ratio not in (1, 2):
+            raise ValueError(f'V41CacheOwner requires compress_ratio in (1, 2), got {compress_ratio}.')
+        self.compress_ratio = compress_ratio
+        self.head_dim = head_dim
+        self.index_head_dim = index_head_dim
+        self.kv_cache_name = (
+            V41_COMPRESSED_KV_R1_CACHE_NAME if compress_ratio == 1 else V41_COMPRESSED_KV_R2_CACHE_NAME
+        )
+        self.index_cache_name = (
+            V41_INDEX_KV_R1_CACHE_NAME if compress_ratio == 1 else V41_INDEX_KV_R2_CACHE_NAME
+        )
+        self._bindings: dict[str, BlockCacheBinding] = {}
+
+    def get_block_cache_requests(self, context: BlockCacheRequestContext) -> tuple[BlockCacheRequest, ...]:
+        """Request one compressed-KV row and one packed index-K row."""
+        kernel_block_size = context.geometry.kernel_block_size
+        if kernel_block_size % self.compress_ratio != 0:
+            raise ValueError(
+                f'kernel_block_size={kernel_block_size} must be divisible by compress_ratio={self.compress_ratio}.'
+            )
+        entries_per_block = kernel_block_size // self.compress_ratio
+        return (
+            BlockCacheRequest(
+                name=self.kv_cache_name,
+                shape=(entries_per_block, V4_PACKED_TOKEN_DIM),
+                dtype=torch.float8_e4m3fn,
+                per_row_contiguous=True,
+            ),
+            BlockCacheRequest(
+                name=self.index_cache_name,
+                shape=v4_packed_index_cache_shape(entries_per_block, self.index_head_dim),
+                dtype=torch.uint8,
+                per_row_contiguous=True,
+            ),
+        )
+
+    def bind_block_cache(self, binding: BlockCacheBinding) -> None:
+        """Retain the consumer-row binding assigned by the cache collector."""
+        self._bindings[binding.cache_name] = binding
+
+    def resolve(self, block_caches: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Resolve owned compressed-KV and index-K physical tensors."""
+        if self.kv_cache_name not in self._bindings or self.index_cache_name not in self._bindings:
+            raise RuntimeError('V41CacheOwner block caches have not been bound.')
+        kv_binding = self._bindings[self.kv_cache_name]
+        idx_binding = self._bindings[self.index_cache_name]
+        get_row = getattr(block_caches, 'row', None)
+        if get_row is not None:
+            return (
+                get_row(kv_binding.cache_name, kv_binding.consumer_row),
+                get_row(idx_binding.cache_name, idx_binding.consumer_row),
+            )
+        return (
+            block_caches[kv_binding.cache_name][kv_binding.consumer_row],
+            block_caches[idx_binding.cache_name][idx_binding.consumer_row],
+        )
+
+
+class V41Compressor(nn.Module):
+    """DeepSeek-V4.1 ratio-1 or ratio-2 KV compressor returning pre-RoPE latents."""
+
+    def __init__(
+        self,
+        args: V41Args,
+        layer_id: int,
+        compress_ratio: int,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.compress_ratio = compress_ratio
+        self.head_dim = args.head_dim
+        self.norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
+        if compress_ratio == 1:
+            self.wkv = build_colwise_linear(args.dim, args.head_dim, False, dtype=dtype, device=device, is_tp=False)
+            self.wgate = None
+        elif compress_ratio == 2:
+            # Ratio-2 pair softmax pooling runs in FP32; cast pooled KV back to BF16 before RMSNorm.
+            self.wkv = build_colwise_linear(
+                args.dim, args.head_dim, False, dtype=torch.float32, device=device, is_tp=False
+            )
+            self.wgate = build_colwise_linear(
+                args.dim, args.head_dim, False, dtype=torch.float32, device=device, is_tp=False
+            )
+        else:
+            raise ValueError(f'V41Compressor requires compress_ratio in (1, 2), got {compress_ratio}.')
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        slot: torch.Tensor,
+        caches: V4Caches,
+        v41_meta: V41AttentionMetadata,
+    ) -> torch.Tensor:
+        if self.compress_ratio == 1:
+            return self.norm(self.wkv(x)).view(-1, self.head_dim)
+
+        x_f32 = x.float()
+        kv = self.wkv(x_f32).view(-1, self.head_dim)
+        score = self.wgate(x_f32).view(-1, self.head_dim)
+        state = caches.state_cache(V41_COMPRESS_STATE_R2_CACHE_NAME, self.layer_id)
+        pooled = c2_compress_and_update_state(kv, score, state, slot, v41_meta)
+        return self.norm(pooled.to(x.dtype))
+
+
+class V41Indexer(nn.Module):
+    """DeepSeek-V4.1 sparse indexer (no Hadamard transform, no separate compressor)."""
+
+    def __init__(
+        self,
+        config: Any,
+        args: V41Args,
+        layer_id: int,
+        compress_ratio: int,
+        owns_k: bool,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.compress_ratio = compress_ratio
+        self.owns_k = owns_k
+        self.is_candidate_source = layer_id == args.candidate_source_layer_id
+        self.uses_candidates = 0 <= args.candidate_source_layer_id < layer_id
+        self.n_heads = args.index_n_heads
+        self.head_dim = args.index_head_dim
+        self.rope_head_dim = args.rope_head_dim
+
+        quant_config = getattr(config, 'quantization_config', None)
+        self.wq_b = build_colwise_linear(
+            args.q_lora_rank,
+            self.n_heads * self.head_dim,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=False,
+            quant_config=quant_config,
+            prefix=f'layers.{layer_id}.attn.indexer.wq_b',
+        )
+        self.weights_proj = build_colwise_linear(
+            args.dim,
+            self.n_heads,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=False,
+        )
+        if owns_k:
+            self.wk = build_colwise_linear(
+                args.head_dim,
+                self.head_dim,
+                bias=False,
+                dtype=dtype,
+                device=device,
+                is_tp=False,
+            )
+            self.k_norm = RMSNorm(self.head_dim, args.norm_eps, dtype=dtype, device=device)
+        else:
+            self.wk = None
+            self.k_norm = None
+
+        self.runner = V41IndexerRunner(
+            index_topk=args.index_topk,
+            compress_ratio=compress_ratio,
+            num_heads=self.n_heads,
+            head_dim=self.head_dim,
+            is_candidate_source=self.is_candidate_source,
+            uses_candidates=self.uses_candidates,
+            candidate_topk_blocks=args.candidate_topk_blocks,
+            candidate_block_size=args.candidate_block_size,
+        )
+        self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        qr: torch.Tensor,
+        latent: torch.Tensor | None,
+        index_k_cache: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
+        shared_state: V41SharedStepState,
+    ):
+        rd = self.rope_head_dim
+        if self.owns_k:
+            assert latent is not None and self.wk is not None and self.k_norm is not None
+            cos_c, sin_c = compress_pos_emb
+            k = self.k_norm(self.wk(latent))
+            k_rope = k[..., -rd:].unsqueeze(1)
+            self.apply_rotary.forward_single(k_rope, cos_c, sin_c, inplace=True, complex_mode=True)
+            k_values, k_scales = _get_v4_packed_index_cache_views(index_k_cache, self.head_dim)
+            fill_compressed_kv(
+                k,
+                k_values,
+                v41_meta.cu_q_seqlens,
+                v41_meta.kv_seqlens,
+                v41_meta.block_offsets,
+                self.compress_ratio,
+                v41_meta.block_size,
+                v41_meta.max_q_seqlen,
+                kv_scale_cache=k_scales,
+                is_decoding=v41_meta.is_decoding,
+            )
+
+        cos, sin, _ = rotary_pos_emb
+        q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
+        self.apply_rotary.forward_single(q[..., -rd:], cos, sin, inplace=True, complex_mode=True)
+        weights = self.weights_proj(x) * (self.head_dim**-0.5 * self.n_heads**-0.5)
+
+        candidates = shared_state.candidate_blocks if self.uses_candidates else None
+        index_out, new_candidates = self.runner(q, weights, index_k_cache, v41_meta, candidate_blocks=candidates)
+        if self.is_candidate_source:
+            shared_state.candidate_blocks = new_candidates
+        return index_out
+
+
+class V41Attention(nn.Module):
+    """DeepSeek-V4.1 latent attention with sliding window and shared compressed KV."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        args: V41Args,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        quant_config = getattr(config, 'quantization_config', None)
+        world_size, _ = get_tp_world_rank('attn')
+        if args.o_groups % world_size != 0:
+            raise ValueError(f'o_groups={args.o_groups} must be divisible by attn_tp={world_size}.')
+        if args.n_heads % world_size != 0:
+            raise ValueError(f'n_heads={args.n_heads} must be divisible by attn_tp={world_size}.')
+
+        self.layer_id = layer_id
+        self.n_heads = args.n_heads
+        self.n_local_heads = args.n_heads // world_size
+        self.head_dim = args.head_dim
+        self.rope_head_dim = args.rope_head_dim
+        self.n_groups = args.o_groups
+        self.n_local_groups = args.o_groups // world_size
+        self.o_lora_rank = args.o_lora_rank
+        self.window_size = args.window_size
+        self.compress_ratio = args.compress_ratios[layer_id]
+        self.softmax_scale = self.head_dim**-0.5
+        self.is_kv_source = layer_id in args.kv_source_layer_ids
+        self.is_index_source = layer_id in args.index_source_layer_ids
+
+        self.attn_sink = nn.Parameter(
+            torch.empty(self.n_local_heads, dtype=torch.float32, device=device), requires_grad=False
+        )
+        self.attn_sink.weight_loader = _load_vector_shard
+
+        self.wq_a = build_colwise_linear(
+            args.dim,
+            args.q_lora_rank,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=False,
+            quant_config=quant_config,
+            prefix=f'layers.{layer_id}.attn.wq_a',
+        )
+        self.q_norm = RMSNorm(args.q_lora_rank, args.norm_eps, dtype=dtype, device=device)
+        self.wq_b = build_colwise_linear(
+            args.q_lora_rank,
+            args.n_heads * args.head_dim,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=True,
+            quant_config=quant_config,
+            dp_disable_tp=True,
+            prefix=f'layers.{layer_id}.attn.wq_b',
+        )
+        self.wkv = build_colwise_linear(
+            args.dim,
+            args.head_dim,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=False,
+            quant_config=quant_config,
+            prefix=f'layers.{layer_id}.attn.wkv',
+        )
+        self.kv_norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
+        self.wo_a = DeepseekV4BMM(
+            self.n_groups,
+            args.n_heads * args.head_dim // self.n_groups,
+            args.o_lora_rank,
+            dtype=dtype,
+            device=device,
+        )
+        self.wo_b = build_o_proj(
+            args.o_groups * args.o_lora_rank,
+            args.dim,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=True,
+            quant_config=quant_config,
+            prefix=f'layers.{layer_id}.attn.wo_b',
+        )
+
+        self.cache_owner: V41CacheOwner | None = None
+        self.compressor: V41Compressor | None = None
+        self.indexer: V41Indexer | None = None
+        if self.is_kv_source:
+            self.cache_owner = V41CacheOwner(self.compress_ratio, self.head_dim, args.index_head_dim)
+            self.compressor = V41Compressor(args, layer_id, self.compress_ratio, dtype=dtype, device=device)
+        if self.is_index_source:
+            self.indexer = V41Indexer(
+                config, args, layer_id, self.compress_ratio, owns_k=self.is_kv_source, dtype=dtype, device=device
+            )
+
+        self.attn_runner = V41AttentionRunner(
+            head_dim=self.head_dim,
+            scale=self.softmax_scale,
+            window_size=self.window_size,
+            compress_ratio=self.compress_ratio,
+        )
+        self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        slot: torch.Tensor,
+        caches: V4Caches,
+        shared_state: V41SharedStepState,
+        rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        rd = self.rope_head_dim
+        cos, sin, neg_sin = rotary_pos_emb
+
+        qr = self.q_norm(self.wq_a(x))
+        q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
+        kv = self.kv_norm(self.wkv(x))
+
+        q_rope = q[..., -rd:]
+        kv_rope = kv[..., -rd:]
+        n_tokens = q_rope.shape[0] * q_rope.shape[1]
+        q_rope_3d, kv_rope_3d = self.apply_rotary(
+            q_rope.reshape(n_tokens, self.n_local_heads, rd),
+            kv_rope.reshape(n_tokens, 1, rd),
+            cos,
+            sin,
+            inplace=False,
+            complex_mode=True,
+        )
+        q[..., -rd:] = q_rope_3d.reshape_as(q_rope)
+        kv[..., -rd:] = kv_rope_3d.reshape_as(kv_rope)
+
+        main_kv_cache = None
+        index_out = None
+        if self.compress_ratio > 0:
+            assert compress_pos_emb is not None
+            latent = None
+            if self.is_kv_source:
+                assert self.cache_owner is not None and self.compressor is not None
+                main_kv_cache, index_k_cache = self.cache_owner.resolve(caches.block_caches)
+                shared_state.main_kv = main_kv_cache
+                shared_state.index_k = index_k_cache
+                latent = self.compressor(x, slot, caches, v41_meta)
+            else:
+                main_kv_cache = shared_state.main_kv
+                index_k_cache = shared_state.index_k
+
+            # Indexer must consume pre-RoPE latent before Attention rotates and writes main KV.
+            if self.is_index_source:
+                assert self.indexer is not None and index_k_cache is not None
+                index_out = self.indexer(
+                    x, qr, latent, index_k_cache, v41_meta, rotary_pos_emb, compress_pos_emb, shared_state
+                )
+                shared_state.index_out = index_out
+            else:
+                index_out = shared_state.index_out
+
+            if self.is_kv_source and latent is not None:
+                cos_c, sin_c = compress_pos_emb
+                latent_rope = latent[..., -rd:].unsqueeze(1)
+                self.apply_rotary.forward_single(latent_rope, cos_c, sin_c, inplace=True, complex_mode=True)
+                fill_compressed_kv(
+                    latent,
+                    None,
+                    v41_meta.cu_q_seqlens,
+                    v41_meta.kv_seqlens,
+                    v41_meta.block_offsets,
+                    self.compress_ratio,
+                    v41_meta.block_size,
+                    v41_meta.max_q_seqlen,
+                    fp8_cache=main_kv_cache,
+                    is_decoding=v41_meta.is_decoding,
+                )
+
+        window_state_fp8 = caches.state_cache(V41_WINDOW_KV_CACHE_NAME, self.layer_id)
+        out = self.attn_runner(
+            q, kv, self.attn_sink, v41_meta, window_state_fp8, main_kv_cache, slot, index_out=index_out
+        )
+
+        # Inverse RoPE (conjugate) on the rotary tail prior to grouped wo_a BMM.
+        self.apply_rotary.forward_single(out[..., -rd:], cos, neg_sin, inplace=True, complex_mode=True)
+        total_tokens = out.size(0) * out.size(1)
+        proj_in = out.view(total_tokens, self.n_local_groups, -1)
+        proj_out = proj_in.new_empty(*proj_in.shape[:-1], self.o_lora_rank)
+        self.wo_a(proj_in, proj_out)
+        return self.wo_b(proj_out.flatten(-2, -1).view(out.size(0), out.size(1), -1))
+
+
+class V41Gate(nn.Module):
+    """Ungrouped MoE router (``sqrtsoftplus`` + ``noaux_tc`` with text/VL bias)."""
+
+    def __init__(self, args: V41Args, dtype: torch.dtype, device: torch.device | str | None):
+        super().__init__()
+        self.topk = args.n_activated_experts
+        self.score_func = args.score_func
+        self.norm_topk_prob = args.norm_topk_prob
+        self.route_scale = args.route_scale
+        self.weight = nn.Parameter(
+            torch.empty(args.n_routed_experts, args.dim, dtype=dtype, device=device), requires_grad=False
+        )
+        self.bias = nn.Parameter(
+            torch.empty(args.n_routed_experts, dtype=torch.float32, device=device), requires_grad=False
+        )
+        # Always allocate bias_vl even in text-only mode for strict weight accounting.
+        self.bias_vl = nn.Parameter(
+            torch.empty(args.n_routed_experts, dtype=torch.float32, device=device), requires_grad=False
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        image_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scores = F.linear(x.float(), self.weight.float())
+        if self.score_func == 'sqrtsoftplus':
+            scores = F.softplus(scores).sqrt()
+        elif self.score_func == 'sigmoid':
+            scores = scores.sigmoid()
+        elif self.score_func == 'softmax':
+            scores = scores.softmax(dim=-1)
+        else:
+            raise ValueError(f'Unsupported DeepSeek-V4.1 scoring_func: {self.score_func!r}.')
+
+        bias = self.bias
+        if image_mask is not None:
+            bias = torch.where(image_mask.unsqueeze(-1), self.bias_vl, bias)
+        indices = (scores + bias).topk(self.topk, dim=-1).indices
+        weights = scores.gather(1, indices)
+        if self.norm_topk_prob and self.topk > 1:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        weights = weights * self.route_scale
+        return weights, indices
+
+
+class V41MoE(nn.Module):
+    """DeepSeek-V4.1 MoE with MXFP4 routed experts, shared expert, and R3 capture."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        args: V41Args,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.dim = args.dim
+        self.gate = V41Gate(args, dtype=dtype, device=device)
+        self.experts = FusedMoEV4FP4(
+            args.dim,
+            args.moe_inter_dim,
+            args.n_routed_experts,
+            args.n_activated_experts,
+            swiglu_limit=args.swiglu_limit,
+            device=device,
+        )
+        self.shared_experts = Expert(
+            config,
+            args.dim,
+            args.moe_inter_dim,
+            swiglu_limit=args.swiglu_limit,
+            dtype=dtype,
+            device=device,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        image_mask: torch.Tensor | None = None,
+        all_routed_experts: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        shape = x.shape
+        x_flat = x.view(-1, self.dim)
+        flat_image_mask = None if image_mask is None else image_mask.flatten()
+        weights, indices = self.gate(x_flat, flat_image_mask)
+        if all_routed_experts is not None:
+            # Record logical expert ids before EP dispatch.
+            all_routed_experts[:, self.layer_id, :] = indices.to(all_routed_experts.dtype)
+        y = self.experts(x_flat, weights, indices)
+        y = y + self.shared_experts(x_flat)
+        return y.view(shape)
+
+
+class V41Block(nn.Module):
+    """DeepSeek-V4.1 transformer block with shifted mHC and optional Engram."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        args: V41Args,
+        engram_layout: EngramLayout | None,
+        engram_placement: str,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.norm_eps = args.norm_eps
+        self.attn = V41Attention(config, layer_id, args, dtype=dtype, device=device)
+        self.ffn = V41MoE(config, layer_id, args, dtype=dtype, device=device)
+        self.engram: V41Engram | None = None
+        if engram_layout is not None and layer_id in engram_layout.layer_ids:
+            self.engram = V41Engram(
+                layer_id=layer_id,
+                layer_hash_index=engram_layout.layer_ids.index(layer_id),
+                layout=engram_layout,
+                hidden_size=args.dim,
+                hc_mult=args.hc_mult,
+                norm_eps=args.norm_eps,
+                quant_config=getattr(config, 'quantization_config', None),
+                dtype=dtype,
+                device=device,
+                placement=engram_placement,
+            )
+
+        self.attn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
+        self.ffn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
+        self.hc_prepost = HcPrePost(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps)
+
+        mix_hc = (2 + args.hc_mult) * args.hc_mult
+        hc_dim = args.hc_mult * args.dim
+        with _set_default_dtype(torch.float32):
+            self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, device=device), requires_grad=False)
+            self.hc_ffn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, device=device), requires_grad=False)
+            self.hc_attn_base = nn.Parameter(torch.empty(mix_hc, device=device), requires_grad=False)
+            self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, device=device), requires_grad=False)
+            self.hc_attn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
+            self.hc_ffn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        slot: torch.Tensor,
+        caches: V4Caches,
+        shared_state: V41SharedStepState,
+        pre_mix: torch.Tensor,
+        rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        image_mask: torch.Tensor | None = None,
+        all_routed_experts: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        residual = x
+        attn_pre, attn_post, attn_comb = self.hc_prepost.hc_mixes(
+            x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.norm_eps
+        )
+        x = self.hc_prepost.pre_reduce(x, pre_mix, x.dtype)
+        x = self.attn_norm(x)
+        x = self.attn(
+            x, v41_meta, slot, caches, shared_state, rotary_pos_emb=rotary_pos_emb, compress_pos_emb=compress_pos_emb
+        )
+        x = self.hc_prepost.post_expand(x, residual, attn_post, attn_comb)
+
+        residual = x
+        ffn_pre, ffn_post, ffn_comb = self.hc_prepost.hc_mixes(
+            x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.norm_eps
+        )
+        x = self.hc_prepost.pre_reduce(x, attn_pre, x.dtype)
+        x = self.ffn_norm(x)
+        x = self.ffn(x, image_mask=image_mask, all_routed_experts=all_routed_experts)
+        x = self.hc_prepost.post_expand(x, residual, ffn_post, ffn_comb)
+        return x, ffn_pre
+
+
+class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
+    """DeepSeek-V4.1-Flash causal language model."""
+
+    def __init__(
+        self,
+        config: Any,
+        ctx_mgr: StepContextManager,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ):
+        super().__init__()
+        self.config = config
+        self.ctx_mgr = ctx_mgr
+        self.dtype = dtype or torch.bfloat16
+        if isinstance(device, str):
+            device = torch.device(device)
+        self.device = device
+        self.args = V41Args.from_config(config)
+        args = self.args
+
+        self.routed_experts_shape = (args.n_layers, args.n_activated_experts)
+        self.enable_return_routed_experts = get_build_model_context().enable_return_routed_experts
+
+        text_cfg = getattr(config, 'text_config', config)
+        engram_layout = EngramLayout.from_config(text_cfg)
+        if engram_layout is not None and not any(lid < args.n_layers for lid in engram_layout.layer_ids):
+            engram_layout = None
+        self.engram_layout = engram_layout
+        self.engram_placement = _resolve_engram_placement()
+        self._engram_embed_names: frozenset[str] = frozenset(
+            name
+            for lid in (self.engram_layout.layer_ids if self.engram_layout is not None else ())
+            if lid < args.n_layers
+            for name in V41Engram.embed_tensor_names(lid)
+        )
+        self.engram_hasher: EngramHasher | None = None
+        if self.engram_layout is not None and (self.device is None or self.device.type != 'meta'):
+            model_path = self._resolve_model_path()
+            if _has_tokenizer_json(model_path):
+                self._init_engram_hasher(model_path)
+
+        # Plain RoPE for cr == 0 (no YaRN scaling).
+        self.rotary_emb_plain = build_rotary_embedding(
+            dim=args.rope_head_dim,
+            max_position_embeddings=args.max_position_embeddings,
+            base=args.rope_theta,
+            emb_type=RopeType.Default,
+            device=self.device,
+        )
+        # Compressed RoPE for cr > 0 (YaRN with attention_factor=1.0, no mscale).
+        if args.original_seq_len > 0:
+            yarn_params = YarnParameters(
+                beta_fast=args.beta_fast,
+                beta_slow=args.beta_slow,
+                attention_factor=1.0,
+                truncate=True,
+            )
+            self.rotary_emb_compress = build_rotary_embedding(
+                dim=args.rope_head_dim,
+                max_position_embeddings=args.original_seq_len,
+                base=args.compress_rope_theta,
+                scaling_factor=args.rope_factor,
+                emb_type=RopeType.Yarn,
+                yarn_params=yarn_params,
+                device=self.device,
+            )
+        else:
+            self.rotary_emb_compress = build_rotary_embedding(
+                dim=args.rope_head_dim,
+                max_position_embeddings=args.max_position_embeddings,
+                base=args.compress_rope_theta,
+                emb_type=RopeType.Default,
+                device=self.device,
+            )
+
+        self.embed = build_embedding(
+            args.vocab_size,
+            args.dim,
+            None,
+            device=self.device,
+            dtype=self.dtype,
+            is_tp=True,
+        )
+        self.layers = nn.ModuleList([
+            V41Block(
+                config,
+                layer_idx,
+                args,
+                engram_layout=self.engram_layout,
+                engram_placement=self.engram_placement,
+                dtype=self.dtype,
+                device=self.device,
+            )
+            for layer_idx in range(args.n_layers)
+        ])
+        self.norm = RMSNorm(args.dim, args.norm_eps, dtype=self.dtype, device=self.device)
+        self.head = self.build_lm_head(
+            args.dim,
+            args.vocab_size,
+            bias=False,
+            dtype=self.dtype,
+            device=self.device,
+        )
+
+        self._has_r2_layers = any(r == 2 for r in args.compress_ratios)
+        self._load_buffers: dict[str, torch.Tensor] = {}
+        self._loaded_checkpoint_keys: set[str] = set()
+        self._loaded_external_keys: set[str] = set()
+
+    def _resolve_model_path(self, model_path: str | None = None) -> str | None:
+        if model_path:
+            return model_path
+        cfg_path = getattr(self.config, '_model_path', None)
+        if cfg_path:
+            return cfg_path
+        name_or_path = getattr(self.config, '_name_or_path', None)
+        return name_or_path or None
+
+    def _init_engram_hasher(self, model_path: str, device: torch.device | str | None = None) -> None:
+        if self.engram_layout is None:
+            return
+        target_device = device if device is not None else self.device
+        if target_device is not None and torch.device(target_device).type == 'meta':
+            return
+        self.engram_hasher = EngramHasher(
+            layout=self.engram_layout,
+            model_path=model_path,
+            compressed_vocab_size=self.args.engram_compressed_vocab_size,
+            pad_token_id=self.args.engram_pad_token_id,
+            device=target_device,
+        )
+
+    def get_input_embeddings(self):
+        return self.embed
+
+    def get_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.norm(hidden_states)
+        head_dtype = self.head.weight.dtype
+        if hidden_states.dtype != head_dtype:
+            hidden_states = hidden_states.to(dtype=head_dtype)
+        return self.head(hidden_states)
+
+    def update_weights(self):
+        if getattr(self.config, 'tie_word_embeddings', False):
+            self.head.weight = self.embed.weight
+
+    def on_sleep(self, level: int = 1) -> None:
+        for layer in self.layers:
+            if layer.engram is not None:
+                layer.engram.on_sleep(level)
+
+    def on_wakeup(self) -> None:
+        for layer in self.layers:
+            if layer.engram is not None:
+                layer.engram.on_wakeup()
+
+    @staticmethod
+    def _reject_image_inputs(context: StepContext, kwargs: Mapping[str, Any]) -> None:
+        for key in ('pixel_values', 'images', 'vision_groups', 'grid_thw', 'image_grid_thw'):
+            val = kwargs.get(key)
+            if val is not None and (not isinstance(val, (list, tuple)) or len(val) > 0):
+                raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+        if context is None:
+            return
+        if getattr(context, 'is_chunk_multimodal', False):
+            raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+        mm = getattr(context, 'input_multimodals', None)
+        if mm and any(bool(item) for item in mm):
+            raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+        vis = getattr(context, 'vision_inputs', None)
+        if vis is not None:
+            if (vis.input_multimodals and any(bool(item) for item in vis.input_multimodals)) or (
+                vis.input_embeddings and any(bool(item) for item in vis.input_embeddings)
+            ):
+                raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+
+    def _compute_rotary_pair(
+        self,
+        rotary_emb: nn.Module,
+        rope_ref: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        half = self.args.rope_head_dim // 2
+        cos, sin = rotary_emb(rope_ref, position_ids)
+        return cos[0, :, :half].contiguous(), sin[0, :, :half].contiguous()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        position_ids: torch.Tensor,
+        past_key_values: list | None = None,
+        attn_metadata: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        state_ids: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
+        if state_ids is None:
+            raise RuntimeError('DeepSeek-V4.1 requires state_ids to provide stable cache slots.')
+
+        context = self.ctx_mgr.current_context()
+        self._reject_image_inputs(context, kwargs)
+
+        safe_state_ids = state_ids.to(torch.long)
+        v41_meta = V41AttentionMetadata.from_step_context(
+            attn_metadata, context, window_size=self.args.window_size, slot=safe_state_ids
+        )
+        caches = V4Caches(
+            named_state_caches=context.named_state_caches,
+            block_caches=context.block_caches,
+        )
+
+        engram_hashes = None
+        if self.engram_layout is not None:
+            if self.engram_hasher is None:
+                model_path = self._resolve_model_path()
+                if not _has_tokenizer_json(model_path):
+                    raise RuntimeError(
+                        'DeepSeek-V4.1 Engram requires tokenizer.json via config._model_path or load_external_weights.'
+                    )
+                self._init_engram_hasher(model_path, device=position_ids.device)
+            if input_ids is None:
+                raise ValueError('DeepSeek-V4.1 with Engram requires input_ids alongside inputs_embeds.')
+            history_cache = caches.state_cache(V41_ENGRAM_HISTORY_CACHE_NAME, 0)
+            history_lengths = v41_meta.start_pos
+            engram_hashes = self.engram_hasher(
+                input_ids,
+                context.q_seqlens,
+                history_lengths,
+                safe_state_ids,
+                history_cache,
+                image_mask=None,
+            )
+
+        if inputs_embeds is not None:
+            h = inputs_embeds
+        else:
+            if input_ids is None:
+                raise ValueError('Either input_ids or inputs_embeds must be provided.')
+            h = self.embed(input_ids)
+
+        rope_ref = torch.empty(0, dtype=torch.float32, device=h.device)
+        cos_plain, sin_plain = self._compute_rotary_pair(self.rotary_emb_plain, rope_ref, position_ids)
+        rotary_pos_emb_plain = (cos_plain, sin_plain, -sin_plain)
+
+        cos_comp, sin_comp = self._compute_rotary_pair(self.rotary_emb_compress, rope_ref, position_ids)
+        rotary_pos_emb_compress = (cos_comp, sin_comp, -sin_comp)
+
+        compress_pos_emb: dict[int, tuple[torch.Tensor, torch.Tensor]] = {1: (cos_comp, sin_comp)}
+        if self._has_r2_layers:
+            cidx_r2 = (position_ids // 2) * 2
+            compress_pos_emb[2] = self._compute_rotary_pair(self.rotary_emb_compress, rope_ref, cidx_r2)
+
+        all_routed_experts = None
+        if self.enable_return_routed_experts:
+            num_tokens = h.size(0) * h.size(1)
+            all_routed_experts = position_ids.new_full(
+                (num_tokens, self.args.n_layers, self.args.n_activated_experts),
+                torch.iinfo(torch.uint16).max,
+                dtype=torch.uint16,
+            )
+
+        h = h.unsqueeze(2).repeat(1, 1, self.args.hc_mult, 1)
+        pre_mix = h.new_zeros(h.size(0), h.size(1), self.args.hc_mult, dtype=torch.float32)
+        pre_mix[..., 0] = 1.0
+
+        shared_state = V41SharedStepState()
+        for layer in self.layers:
+            if layer.engram is not None:
+                assert engram_hashes is not None
+                h = layer.engram(h, engram_hashes[:, layer.engram.layer_hash_index, :], image_mask=None)
+            ratio = layer.attn.compress_ratio
+            if ratio > 0:
+                rot_emb = rotary_pos_emb_compress
+                comp_emb = compress_pos_emb[ratio]
+            else:
+                rot_emb = rotary_pos_emb_plain
+                comp_emb = None
+            h, pre_mix = layer(
+                h,
+                v41_meta,
+                safe_state_ids,
+                caches,
+                shared_state,
+                pre_mix,
+                rotary_pos_emb=rot_emb,
+                compress_pos_emb=comp_emb,
+                image_mask=None,
+                all_routed_experts=all_routed_experts,
+            )
+
+        h = self.layers[-1].hc_prepost.pre_reduce(h, pre_mix, h.dtype)
+        if all_routed_experts is not None:
+            return dict(hidden_states=h, all_routed_experts=all_routed_experts)
+        return h
+
+    def prepare_inputs_for_generation(
+        self,
+        past_key_values: list[list[torch.Tensor]],
+        inputs_embeds: torch.Tensor | None = None,
+        context: StepContext = None,
+    ):
+        return dict(
+            input_ids=context.input_ids,
+            position_ids=context.position_ids,
+            past_key_values=past_key_values,
+            attn_metadata=context.attn_metadata,
+            inputs_embeds=inputs_embeds,
+            state_ids=context.state_offsets,
+        )
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Return whether ``name`` is excluded from Pass-1 streaming (symmetric across ranks)."""
+        if name in self._engram_embed_names:
+            return True
+        if name in _IMAGE_EXACT_KEYS or name.startswith(_UNUSED_PREFIXES):
+            return True
+        match = _LAYER_PREFIX_RE.match(name)
+        if match is not None and int(match.group(1)) >= self.args.n_layers:
+            return True
+        return False
+
+    def load_external_weights(
+        self,
+        model_path: str,
+        runai_uri: str | None = None,
+        device: torch.device | str | None = None,
+        runai_config: dict | None = None,
+    ) -> None:
+        """Pass-2 loader for huge Engram embedding tables excluded from Pass-1 streaming."""
+        if model_path:
+            self.config._model_path = model_path
+        if self.engram_layout is None:
+            return
+
+        resolved_path = self._resolve_model_path(model_path)
+        if not resolved_path:
+            raise RuntimeError('DeepSeek-V4.1 load_external_weights requires a valid local metadata model_path.')
+        if self.engram_hasher is None:
+            if not _has_tokenizer_json(resolved_path):
+                raise FileNotFoundError(
+                    f'DeepSeek-V4.1 Engram requires tokenizer.json in {resolved_path!r}.'
+                )
+            self._init_engram_hasher(resolved_path, device=device)
+
+        dist_ctx = get_dist_manager().current_context()
+        tp_world_size, _ = get_tp_world_rank('attn')
+        tp_group = dist_ctx.tp_group if tp_world_size > 1 else None
+        for layer in self.layers:
+            if layer.engram is None:
+                continue
+            weight_name, scale_name = V41Engram.embed_tensor_names(layer.layer_id)
+            prefix = f'layers.{layer.layer_id}.engram.embed'
+            layer.engram.load_embed_from_source(
+                model_path=resolved_path,
+                runai_uri=runai_uri,
+                tensor_name_prefix=prefix,
+                tp_group=tp_group,
+                device=device,
+                runai_config=runai_config,
+            )
+            if not layer.engram.store.is_loaded:
+                raise RuntimeError(f'Failed to load external Engram weights for layer {layer.layer_id}.')
+            self._loaded_external_keys.add(weight_name)
+            self._loaded_external_keys.add(scale_name)
+
+        missing_external = self._engram_embed_names - self._loaded_external_keys
+        if missing_external:
+            raise RuntimeError(f'Missing external Engram weights: {sorted(missing_external)}.')
+
+    def _is_quantized(self) -> bool:
+        return getattr(self.config, 'quantization_config', None) is not None
+
+    def expected_checkpoint_weight_names(self, include_external: bool = False) -> set[str]:
+        """Return the exact set of checkpoint tensor names owned by this model."""
+        args = self.args
+        quantized = self._is_quantized()
+        kv_sources = set(args.kv_source_layer_ids)
+        idx_sources = set(args.index_source_layer_ids)
+        engram_layers = set(self.engram_layout.layer_ids) if self.engram_layout is not None else set()
+
+        expected = {'embed.weight', 'norm.weight', 'head.weight'}
+        for lid in range(args.n_layers):
+            prefix = f'layers.{lid}'
+            expected.update((
+                f'{prefix}.attn_norm.weight',
+                f'{prefix}.ffn_norm.weight',
+                f'{prefix}.hc_attn_base',
+                f'{prefix}.hc_attn_fn',
+                f'{prefix}.hc_attn_scale',
+                f'{prefix}.hc_ffn_base',
+                f'{prefix}.hc_ffn_fn',
+                f'{prefix}.hc_ffn_scale',
+                f'{prefix}.attn.attn_sink',
+                f'{prefix}.attn.q_norm.weight',
+                f'{prefix}.attn.kv_norm.weight',
+                f'{prefix}.ffn.gate.weight',
+                f'{prefix}.ffn.gate.bias',
+                f'{prefix}.ffn.gate.bias_vl',
+            ))
+            for proj in ('wq_a', 'wq_b', 'wkv', 'wo_a', 'wo_b'):
+                expected.add(f'{prefix}.attn.{proj}.weight')
+                if quantized:
+                    expected.add(f'{prefix}.attn.{proj}.scale')
+            if lid in kv_sources:
+                expected.add(f'{prefix}.attn.compressor.norm.weight')
+                expected.add(f'{prefix}.attn.compressor.wkv.weight')
+                if args.compress_ratios[lid] > 1:
+                    expected.add(f'{prefix}.attn.compressor.wgate.weight')
+            if lid in idx_sources:
+                expected.add(f'{prefix}.attn.indexer.wq_b.weight')
+                if quantized:
+                    expected.add(f'{prefix}.attn.indexer.wq_b.scale')
+                expected.add(f'{prefix}.attn.indexer.weights_proj.weight')
+                if lid in kv_sources:
+                    expected.add(f'{prefix}.attn.indexer.wk.weight')
+                    expected.add(f'{prefix}.attn.indexer.k_norm.weight')
+            if lid in engram_layers:
+                expected.add(f'{prefix}.engram.wkv.weight')
+                if quantized:
+                    expected.add(f'{prefix}.engram.wkv.scale')
+                expected.add(f'{prefix}.engram.q_weight')
+                expected.add(f'{prefix}.engram.k_weight')
+                if include_external:
+                    expected.update(V41Engram.embed_tensor_names(lid))
+            for proj in ('w1', 'w2', 'w3'):
+                expected.add(f'{prefix}.ffn.shared_experts.{proj}.weight')
+                if quantized:
+                    expected.add(f'{prefix}.ffn.shared_experts.{proj}.scale')
+            for eid in range(args.n_routed_experts):
+                for proj in ('w1', 'w2', 'w3'):
+                    expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.weight')
+                    expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.scale')
+        return expected
+
+    def get_missing_checkpoint_weights(self, include_external: bool = False) -> set[str]:
+        """Return expected checkpoint keys that have not yet been loaded."""
+        expected = self.expected_checkpoint_weight_names(include_external=include_external)
+        loaded = self._loaded_checkpoint_keys
+        if include_external:
+            loaded = loaded | self._loaded_external_keys
+        return expected - loaded
+
+    def process_weights_after_loading(self) -> None:
+        """Verify weight pairing and completeness once all shards have streamed."""
+        if self._load_buffers:
+            raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
+        if self._loaded_checkpoint_keys:
+            missing = self.get_missing_checkpoint_weights(include_external=False)
+            if missing:
+                sample = sorted(missing)[:10]
+                raise RuntimeError(
+                    f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
+                )
+
+    def _load_wo_a(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        o_groups = self.args.o_groups
+        if not self._is_quantized():
+            if not name.endswith('.weight') or name not in params_dict:
+                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            grouped = weight.view(o_groups, -1, weight.size(-1)).transpose(-1, -2)
+            load_weight(params_dict[name], grouped)
+            return
+
+        if name.endswith('.weight'):
+            weight_name = name
+            scale_name = name[:-7] + '.scale'
+        elif name.endswith('.scale'):
+            scale_name = name
+            weight_name = name[:-6] + '.weight'
+        else:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+
+        if weight_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+
+        self._load_buffers[name] = weight
+        if weight_name not in self._load_buffers or scale_name not in self._load_buffers:
+            return
+        w_tensor = self._load_buffers.pop(weight_name)
+        s_tensor = self._load_buffers.pop(scale_name)
+        dequantized = _dequantize_wo_a_shard(w_tensor, s_tensor, world_size=1, rank=0)
+        grouped = dequantized.view(o_groups, -1, dequantized.size(-1)).transpose(-1, -2)
+        load_weight(params_dict[weight_name], grouped)
+
+    def _load_weights_attn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        if '.wo_a.' in name:
+            self._load_wo_a(name, weight, params_dict)
+            return
+        target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+        if target_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+        load_weight(params_dict[target_name], weight)
+
+    def _load_weights_ffn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        if '.shared_experts.' in name:
+            target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+            for param_name, shard_name, shard_id in _STACKED_SHARED_EXPERT_MAPPING:
+                if shard_name in target_name:
+                    mapped = target_name.replace(shard_name, param_name)
+                    if mapped not in params_dict:
+                        raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                    load_weight(params_dict[mapped], weight, shard_id=shard_id)
+                    return
+            if target_name not in params_dict:
+                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            load_weight(params_dict[target_name], weight)
+            return
+
+        mapped_expert = _map_v41_expert_param_name(name)
+        if mapped_expert is not None:
+            param_name, expert_id, shard_id = mapped_expert
+            if not (0 <= expert_id < self.args.n_routed_experts) or param_name not in params_dict:
+                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            load_weight(params_dict[param_name], weight, expert_id=expert_id, shard_id=shard_id)
+            return
+
+        if name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+        load_weight(params_dict[name], weight)
+
+    def _load_weights_engram(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+        if target_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+        load_weight(params_dict[target_name], weight)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        """Strictly load Pass-1 checkpoint weights (no ``model.`` prefix)."""
+        params_dict = dict(self.named_parameters())
+        for name, loaded_weight in weights:
+            if self.is_unused_checkpoint_weight(name):
+                continue
+            if '.ffn.' in name:
+                self._load_weights_ffn(name, loaded_weight, params_dict)
+            elif '.attn.' in name:
+                self._load_weights_attn(name, loaded_weight, params_dict)
+            elif '.engram.' in name:
+                self._load_weights_engram(name, loaded_weight, params_dict)
+            else:
+                if name not in params_dict:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                load_weight(params_dict[name], loaded_weight)
+            self._loaded_checkpoint_keys.add(name)
