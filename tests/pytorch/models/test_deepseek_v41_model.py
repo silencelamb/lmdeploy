@@ -164,7 +164,12 @@ def _load_ref_inference_model():
         sys.modules.update(saved)
 
 
-def _build_ctx_for_config(hf_config, *, enable_return_routed_experts: bool = False):
+def _build_ctx_for_config(
+    hf_config,
+    *,
+    enable_return_routed_experts: bool = False,
+    enable_deterministic: bool = False,
+):
     from lmdeploy.pytorch.config import QuantizationConfig
     from lmdeploy.pytorch.models.patch import BuildModelContext
 
@@ -172,6 +177,7 @@ def _build_ctx_for_config(hf_config, *, enable_return_routed_experts: bool = Fal
     return BuildModelContext(
         quant_config=qcfg,
         enable_return_routed_experts=enable_return_routed_experts,
+        enable_deterministic=enable_deterministic,
         fp32_lm_head=False,
         tie_word_embeddings=False,
     )
@@ -575,14 +581,29 @@ class TestDeepseekV41MathParity:
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
 class TestDeepseekV41TinyForward:
 
-    def _init_deterministic_tiny_model(self, cfg, device, *, enable_return_routed_experts: bool = True):
+    def _init_deterministic_tiny_model(
+        self,
+        cfg,
+        device,
+        *,
+        enable_return_routed_experts: bool = True,
+        enable_deterministic: bool = False,
+        ctx_mgr=None,
+        weight_std: float = 0.05,
+        expert_scale_exp: int = 122,
+    ):
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
-        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=enable_return_routed_experts)
-        ctx_mgr = StepContextManager(bm_ctx)
+        bm_ctx = _build_ctx_for_config(
+            cfg,
+            enable_return_routed_experts=enable_return_routed_experts,
+            enable_deterministic=enable_deterministic,
+        )
+        if ctx_mgr is None:
+            ctx_mgr = StepContextManager(bm_ctx)
         with build_model_context(bm_ctx):
             model = DeepseekV41ForCausalLM(cfg, ctx_mgr, dtype=torch.bfloat16, device=device)
 
@@ -605,10 +626,10 @@ class TestDeepseekV41TinyForward:
                     idx = torch.randint(0, vals.numel(), p.shape, device=device)
                     p.view(torch.uint8).copy_(vals[idx])
                 elif p.dtype == torch.float8_e8m0fnu:
-                    # Scale = 2^-5 = 1/32 (exponent 122) to keep MoE outputs well-scaled.
-                    p.view(torch.uint8).fill_(122)
+                    # Keep MoE outputs well-scaled before backend weight packing.
+                    p.view(torch.uint8).fill_(expert_scale_exp)
                 else:
-                    p.normal_(0.0, 0.05)
+                    p.normal_(0.0, weight_std)
         process_weights_after_loading(model)
         model.eval()
         return model, ctx_mgr
@@ -620,6 +641,10 @@ class TestDeepseekV41TinyForward:
         geom = BlockCacheGeometry(logical_block_size=64, kernel_block_size=64)
         collect_block_cache_requests(model, BlockCacheRequestContext(geometry=geom))
 
+        ratios = list(cfg.compress_ratios)[:cfg.num_hidden_layers]
+        kv_sources = [lid for lid in cfg.kv_source_layer_ids if lid < cfg.num_hidden_layers]
+        r2_sources = [lid for lid in kv_sources if ratios[lid] == 2]
+        r1_sources = [lid for lid in kv_sources if ratios[lid] == 1]
         named_state = {
             'v41_window_kv_fp8': torch.zeros(
                 (cfg.num_hidden_layers, num_slots, cfg.sliding_window, 584),
@@ -627,7 +652,8 @@ class TestDeepseekV41TinyForward:
                 device=device,
             ),
             'v41_compress_state_r2': {
-                1: torch.zeros((num_slots, 2, 2, cfg.head_dim), dtype=torch.float32, device=device),
+                lid: torch.zeros((num_slots, 2, 2, cfg.head_dim), dtype=torch.float32, device=device)
+                for lid in r2_sources
             },
             'v41_engram_history': {
                 0: torch.full((num_slots, 3), -1, dtype=torch.int32, device=device),
@@ -635,17 +661,28 @@ class TestDeepseekV41TinyForward:
         }
 
         class _StateView:
+            def __init__(self, data):
+                self._data = data
+
             def layer(self, name, lid):
-                entry = named_state[name]
+                entry = self._data[name]
                 return entry[lid]
 
         block_caches = {
-            'v41_compressed_kv_r2_fp8': torch.zeros((1, num_blocks, 32, 584), dtype=torch.float8_e4m3fn, device=device),
-            'v41_index_kv_r2': torch.zeros((1, num_blocks, 32, 1, 132), dtype=torch.uint8, device=device),
-            'v41_compressed_kv_r1_fp8': torch.zeros((1, num_blocks, 64, 584), dtype=torch.float8_e4m3fn, device=device),
-            'v41_index_kv_r1': torch.zeros((1, num_blocks, 64, 1, 132), dtype=torch.uint8, device=device),
+            'v41_compressed_kv_r2_fp8': torch.zeros(
+                (max(1, len(r2_sources)), num_blocks, 32, 584), dtype=torch.float8_e4m3fn, device=device
+            ),
+            'v41_index_kv_r2': torch.zeros(
+                (max(1, len(r2_sources)), num_blocks, 32, 1, 132), dtype=torch.uint8, device=device
+            ),
+            'v41_compressed_kv_r1_fp8': torch.zeros(
+                (max(1, len(r1_sources)), num_blocks, 64, 584), dtype=torch.float8_e4m3fn, device=device
+            ),
+            'v41_index_kv_r1': torch.zeros(
+                (max(1, len(r1_sources)), num_blocks, 64, 1, 132), dtype=torch.uint8, device=device
+            ),
         }
-        return _StateView(), block_caches
+        return _StateView(named_state), block_caches
 
     def _run_step(
         self,
@@ -1145,3 +1182,736 @@ class TestDeepseekV41TinyForward:
             assert captured['model_path'] == '/tmp/fake_v41'
             assert captured['runai_uri'] == 's3://bucket/model'
             assert captured['tensor_name_prefix'] == 'layers.1.engram.embed'
+
+
+def _make_engram_v41_config(
+    *,
+    hidden_size: int = 256,
+    hc_sinkhorn_iters: int = 5,
+    engram_layer_ids: list[int] | None = None,
+    n_routed_experts: int = 4,
+    num_experts_per_tok: int = 1,
+    model_path: str | None = None,
+):
+    from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
+    from lmdeploy.pytorch.models.deepseek_v41.engram import EngramLayout
+
+    e_layers = [1] if engram_layer_ids is None else list(engram_layer_ids)
+    e_num_emb: list[int] = []
+    if e_layers:
+        layout = EngramLayout.from_config({
+            'engram_layer_ids': e_layers,
+            'engram_max_ngram_size': 4,
+            'engram_vocab_size': 16,
+            'engram_n_heads': 1,
+            'engram_head_dim': 32,
+        })
+        assert layout is not None
+        e_num_emb = list(layout.num_embeddings)
+    text_cfg = {
+        'vocab_size': 256,
+        'hidden_size': hidden_size,
+        'moe_intermediate_size': 128,
+        'num_hidden_layers': 4,
+        'num_attention_heads': 8,
+        'num_key_value_heads': 1,
+        'head_dim': 512,
+        'qk_rope_head_dim': 64,
+        'q_lora_rank': 64,
+        'o_lora_rank': 64,
+        'o_groups': 4,
+        'hidden_act': 'silu',
+        'swiglu_limit': 10.0,
+        'rms_norm_eps': 1e-20,
+        'attention_bias': False,
+        'tie_word_embeddings': False,
+        'max_position_embeddings': 1048576,
+        'rope_theta': 10000,
+        'rope_scaling': {
+            'rope_type': 'yarn',
+            'factor': 16,
+            'beta_fast': 32,
+            'beta_slow': 1,
+            'original_max_position_embeddings': 65536,
+        },
+        'n_routed_experts': n_routed_experts,
+        'n_shared_experts': 1,
+        'num_experts_per_tok': num_experts_per_tok,
+        'scoring_func': 'sqrtsoftplus',
+        'topk_method': 'noaux_tc',
+        'norm_topk_prob': True,
+        'routed_scaling_factor': 1.5,
+        'sliding_window': 128,
+        # L0: cr=0, L1: cr=2 (kv+idx source), L2: cr=1 (kv+idx+cand source), L3: cr=1 (idx consumer)
+        'compress_ratios': [0, 2, 1, 1],
+        'compress_rope_theta': 160000,
+        'kv_source_layer_ids': [1, 2],
+        'index_source_layer_ids': [1, 2, 3],
+        'index_n_heads': 8,
+        'index_head_dim': 128,
+        'index_topk': 16,
+        'candidate_source_layer_id': 2,
+        'candidate_topk_blocks': 4,
+        'candidate_block_size': 8,
+        'hc_mult': 4,
+        'hc_sinkhorn_iters': hc_sinkhorn_iters,
+        'hc_eps': 1e-6,
+        'engram_layer_ids': e_layers,
+        'engram_num_embeddings': e_num_emb,
+        'engram_max_ngram_size': 4 if e_layers else 1,
+        'engram_vocab_size': 16 if e_layers else 0,
+        'engram_n_heads': 1 if e_layers else 0,
+        'engram_head_dim': 32 if e_layers else 0,
+        'engram_pad_token_id': 2,
+        'engram_compressed_vocab_size': 256 if e_layers else 0,
+        'num_nextn_predict_layers': 0,
+        'dspark_block_size': 0,
+        'dspark_noise_token_id': None,
+        'dspark_target_layer_ids': [],
+    }
+    return DeepseekV41Config(
+        architectures=['DeepseekV41ForCausalLM'],
+        dtype='bfloat16',
+        bos_token_id=0,
+        eos_token_id=1,
+        pad_token_id=2,
+        image_token_id=129264,
+        quantization_config=None,
+        expert_dtype='fp4',
+        text_config=text_cfg,
+        vision_config=None,
+        _model_path=model_path,
+    )
+
+
+def _write_tiny_engram_ckpt(ckpt_dir: Path, cfg) -> None:
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    from lmdeploy.pytorch.models.deepseek_v41.engram import EngramLayout, V41Engram
+
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    vocab = {f'tok{i}': i for i in range(cfg.vocab_size)}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token='tok0'))
+    tok.save(str(ckpt_dir / 'tokenizer.json'))
+
+    layout = EngramLayout.from_config(cfg.text_config)
+    if layout is None:
+        return
+    gen = torch.Generator().manual_seed(1234)
+    tensors: dict[str, torch.Tensor] = {}
+    weight_map: dict[str, str] = {}
+    shard_name = 'model-engram.safetensors'
+    for lid, n_rows in zip(layout.layer_ids, layout.num_embeddings):
+        w_name, s_name = V41Engram.embed_tensor_names(lid)
+        w_fp8 = (torch.randn((n_rows, layout.head_dim), generator=gen) * 0.5).to(torch.float8_e4m3fn)
+        s_u8 = torch.randint(120, 128, (n_rows, layout.head_dim // 32), generator=gen, dtype=torch.uint8)
+        tensors[w_name] = w_fp8
+        tensors[s_name] = s_u8.view(torch.float8_e8m0fnu)
+        weight_map[w_name] = shard_name
+        weight_map[s_name] = shard_name
+    save_file(tensors, str(ckpt_dir / shard_name))
+    (ckpt_dir / 'model.safetensors.index.json').write_text(json.dumps({'metadata': {}, 'weight_map': weight_map}))
+
+
+def _load_model_engram_tables(model, ckpt_dir: Path, shm_dir: Path, device: torch.device) -> None:
+    if model.engram_hasher is None and model.engram_layout is not None:
+        model._init_engram_hasher(str(ckpt_dir), device=device)
+    for layer in model.layers:
+        if layer.engram is not None:
+            layer.engram.load_embed_from_source(str(ckpt_dir), device=device, shm_dir=str(shm_dir), chunk_bytes=512)
+
+
+def _close_model_engram_tables(model) -> None:
+    for layer in model.layers:
+        if layer.engram is not None:
+            layer.engram.store.close()
+
+
+def _make_batch_step(
+    token_ids_1d: list[int],
+    q_lens: list[int],
+    kv_lens: list[int],
+    slot_ids: list[int],
+    block_offsets: list[list[int]],
+    state_view,
+    block_caches,
+    device: torch.device,
+    *,
+    is_decoding: bool,
+    num_gpu_blocks: int = 8,
+    model_config=None,
+):
+    from lmdeploy.pytorch.backends.attention import AttentionMetadata
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.model_inputs import StepContext
+
+    input_ids = torch.tensor([token_ids_1d], dtype=torch.long, device=device)
+    pos_list: list[int] = []
+    for ql, kvl in zip(q_lens, kv_lens):
+        pos_list.extend(range(kvl - ql, kvl))
+    position_ids = torch.tensor([pos_list], dtype=torch.long, device=device)
+    q_seqlens = torch.tensor(q_lens, dtype=torch.int32, device=device)
+    kv_seqlens = torch.tensor(kv_lens, dtype=torch.int32, device=device)
+    q_start_loc = torch.tensor([sum(q_lens[:i]) for i in range(len(q_lens))], dtype=torch.int32, device=device)
+    bo = torch.tensor(block_offsets, dtype=torch.int32, device=device)
+    s_ids = torch.tensor(slot_ids, dtype=torch.long, device=device)
+    attn_meta = AttentionMetadata(
+        is_decoding=is_decoding,
+        block_offsets=bo,
+        q_start_loc=q_start_loc,
+        q_seqlens=q_seqlens,
+        kv_seqlens=kv_seqlens,
+        fill_seqlens=q_seqlens,
+        quant_policy=0,
+    )
+    cache_cfg = CacheConfig(
+        max_batches=max(4, len(q_lens)),
+        block_size=64,
+        num_cpu_blocks=2,
+        num_gpu_blocks=num_gpu_blocks,
+        window_size=-1,
+    )
+    cache_cfg.kernel_block_size = 64
+    step_ctx = StepContext(
+        input_ids=input_ids,
+        model_config=model_config,
+        cache_config=cache_cfg,
+        block_offsets=bo,
+        position_ids=position_ids,
+        attention_mask=None,
+        q_seqlens=q_seqlens,
+        kv_seqlens=kv_seqlens,
+        q_start_loc=q_start_loc,
+        kv_caches=[],
+        is_decoding=is_decoding,
+        sum_kv_seqlen=sum(kv_lens),
+        max_kv_seqlen=max(kv_lens),
+        max_q_seqlen=max(q_lens),
+        attn_metadata=attn_meta,
+        state_offsets=s_ids,
+        named_state_caches=state_view,
+        block_caches=block_caches,
+    )
+    return step_ctx, dict(
+        input_ids=input_ids,
+        position_ids=position_ids,
+        past_key_values=[],
+        attn_metadata=attn_meta,
+        inputs_embeds=None,
+        state_ids=s_ids,
+    )
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+class TestDeepseekV41C8cPerfAndCudaGraph:
+    _init_deterministic_tiny_model = TestDeepseekV41TinyForward._init_deterministic_tiny_model
+    _allocate_caches = TestDeepseekV41TinyForward._allocate_caches
+    _run_step = TestDeepseekV41TinyForward._run_step
+
+    def test_shifted_mhc_5120_and_l0_presum_parity_and_refresh(self, tmp_path, monkeypatch):
+        """Verify fused TileLang shifted mHC-5120 + L0 pre-sum parity, boundary count, fallback, and refresh."""
+        if torch.cuda.get_device_capability()[0] < 9:
+            pytest.skip('SM90+ required for shifted_mhc_5120')
+
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import presum_hc_fn
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        device = torch.device('cuda:0')
+        ckpt_dir = tmp_path / 'ckpt'
+        cfg = _make_engram_v41_config(hidden_size=5120, hc_sinkhorn_iters=20, engram_layer_ids=[1])
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+        cfg._model_path = str(ckpt_dir)
+
+        # Deterministic build context keeps L0 pre-sum disabled and skips shifted_mhc warmup.
+        det_model, _ = self._init_deterministic_tiny_model(
+            cfg, device, enable_return_routed_experts=False, enable_deterministic=True
+        )
+        assert det_model.enable_deterministic is True
+        assert det_model._l0_hc_attn_fn_sum is None
+        assert det_model._shifted_mhc_warmed is False
+        _close_model_engram_tables(det_model)
+        del det_model
+
+        model, ctx_mgr = self._init_deterministic_tiny_model(
+            cfg,
+            device,
+            enable_return_routed_experts=False,
+            enable_deterministic=False,
+            weight_std=0.01,
+            expert_scale_exp=116,
+        )
+        try:
+            _load_model_engram_tables(model, ckpt_dir, tmp_path / 'shm', device)
+            assert model._shifted_mhc_warmed is True
+            assert model._l0_hc_attn_fn_sum is not None
+            assert torch.equal(model._l0_hc_attn_fn_sum, presum_hc_fn(model.layers[0].hc_attn_fn, 4))
+            assert model._engram_stream is not None
+            # Separate gate biases so tiny rounding cannot flip top-1 routing across fused vs fallback.
+            with torch.no_grad():
+                for lid, blk in enumerate(model.layers):
+                    blk.ffn.gate.bias.zero_()
+                    blk.ffn.gate.bias[lid % 4] = 2.0
+
+            orig_fused = v41_model_mod.shifted_mhc_post_proj_norm
+            orig_l0 = v41_model_mod.l0_hc_mixes
+            counts = {'fused': 0, 'l0': 0}
+
+            def _spy_fused(*args, **kwargs):
+                counts['fused'] += 1
+                return orig_fused(*args, **kwargs)
+
+            def _spy_l0(*args, **kwargs):
+                counts['l0'] += 1
+                return orig_l0(*args, **kwargs)
+
+            monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', _spy_fused)
+            monkeypatch.setattr(v41_model_mod, 'l0_hc_mixes', _spy_l0)
+
+            def _compare_run(
+                tokens: list[int],
+                is_decoding: bool,
+                expected_fused: int,
+                *,
+                min_cos: float = 0.9999,
+                max_abs_tol: float = 1e-2,
+            ):
+                st_f, bc_f = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
+                st_r, bc_r = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
+                counts['fused'] = 0
+                counts['l0'] = 0
+                model.enable_deterministic = False
+                h_f, lg_f = self._run_step(
+                    model, ctx_mgr, st_f, bc_f, tokens, 0, slot_id=0, block_offsets=[1, 2, 3], is_decoding=is_decoding
+                )
+                assert counts['fused'] == expected_fused
+                assert counts['l0'] == 1
+
+                counts['fused'] = 0
+                counts['l0'] = 0
+                model.enable_deterministic = True
+                h_r, lg_r = self._run_step(
+                    model, ctx_mgr, st_r, bc_r, tokens, 0, slot_id=0, block_offsets=[1, 2, 3], is_decoding=is_decoding
+                )
+                assert counts['fused'] == 0
+                assert counts['l0'] == 0
+                model.enable_deterministic = False
+
+                cos_h = F.cosine_similarity(h_f.reshape(-1, 5120).float(), h_r.reshape(-1, 5120).float(), dim=-1)
+                assert float(cos_h.min()) > min_cos, f'T={len(tokens)} hidden cos={float(cos_h.min())}'
+                max_diff_h = float((h_f.float() - h_r.float()).abs().max())
+                assert max_diff_h <= max_abs_tol, f'T={len(tokens)} hidden max_diff={max_diff_h}'
+                cos_lg = F.cosine_similarity(lg_f.reshape(-1, 256).float(), lg_r.reshape(-1, 256).float(), dim=-1)
+                assert float(cos_lg.min()) > min_cos, f'T={len(tokens)} logits cos={float(cos_lg.min())}'
+
+            # 4 layers with Engram on L1: 4 attn->ffn + 3 ffn->attn - 1 (L0->L1 Engram) = 6 interior boundaries.
+            _compare_run([7], is_decoding=True, expected_fused=6)  # tile_n=2
+            _compare_run(list(range(1, 17)), is_decoding=False, expected_fused=6)  # tile_n=6
+            # M > 128 skips shifted_mhc_post_proj_norm while keeping l0_hc_mixes (allow tiny top-k tie drift).
+            toks_129 = [i % 200 + 3 for i in range(129)]
+            _compare_run(toks_129, is_decoding=False, expected_fused=0, min_cos=0.995, max_abs_tol=0.05)
+            # Without l0_hc_mixes, M > 128 fallback matches deterministic 7-kernel bitwise.
+            saved_l0_sum = model._l0_hc_attn_fn_sum
+            model._l0_hc_attn_fn_sum = None
+            try:
+                st_a, bc_a = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
+                st_b, bc_b = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
+                model.enable_deterministic = False
+                h_a, _ = self._run_step(model, ctx_mgr, st_a, bc_a, toks_129, 0, 0, [1, 2, 3], is_decoding=False)
+                model.enable_deterministic = True
+                h_b, _ = self._run_step(model, ctx_mgr, st_b, bc_b, toks_129, 0, 0, [1, 2, 3], is_decoding=False)
+                model.enable_deterministic = False
+                assert torch.equal(h_a, h_b)
+            finally:
+                model._l0_hc_attn_fn_sum = saved_l0_sum
+
+            # Verify L0 pre-sum refreshes after in-place RL weight update + process_weights_after_loading().
+            old_sum = model._l0_hc_attn_fn_sum.clone()
+            with torch.no_grad():
+                model.layers[0].hc_attn_fn.mul_(-0.75).add_(0.005)
+            model.process_weights_after_loading()
+            assert not torch.equal(model._l0_hc_attn_fn_sum, old_sum)
+            assert torch.equal(model._l0_hc_attn_fn_sum, presum_hc_fn(model.layers[0].hc_attn_fn, 4))
+            _compare_run([42], is_decoding=True, expected_fused=6)
+
+            # Verify dim=5120 fused mHC + L0 pre-sum + UVA Engram captures and replays with zero host syncs.
+            monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', orig_fused)
+            monkeypatch.setattr(v41_model_mod, 'l0_hc_mixes', orig_l0)
+            st_g, bc_g = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
+            st_e, bc_e = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
+            ctx_w, kw_w = _make_batch_step([5], [1], [1], [0], [[0, 1]], st_g, bc_g, device, is_decoding=True)
+            with ctx_mgr.context(ctx_w), torch.inference_mode():
+                _ = model(**kw_w)
+            ctx_e1, kw_e1 = _make_batch_step([5], [1], [1], [0], [[0, 1]], st_e, bc_e, device, is_decoding=True)
+            with ctx_mgr.context(ctx_e1), torch.inference_mode():
+                _ = model(**kw_e1)
+            torch.cuda.synchronize()
+
+            graph = torch.cuda.CUDAGraph()
+            cap_stream = torch.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch.cuda.current_stream(device))
+            try:
+                with torch.cuda.stream(cap_stream), ctx_mgr.context(ctx_w), torch.inference_mode():
+                    with torch.cuda.graph(graph, stream=cap_stream):
+                        torch.cuda.set_sync_debug_mode('error')
+                        h_buf = model(**kw_w)
+                        lg_buf = model.get_logits(h_buf)
+                        torch.cuda.set_sync_debug_mode(0)
+                    torch.cuda.set_sync_debug_mode('error')
+                    kw_w['input_ids'].fill_(19)
+                    kw_w['position_ids'].fill_(1)
+                    kw_w['attn_metadata'].kv_seqlens.fill_(2)
+                    graph.replay()
+                    torch.cuda.set_sync_debug_mode(0)
+                torch.cuda.current_stream(device).wait_stream(cap_stream)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+
+            ctx_e2, kw_e2 = _make_batch_step([19], [1], [2], [0], [[0, 1]], st_e, bc_e, device, is_decoding=True)
+            with ctx_mgr.context(ctx_e2), torch.inference_mode():
+                h_ref = model(**kw_e2)
+                lg_ref = model.get_logits(h_ref)
+            cos_g = F.cosine_similarity(lg_buf.reshape(-1).float(), lg_ref.reshape(-1).float(), dim=-1).item()
+            assert cos_g > 0.9999, f'dim=5120 CUDA graph replay cos={cos_g}'
+            del graph
+            torch.cuda.synchronize()
+        finally:
+            _close_model_engram_tables(model)
+
+    @pytest.mark.parametrize('placement', ['cpu', 'gpu'])
+    def test_async_engram_prefetch_parity(self, tmp_path, monkeypatch, placement):
+        """Verify async Engram prefetch matches inline bitwise and skips long CPU eager prefills."""
+        from lmdeploy.pytorch.models.deepseek_v41.engram import V41Engram
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', placement)
+        device = torch.device('cuda:0')
+        ckpt_dir = tmp_path / f'ckpt_{placement}'
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1, 3])
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+        cfg._model_path = str(ckpt_dir)
+
+        model, ctx_mgr = self._init_deterministic_tiny_model(cfg, device, enable_return_routed_experts=True)
+        try:
+            _load_model_engram_tables(model, ckpt_dir, tmp_path / f'shm_{placement}', device)
+            if placement == 'cpu':
+                assert model.layers[1].engram.store.has_uva
+                assert model.layers[3].engram.store.has_uva
+
+            orig_pf = V41Engram.prefetch_local
+            orig_fwd = V41Engram.forward
+            pf_layers: list[int] = []
+            fwd_had_pf: list[int] = []
+
+            def _spy_pf(self_eng, *args, **kwargs):
+                res = orig_pf(self_eng, *args, **kwargs)
+                if res is not None:
+                    pf_layers.append(self_eng.layer_id)
+                return res
+
+            def _spy_fwd(self_eng, *args, **kwargs):
+                if kwargs.get('prefetched') is not None:
+                    fwd_had_pf.append(self_eng.layer_id)
+                return orig_fwd(self_eng, *args, **kwargs)
+
+            monkeypatch.setattr(V41Engram, 'prefetch_local', _spy_pf)
+            monkeypatch.setattr(V41Engram, 'forward', _spy_fwd)
+
+            st_pf, bc_pf = self._allocate_caches(model, cfg, device, num_blocks=20, num_slots=4)
+            st_in, bc_in = self._allocate_caches(model, cfg, device, num_blocks=20, num_slots=4)
+            ctx_pf, kw_pf = _make_batch_step(
+                [11, 22, 33, 44], [1, 1, 1, 1], [1, 1, 1, 1], [0, 1, 2, 3],
+                [[0, 1], [2, 3], [4, 5], [6, 7]], st_pf, bc_pf, device, is_decoding=True, num_gpu_blocks=20
+            )
+            with ctx_mgr.context(ctx_pf), torch.inference_mode():
+                out_pf = model(**kw_pf)
+                lg_pf = model.get_logits(out_pf['hidden_states'])
+            assert pf_layers == [1, 3]
+            assert fwd_had_pf == [1, 3]
+
+            # Force prefetch_local -> None (also exercises the zero-prefetch stream join guard).
+            monkeypatch.setattr(V41Engram, 'prefetch_local', lambda self_eng, *a, **k: None)
+            fwd_had_pf.clear()
+            ctx_in, kw_in = _make_batch_step(
+                [11, 22, 33, 44], [1, 1, 1, 1], [1, 1, 1, 1], [0, 1, 2, 3],
+                [[0, 1], [2, 3], [4, 5], [6, 7]], st_in, bc_in, device, is_decoding=True, num_gpu_blocks=20
+            )
+            with ctx_mgr.context(ctx_in), torch.inference_mode():
+                out_in = model(**kw_in)
+                lg_in = model.get_logits(out_in['hidden_states'])
+            assert fwd_had_pf == []
+            assert torch.equal(out_pf['hidden_states'], out_in['hidden_states'])
+            assert torch.equal(lg_pf, lg_in)
+            assert torch.equal(out_pf['all_routed_experts'], out_in['all_routed_experts'])
+
+            # Long eager CPU prefill (> _ENGRAM_UVA_MAX_TOKENS) stays on pinned-staging inline path.
+            if placement == 'cpu':
+                monkeypatch.setattr(V41Engram, 'prefetch_local', _spy_pf)
+                pf_layers.clear()
+                fwd_had_pf.clear()
+                st_long, bc_long = self._allocate_caches(model, cfg, device, num_blocks=20, num_slots=2)
+                long_tokens = [i % 250 + 3 for i in range(1025)]
+                ctx_l, kw_l = _make_batch_step(
+                    long_tokens, [1025], [1025], [0], [list(range(17))],
+                    st_long, bc_long, device, is_decoding=False, num_gpu_blocks=20
+                )
+                with ctx_mgr.context(ctx_l), torch.inference_mode():
+                    _ = model(**kw_l)
+                assert pf_layers == []
+                assert fwd_had_pf == []
+        finally:
+            _close_model_engram_tables(model)
+
+    def test_cudagraph_bucket_cap_and_support_gate(self, tmp_path, monkeypatch):
+        """Verify block_offsets bucket cap (321,977 -> 256), DP alignment, and UVA support gate."""
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch.model_inputs import step_ctx_manager
+        from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
+
+        device = torch.device('cuda:0')
+        ckpt_dir = tmp_path / 'ckpt_gate'
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+        cfg._model_path = str(ckpt_dir)
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        model, ctx_mgr = self._init_deterministic_tiny_model(cfg, device, enable_return_routed_experts=False)
+        try:
+            _load_model_engram_tables(model, ckpt_dir, tmp_path / 'shm_uva', device)
+            st, bc = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
+
+            with step_ctx_manager(ctx_mgr):
+                ctx_pre, kw_pre = _make_batch_step([1], [1], [1], [0], [[0]], st, bc, device, is_decoding=False)
+                with ctx_mgr.context(ctx_pre):
+                    assert model.support_cuda_graph(**kw_pre) is False
+
+                ctx_dec, kw_dec = _make_batch_step(
+                    [1, 2], [1, 1], [1, 1], [0, 1], [[0], [0]], st, bc, device, is_decoding=True, num_gpu_blocks=321977
+                )
+                with ctx_mgr.context(ctx_dec):
+                    assert model.support_cuda_graph(**kw_dec) is True
+                    # get_cudagraph_extra_key is called by CUDAGraphRunner without attn_metadata in kwargs.
+                    assert model.get_cudagraph_extra_key(state_ids=kw_dec['state_ids']) == (256, )
+                    gm = CudaGraphMeta(
+                        max_batchs=4,
+                        max_tokens=4,
+                        num_blocks=321977,
+                        is_decoding=True,
+                        device=device,
+                        input_buffers={},
+                        output_buffers={},
+                        vocab_size=256,
+                        is_ssm=True,
+                        block_size=64,
+                        decode_query_len=1,
+                    )
+                    bufs = model.make_buffers_cudagraph(gm, **kw_dec)
+                    assert gm.num_blocks == 256
+                    assert bufs['block_offsets'].shape == (4, 256)
+                    assert bufs['state_ids'].shape == (4, )
+
+                # Crossing 256 -> 257 blocks doubles the bucket to 512.
+                ctx_256, _ = _make_batch_step(
+                    [1], [1], [1], [0], [[0] * 256], st, bc, device, is_decoding=True, num_gpu_blocks=321977
+                )
+                ctx_257, _ = _make_batch_step(
+                    [1], [1], [1], [0], [[0] * 257], st, bc, device, is_decoding=True, num_gpu_blocks=321977
+                )
+                with ctx_mgr.context(ctx_256):
+                    assert model.get_cudagraph_extra_key() == (256, )
+                with ctx_mgr.context(ctx_257):
+                    assert model.get_cudagraph_extra_key() == (512, )
+
+                # DP ranks with different trailing padding widths agree via dp_meta.max_kv_seqlen.
+                ctx_300, kw_300 = _make_batch_step(
+                    [1], [1], [128], [0], [[0] * 300], st, bc, device, is_decoding=True, num_gpu_blocks=321977
+                )
+                ctx_300.dp_meta = SimpleNamespace(max_kv_seqlen=128, dp_is_decoding=True)
+                gm.input_buffers = bufs
+                with ctx_mgr.context(ctx_300):
+                    assert model.get_cudagraph_extra_key() == (256, )
+                    filled = model.fill_buffers_cudagraph(gm, **kw_300)
+                    assert filled['attn_metadata'].block_offsets.shape == (4, 256)
+
+                # Without dp_meta, wider block_offsets into a smaller bucket must raise rather than truncate.
+                ctx_bad, kw_bad = _make_batch_step(
+                    [1], [1], [128], [0], [[0] * 300], st, bc, device, is_decoding=True, num_gpu_blocks=321977
+                )
+                with ctx_mgr.context(ctx_bad), pytest.raises(ValueError, match='exceeds CUDA graph bucket capacity'):
+                    model.fill_buffers_cudagraph(gm, **kw_bad)
+
+                # Reload CPU Engram with UVA disabled -> support_cuda_graph returns False cleanly.
+                monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+                _load_model_engram_tables(model, ckpt_dir, tmp_path / 'shm_nouva', device)
+                assert not model.layers[1].engram.store.has_uva
+                with ctx_mgr.context(ctx_dec):
+                    assert model.support_cuda_graph(**kw_dec) is False
+        finally:
+            _close_model_engram_tables(model)
+
+    @pytest.mark.parametrize('enable_r3', [False, True])
+    def test_cudagraph_capture_and_replay_end_to_end(self, tmp_path, monkeypatch, enable_r3):
+        """End-to-end CUDASingleGraphRunner + CUDAGraph replay with Engram UVA, padded state_ids, and R3."""
+        from lmdeploy.pytorch.backends.cuda.graph_runner.full_graph import CUDASingleGraphRunner
+        from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder
+        from lmdeploy.pytorch.model_inputs import step_ctx_manager
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        device = torch.device('cuda:0')
+        ckpt_dir = tmp_path / f'ckpt_cg_{enable_r3}'
+        cfg = _make_engram_v41_config(
+            hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1, 3], n_routed_experts=8, num_experts_per_tok=2
+        )
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+        cfg._model_path = str(ckpt_dir)
+        model_cfg = DeepseekV41ModelConfigBuilder.build(cfg, model_path=str(ckpt_dir), tp=1)
+        assert bool(model_cfg.states_shapes)
+
+        model, ctx_mgr = self._init_deterministic_tiny_model(cfg, device, enable_return_routed_experts=enable_r3)
+        # Separate gate biases so tiny numerical rounding cannot flip top-2 experts across runs.
+        with torch.no_grad():
+            for lid, blk in enumerate(model.layers):
+                blk.ffn.gate.bias.zero_()
+                blk.ffn.gate.bias[lid % 8] = 2.0
+                blk.ffn.gate.bias[(lid * 3 + 1) % 8] = 1.0
+        try:
+            _load_model_engram_tables(model, ckpt_dir, tmp_path / f'shm_cg_{enable_r3}', device)
+            st_g, bc_g = self._allocate_caches(model, cfg, device, num_blocks=16, num_slots=6)
+            st_e, bc_e = self._allocate_caches(model, cfg, device, num_blocks=16, num_slots=6)
+
+            # Seed slot 0 (which must remain untouched by padded slot=-1 rows!) and active slots 1, 2.
+            sentinel_win = torch.ones_like(st_g._data['v41_window_kv_fp8'][:, 0]).clone()
+            st_g._data['v41_window_kv_fp8'][:, 0].copy_(sentinel_win)
+            st_g._data['v41_engram_history'][0][0].copy_(torch.tensor([7, 8, 9], dtype=torch.int32, device=device))
+
+            runner = CUDASingleGraphRunner(
+                model,
+                max_batches=4,
+                max_tokens=4,
+                num_blocks=321977,
+                is_decoding=True,
+                decode_query_len=1,
+                pool=torch.cuda.graphs.graph_pool_handle(),
+                model_config=model_cfg,
+                device=device,
+            )
+
+            # Step 1 (capture with batch=2 padded into max_batches=4; capture returns warmup output).
+            # Physical block 0 is reserved by CacheConfigBuilder (num_reserved_gpu_blocks=1) for padded graph rows.
+            ctx_g1, kw_g1 = _make_batch_step(
+                [10, 20], [1, 1], [1, 1], [1, 2], [[1, 2], [3, 4]],
+                st_g, bc_g, device, is_decoding=True, num_gpu_blocks=16, model_config=model_cfg
+            )
+            run_stream = torch.cuda.Stream(device=device)
+            run_stream.wait_stream(torch.cuda.current_stream(device))
+            orig_model_fwd = runner._model_forward
+
+            def _checked_model_fwd(*args, **kwargs):
+                # Enforce zero host syncs strictly during capture body (capture_begin/end itself syncs).
+                if torch.cuda.is_current_stream_capturing():
+                    torch.cuda.set_sync_debug_mode('error')
+                    try:
+                        return orig_model_fwd(*args, **kwargs)
+                    finally:
+                        torch.cuda.set_sync_debug_mode(0)
+                return orig_model_fwd(*args, **kwargs)
+
+            monkeypatch.setattr(runner, '_model_forward', _checked_model_fwd)
+            with (
+                step_ctx_manager(ctx_mgr),
+                torch.cuda.stream(run_stream),
+                ctx_mgr.context(ctx_g1),
+                torch.inference_mode(),
+            ):
+                out_g1 = runner.capture(**kw_g1)
+                lg_g1 = model.get_logits(out_g1['hidden_states'])
+            torch.cuda.current_stream(device).wait_stream(run_stream)
+            assert runner.meta.num_blocks == 256
+            assert runner.meta.input_buffers['block_offsets'].shape == (4, 256)
+
+            ctx_e1, kw_e1 = _make_batch_step(
+                [10, 20], [1, 1], [1, 1], [1, 2], [[1, 2], [3, 4]],
+                st_e, bc_e, device, is_decoding=True, num_gpu_blocks=16, model_config=model_cfg
+            )
+            with ctx_mgr.context(ctx_e1), torch.inference_mode():
+                out_e1 = model.make_output_buffers(model(**kw_e1))
+                lg_e1 = model.get_logits(out_e1['hidden_states'])
+            torch.testing.assert_close(lg_g1, lg_e1, atol=2e-2, rtol=2e-2)
+
+            # Step 2 (replay with updated tokens/positions/kv_seqlens) under strict zero-sync enforcement.
+            ctx_g2, kw_g2 = _make_batch_step(
+                [35, 45], [1, 1], [2, 2], [1, 2], [[1, 2], [3, 4]],
+                st_g, bc_g, device, is_decoding=True, num_gpu_blocks=16, model_config=model_cfg
+            )
+            next_ids = torch.tensor([[60, 70]], dtype=torch.long, device=device)
+            next_pos = torch.tensor([[2, 2]], dtype=torch.long, device=device)
+            next_kv = torch.tensor([3, 3], dtype=torch.int32, device=device)
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode('error')
+            try:
+                with (
+                    step_ctx_manager(ctx_mgr),
+                    torch.cuda.stream(run_stream),
+                    ctx_mgr.context(ctx_g2),
+                    torch.inference_mode(),
+                ):
+                    out_g2 = runner.forward(**kw_g2)
+                    lg_g2 = model.get_logits(out_g2['hidden_states'])
+                    # Also test direct CUDAGraph replay with in-place mutation of the runner's graph input buffers.
+                    runner.meta.input_buffers['input_ids'][:, :2].copy_(next_ids)
+                    runner.meta.input_buffers['position_ids'][:, :2].copy_(next_pos)
+                    runner.meta.input_buffers['kv_seqlens'][:2].copy_(next_kv)
+                    runner._graph.replay()
+                    out_g3 = model.get_outputs_cudagraph(runner.meta.output_buffers, input_ids=kw_g2['input_ids'])
+                    lg_g3 = model.get_logits(out_g3['hidden_states'])
+                torch.cuda.current_stream(device).wait_stream(run_stream)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+
+            ctx_e2, kw_e2 = _make_batch_step(
+                [35, 45], [1, 1], [2, 2], [1, 2], [[1, 2], [3, 4]],
+                st_e, bc_e, device, is_decoding=True, num_gpu_blocks=16, model_config=model_cfg
+            )
+            ctx_e3, kw_e3 = _make_batch_step(
+                [60, 70], [1, 1], [3, 3], [1, 2], [[1, 2], [3, 4]],
+                st_e, bc_e, device, is_decoding=True, num_gpu_blocks=16, model_config=model_cfg
+            )
+            with torch.inference_mode():
+                with ctx_mgr.context(ctx_e2):
+                    out_e2 = model.make_output_buffers(model(**kw_e2))
+                    lg_e2 = model.get_logits(out_e2['hidden_states'])
+                with ctx_mgr.context(ctx_e3):
+                    out_e3 = model.make_output_buffers(model(**kw_e3))
+                    lg_e3 = model.get_logits(out_e3['hidden_states'])
+
+            assert out_g2['hidden_states'].shape == (1, 2, 256)
+            assert out_g3['hidden_states'].shape == (1, 2, 256)
+            cos2 = F.cosine_similarity(lg_g2.reshape(-1, 256).float(), lg_e2.reshape(-1, 256).float(), dim=-1)
+            cos3 = F.cosine_similarity(lg_g3.reshape(-1, 256).float(), lg_e3.reshape(-1, 256).float(), dim=-1)
+            assert float(cos2.min()) > 0.9999, f'step2 cos={cos2.tolist()}'
+            assert float(cos3.min()) > 0.9999, f'step3 cos={cos3.tolist()}'
+            torch.testing.assert_close(lg_g2, lg_e2, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(lg_g3, lg_e3, atol=2e-2, rtol=2e-2)
+            if enable_r3:
+                assert out_g2['all_routed_experts'].shape == (2, 4, 2)
+                assert out_g3['all_routed_experts'].shape == (2, 4, 2)
+                assert torch.equal(out_g2['all_routed_experts'], out_e2['all_routed_experts'])
+                assert torch.equal(out_g3['all_routed_experts'], out_e3['all_routed_experts'])
+            else:
+                assert 'all_routed_experts' not in out_g2
+
+            # Verify padded state_ids=-1 rows did not overwrite slot 0 window KV or Engram history.
+            assert torch.equal(st_g._data['v41_window_kv_fp8'][:, 0], sentinel_win)
+            assert torch.equal(
+                st_g._data['v41_engram_history'][0][0], torch.tensor([7, 8, 9], dtype=torch.int32, device=device)
+            )
+            del runner
+            torch.cuda.synchronize()
+        finally:
+            _close_model_engram_tables(model)

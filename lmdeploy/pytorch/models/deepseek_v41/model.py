@@ -33,13 +33,20 @@ from lmdeploy.pytorch.consts import (
 )
 from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
+from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
+    can_use_shifted_mhc_5120,
+    l0_hc_mixes,
+    presum_hc_fn,
+    shifted_mhc_post_proj_norm,
+    warmup_shifted_mhc_5120,
+)
 from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
 from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, Expert, V4Caches, _load_vector_shard
 from lmdeploy.pytorch.models.patch import get_build_model_context
-from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
+from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_o_proj
@@ -48,7 +55,7 @@ from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.utils import get_logger
 
-from .engram import EngramHasher, EngramLayout, V41Engram
+from .engram import _ENGRAM_UVA_MAX_TOKENS, EngramHasher, EngramLayout, V41Engram
 
 logger = get_logger('lmdeploy')
 
@@ -60,6 +67,10 @@ _STACKED_SHARED_EXPERT_MAPPING = (
     ('.w13', '.w1', 0),
     ('.w13', '.w3', 1),
 )
+# Minimum paged block-table bucket for decode CUDA graphs (256 * 64 = 16,384 tokens,
+# matching the default candidate window) so graphs never size index buffers to
+# num_gpu_blocks (~320K blocks on 4x H200 due to V4.1's 1,790 B/tok KV footprint).
+_V41_CUDAGRAPH_MIN_BLOCK_BUCKET = 256
 
 
 @contextmanager
@@ -851,8 +862,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self.args = V41Args.from_config(config)
         args = self.args
 
+        build_ctx = get_build_model_context()
         self.routed_experts_shape = (args.n_layers, args.n_activated_experts)
-        self.enable_return_routed_experts = get_build_model_context().enable_return_routed_experts
+        self.enable_return_routed_experts = build_ctx.enable_return_routed_experts
+        self.enable_deterministic = build_ctx.enable_deterministic
 
         text_cfg = getattr(config, 'text_config', config)
         engram_layout = EngramLayout.from_config(text_cfg)
@@ -939,6 +952,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._load_buffers: dict[str, torch.Tensor] = {}
         self._loaded_checkpoint_keys: set[str] = set()
         self._loaded_external_keys: set[str] = set()
+        self.register_buffer('_l0_hc_attn_fn_sum', None, persistent=False)
+        self._shifted_mhc_warmed = False
+        self._engram_stream: torch.cuda.Stream | None = None
+        self._engram_stream_device: torch.device | None = None
+        self._engram_fork_ev: torch.cuda.Event | None = None
+        self._engram_done_events: dict[int, torch.cuda.Event] = {}
 
     def _resolve_model_path(self, model_path: str | None = None) -> str | None:
         if model_path:
@@ -973,9 +992,234 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             hidden_states = hidden_states.to(dtype=head_dtype)
         return self.head(hidden_states)
 
+    def _refresh_l0_hc_presum(self) -> None:
+        """Cache ``presum_hc_fn(layers[0].hc_attn_fn)`` for identical L0 input streams."""
+        if self.enable_deterministic or len(self.layers) == 0 or self.layers[0].engram is not None:
+            self._l0_hc_attn_fn_sum = None
+            return
+        hc_fn = self.layers[0].hc_attn_fn
+        if hc_fn.device.type == 'meta':
+            self._l0_hc_attn_fn_sum = None
+            return
+        self._l0_hc_attn_fn_sum = presum_hc_fn(hc_fn.detach(), self.args.hc_mult)
+
+    def _ensure_engram_stream(self, device: torch.device) -> None:
+        """Lazily allocate per-device side stream and reusable fork/join events."""
+        if device.type != 'cuda':
+            return
+        dev_idx = torch.cuda.current_device() if device.index is None else device.index
+        norm_device = torch.device('cuda', dev_idx)
+        if self._engram_stream is not None and self._engram_stream_device == norm_device:
+            return
+        self._engram_stream = torch.cuda.Stream(device=norm_device)
+        self._engram_fork_ev = torch.cuda.Event()
+        self._engram_done_events = {
+            layer.layer_id: torch.cuda.Event()
+            for layer in self.layers
+            if layer.engram is not None
+        }
+        # Sentinel event used only if a forked stream produces zero prefetches.
+        self._engram_done_events[-1] = torch.cuda.Event()
+        self._engram_stream_device = norm_device
+
+    @staticmethod
+    def _can_prefetch_engram(layer: V41Block, num_tokens: int, is_decoding: bool, is_capturing: bool) -> bool:
+        engram = layer.engram
+        if engram is None or not engram.store.is_loaded:
+            return False
+        if engram.store.placement == 'gpu':
+            return True
+        if not engram.store.has_uva:
+            return False
+        # Preserve the pinned-staging bulk copy path for long eager prefills (> _ENGRAM_UVA_MAX_TOKENS).
+        return is_decoding or is_capturing or num_tokens <= _ENGRAM_UVA_MAX_TOKENS
+
+    def _launch_engram_prefetch(
+        self,
+        engram_hashes: torch.Tensor,
+        out_dtype: torch.dtype,
+        num_tokens: int,
+        is_decoding: bool,
+    ) -> dict[int, tuple[torch.Tensor, torch.cuda.Event]]:
+        """Fork side stream for async local Engram gather+dequant (no NCCL collectives)."""
+        device = engram_hashes.device
+        if self.enable_deterministic or device.type != 'cuda' or num_tokens == 0:
+            return {}
+        is_capturing = torch.cuda.is_current_stream_capturing()
+        eligible = [
+            layer
+            for layer in self.layers
+            if self._can_prefetch_engram(layer, num_tokens, is_decoding, is_capturing)
+        ]
+        if not eligible:
+            return {}
+        if self._engram_stream is None or self._engram_stream_device != device:
+            if is_capturing:
+                return {}
+            self._ensure_engram_stream(device)
+
+        side = self._engram_stream
+        fork_ev = self._engram_fork_ev
+        assert side is not None and fork_ev is not None
+        main = torch.cuda.current_stream(device)
+        fork_ev.record(main)
+        side.wait_event(fork_ev)
+
+        prefetched: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        for layer in eligible:
+            engram = layer.engram
+            assert engram is not None
+            pf = engram.prefetch_local(
+                engram_hashes[:, engram.layer_hash_index, :],
+                side,
+                out_dtype=out_dtype,
+            )
+            if pf is not None:
+                done_ev = self._engram_done_events.get(layer.layer_id)
+                if done_ev is None:
+                    done_ev = torch.cuda.Event()
+                    self._engram_done_events[layer.layer_id] = done_ev
+                done_ev.record(side)
+                prefetched[layer.layer_id] = (pf, done_ev)
+
+        if not prefetched:
+            # Keep every forked side stream joined back to main for CUDA graph capture.
+            join_ev = self._engram_done_events.get(-1)
+            if join_ev is None:
+                join_ev = torch.cuda.Event()
+                self._engram_done_events[-1] = join_ev
+            join_ev.record(side)
+            main.wait_event(join_ev)
+        return prefetched
+
+    def _cudagraph_block_bucket(
+        self,
+        context: StepContext | None,
+        *,
+        attn_metadata: Any = None,
+        max_gpu_blocks: int | None = None,
+        block_size: int | None = None,
+    ) -> int:
+        """Compute a power-of-two paged block-table width bucket for decode CUDA graphs."""
+        cache_cfg = None if context is None else getattr(context, 'cache_config', None)
+        bs = block_size if block_size is not None else getattr(cache_cfg, 'block_size', None)
+        bs = int(bs) if bs is not None and int(bs) > 0 else 64
+
+        max_pos_blocks = max(1, (self.args.max_position_embeddings + bs - 1) // bs)
+        gpu_blocks = max_gpu_blocks if max_gpu_blocks is not None else getattr(cache_cfg, 'num_gpu_blocks', None)
+        cap = min(max_pos_blocks, int(gpu_blocks)) if gpu_blocks is not None and int(gpu_blocks) > 0 else max_pos_blocks
+
+        dp_meta = None if context is None else getattr(context, 'dp_meta', None)
+        if dp_meta is not None:
+            # All DP ranks must select the same graph key (including dummy ranks).
+            dp_max_kv = getattr(dp_meta, 'max_kv_seqlen', None)
+            cur_blocks = (int(dp_max_kv) + bs - 1) // bs if dp_max_kv is not None and int(dp_max_kv) > 0 else cap
+        else:
+            bo = getattr(attn_metadata, 'block_offsets', None)
+            if bo is None and context is not None:
+                bo = getattr(context, 'block_offsets', None)
+                if bo is None:
+                    bo = getattr(getattr(context, 'attn_metadata', None), 'block_offsets', None)
+            cur_blocks = int(bo.size(1)) if bo is not None and bo.ndim >= 2 else 1
+
+        cur_blocks = max(1, cur_blocks)
+        target = max(_V41_CUDAGRAPH_MIN_BLOCK_BUCKET, cur_blocks)
+        bucket = 1 << (target - 1).bit_length()
+        return max(cur_blocks, min(bucket, cap))
+
+    def support_cuda_graph(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: list[list[torch.Tensor]],
+        attn_metadata: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs,
+    ) -> bool:
+        """Disable CUDA graphs outside decode or when CPU Engram lacks UVA."""
+        context = self.ctx_mgr.current_context()
+        if context is None or not context.global_is_decoding():
+            return False
+        for layer in self.layers:
+            engram = layer.engram
+            if (
+                engram is not None
+                and engram.store.is_loaded
+                and engram.store.placement == 'cpu'
+                and not engram.store.has_uva
+            ):
+                return False
+        return True
+
+    def get_cudagraph_extra_key(self, **kwargs) -> tuple:
+        """Key decode CUDA graphs by paged block-table bucket width."""
+        context = self.ctx_mgr.current_context()
+        return (self._cudagraph_block_bucket(context, attn_metadata=kwargs.get('attn_metadata')), )
+
+    def make_buffers_cudagraph(
+        self,
+        graph_meta: CudaGraphMeta,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: list[list[torch.Tensor]],
+        attn_metadata: Any,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs,
+    ):
+        """Cap ``graph_meta.num_blocks`` to the active bucket before allocating graph buffers."""
+        context = self.ctx_mgr.current_context()
+        bucket = self._cudagraph_block_bucket(
+            context,
+            attn_metadata=attn_metadata,
+            max_gpu_blocks=graph_meta.num_blocks,
+            block_size=graph_meta.block_size,
+        )
+        if bucket < graph_meta.num_blocks:
+            graph_meta.num_blocks = bucket
+        dev = torch.device(graph_meta.device)
+        if self.engram_layout is not None and dev.type == 'cuda':
+            self._ensure_engram_stream(dev)
+        return super().make_buffers_cudagraph(
+            graph_meta,
+            input_ids,
+            position_ids,
+            past_key_values,
+            attn_metadata,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+    def fill_buffers_cudagraph(
+        self,
+        graph_meta: CudaGraphMeta,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: list[list[torch.Tensor]],
+        attn_metadata: Any,
+        inputs_embeds: torch.Tensor,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        """Fill decode CUDA graph buffers, guarding trailing DP padding columns."""
+        graph_cols = graph_meta.input_buffers['block_offsets'].size(1)
+        bo = attn_metadata.block_offsets
+        if bo.size(1) > graph_cols:
+            context = self.ctx_mgr.current_context()
+            dp_meta = None if context is None else getattr(context, 'dp_meta', None)
+            dp_max_kv = None if dp_meta is None else getattr(dp_meta, 'max_kv_seqlen', None)
+            if dp_max_kv is not None and int(dp_max_kv) <= graph_cols * graph_meta.block_size:
+                attn_metadata.block_offsets = bo[:, :graph_cols]
+            else:
+                raise ValueError(
+                    f'block_offsets width {bo.size(1)} exceeds CUDA graph bucket capacity {graph_cols}.'
+                )
+        return super().fill_buffers_cudagraph(
+            graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds, **kwargs
+        )
+
     def update_weights(self):
         if getattr(self.config, 'tie_word_embeddings', False):
             self.head.weight = self.embed.weight
+        self._refresh_l0_hc_presum()
 
     def on_sleep(self, level: int = 1) -> None:
         for layer in self.layers:
@@ -1043,6 +1287,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         )
 
         engram_hashes = None
+        engram_prefetched: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
         if self.engram_layout is not None:
             if self.engram_hasher is None:
                 model_path = self._resolve_model_path()
@@ -1063,15 +1308,23 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 history_cache,
                 image_mask=None,
             )
+            prefetch_dtype = inputs_embeds.dtype if inputs_embeds is not None else self.embed.weight.dtype
+            engram_prefetched = self._launch_engram_prefetch(
+                engram_hashes,
+                out_dtype=prefetch_dtype,
+                num_tokens=engram_hashes.size(0),
+                is_decoding=v41_meta.is_decoding,
+            )
 
         if inputs_embeds is not None:
-            h = inputs_embeds
+            h_emb = inputs_embeds
         else:
             if input_ids is None:
                 raise ValueError('Either input_ids or inputs_embeds must be provided.')
-            h = self.embed(input_ids)
+            h_emb = self.embed(input_ids)
 
-        rope_ref = torch.empty(0, dtype=torch.float32, device=h.device)
+        num_tokens = h_emb.size(0) * h_emb.size(1)
+        rope_ref = torch.empty(0, dtype=torch.float32, device=h_emb.device)
         cos_plain, sin_plain = self._compute_rotary_pair(self.rotary_emb_plain, rope_ref, position_ids)
         rotary_pos_emb_plain = (cos_plain, sin_plain, -sin_plain)
 
@@ -1085,22 +1338,77 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
         all_routed_experts = None
         if self.enable_return_routed_experts:
-            num_tokens = h.size(0) * h.size(1)
             all_routed_experts = position_ids.new_full(
                 (num_tokens, self.args.n_layers, self.args.n_activated_experts),
                 torch.iinfo(torch.uint16).max,
                 dtype=torch.uint16,
             )
 
-        h = h.unsqueeze(2).repeat(1, 1, self.args.hc_mult, 1)
-        pre_mix = h.new_zeros(h.size(0), h.size(1), self.args.hc_mult, dtype=torch.float32)
-        pre_mix[..., 0] = 1.0
+        args = self.args
+        use_fused_mhc = (
+            not self.enable_deterministic
+            and self.dtype == torch.bfloat16
+            and can_use_shifted_mhc_5120(
+                num_tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h_emb.dtype, h_emb.device
+            )
+        )
+        l0_fn_sum = self._l0_hc_attn_fn_sum
+        use_l0_presum = (
+            not self.enable_deterministic
+            and num_tokens > 0
+            and l0_fn_sum is not None
+            and len(self.layers) > 0
+            and self.layers[0].engram is None
+            and h_emb.is_cuda
+            and l0_fn_sum.device == h_emb.device
+        )
 
+        h = h_emb.unsqueeze(2).repeat(1, 1, args.hc_mult, 1)
+        l0_attn_mixes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        l0_attn_in: torch.Tensor | None = None
+        pre_mix: torch.Tensor | None = None
+        if use_l0_presum:
+            assert l0_fn_sum is not None
+            l0 = self.layers[0]
+            l0_attn_mixes = l0_hc_mixes(
+                h_emb,
+                l0_fn_sum,
+                l0.hc_attn_scale,
+                l0.hc_attn_base,
+                rms_norm_eps=args.norm_eps,
+                hc_eps=args.hc_eps,
+                hc_mult=args.hc_mult,
+                sinkhorn_iters=args.hc_sinkhorn_iters,
+            )
+            l0_attn_in = l0.attn_norm(h_emb)
+        else:
+            pre_mix = h.new_zeros(h.size(0), h.size(1), args.hc_mult, dtype=torch.float32)
+            pre_mix[..., 0] = 1.0
+
+        # Deferred (sublayer_out, residual, prev_pre, prev_post, prev_comb) fused into
+        # the next interior boundary when shifted_mhc_post_proj_norm is active.
+        pending_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         shared_state = V41SharedStepState()
-        for layer in self.layers:
+        for lid, layer in enumerate(self.layers):
             if layer.engram is not None:
                 assert engram_hashes is not None
-                h = layer.engram(h, engram_hashes[:, layer.engram.layer_hash_index, :], image_mask=None)
+                if pending_post is not None:
+                    sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                    h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+                    pre_mix = prev_pre
+                    pending_post = None
+                pf_entry = engram_prefetched.pop(layer.layer_id, None)
+                pf_tensor = None
+                if pf_entry is not None:
+                    pf_tensor, done_ev = pf_entry
+                    torch.cuda.current_stream(h.device).wait_event(done_ev)
+                h = layer.engram(
+                    h,
+                    engram_hashes[:, layer.engram.layer_hash_index, :],
+                    image_mask=None,
+                    prefetched=pf_tensor,
+                )
+
             ratio = layer.attn.compress_ratio
             if ratio > 0:
                 rot_emb = rotary_pos_emb_compress
@@ -1108,19 +1416,91 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             else:
                 rot_emb = rotary_pos_emb_plain
                 comp_emb = None
-            h, pre_mix = layer(
-                h,
+
+            if not use_fused_mhc and not (lid == 0 and l0_attn_mixes is not None):
+                assert pre_mix is not None
+                h, pre_mix = layer(
+                    h,
+                    v41_meta,
+                    safe_state_ids,
+                    caches,
+                    shared_state,
+                    pre_mix,
+                    rotary_pos_emb=rot_emb,
+                    compress_pos_emb=comp_emb,
+                    image_mask=None,
+                    all_routed_experts=all_routed_experts,
+                )
+                continue
+
+            if lid == 0 and l0_attn_mixes is not None:
+                assert l0_attn_in is not None
+                attn_in = l0_attn_in
+                attn_pre, attn_post, attn_comb = l0_attn_mixes
+            elif pending_post is not None:
+                sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                h, attn_in, attn_pre, attn_post, attn_comb = shifted_mhc_post_proj_norm(
+                    sub_out,
+                    prev_res,
+                    prev_pre,
+                    prev_post,
+                    prev_comb,
+                    layer.hc_attn_fn,
+                    layer.hc_attn_scale,
+                    layer.hc_attn_base,
+                    layer.attn_norm.weight,
+                    rms_norm_eps=args.norm_eps,
+                    hc_eps=args.hc_eps,
+                )
+                pending_post = None
+            else:
+                assert pre_mix is not None
+                attn_pre, attn_post, attn_comb = layer.hc_prepost.hc_mixes(
+                    h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, args.norm_eps
+                )
+                attn_in = layer.attn_norm(layer.hc_prepost.pre_reduce(h, pre_mix, h.dtype))
+
+            attn_out = layer.attn(
+                attn_in,
                 v41_meta,
                 safe_state_ids,
                 caches,
                 shared_state,
-                pre_mix,
                 rotary_pos_emb=rot_emb,
                 compress_pos_emb=comp_emb,
-                image_mask=None,
-                all_routed_experts=all_routed_experts,
             )
 
+            if use_fused_mhc:
+                h, ffn_in, ffn_pre, ffn_post, ffn_comb = shifted_mhc_post_proj_norm(
+                    attn_out,
+                    h,
+                    attn_pre,
+                    attn_post,
+                    attn_comb,
+                    layer.hc_ffn_fn,
+                    layer.hc_ffn_scale,
+                    layer.hc_ffn_base,
+                    layer.ffn_norm.weight,
+                    rms_norm_eps=args.norm_eps,
+                    hc_eps=args.hc_eps,
+                )
+                ffn_out = layer.ffn(ffn_in, image_mask=None, all_routed_experts=all_routed_experts)
+                pending_post = (ffn_out, h, ffn_pre, ffn_post, ffn_comb)
+            else:
+                h = layer.hc_prepost.post_expand(attn_out, h, attn_post, attn_comb)
+                ffn_pre, ffn_post, ffn_comb = layer.hc_prepost.hc_mixes(
+                    h, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, args.norm_eps
+                )
+                ffn_in = layer.ffn_norm(layer.hc_prepost.pre_reduce(h, attn_pre, h.dtype))
+                ffn_out = layer.ffn(ffn_in, image_mask=None, all_routed_experts=all_routed_experts)
+                h = layer.hc_prepost.post_expand(ffn_out, h, ffn_post, ffn_comb)
+                pre_mix = ffn_pre
+
+        if pending_post is not None:
+            sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+            h = self.layers[-1].hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+            pre_mix = prev_pre
+        assert pre_mix is not None
         h = self.layers[-1].hc_prepost.pre_reduce(h, pre_mix, h.dtype)
         if all_routed_experts is not None:
             return dict(hidden_states=h, all_routed_experts=all_routed_experts)
@@ -1274,7 +1654,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         return expected - loaded
 
     def process_weights_after_loading(self) -> None:
-        """Verify weight pairing and completeness once all shards have streamed."""
+        """Verify weight pairing/completeness and prepare shifted mHC + Engram stream."""
         if self._load_buffers:
             raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
         if self._loaded_checkpoint_keys:
@@ -1284,6 +1664,22 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 raise RuntimeError(
                     f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
                 )
+        self._refresh_l0_hc_presum()
+        if len(self.layers) == 0:
+            return
+        dev = self.layers[0].hc_attn_fn.device
+        if dev.type != 'cuda':
+            return
+        args = self.args
+        if (
+            not self.enable_deterministic
+            and not self._shifted_mhc_warmed
+            and can_use_shifted_mhc_5120(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
+        ):
+            warmup_shifted_mhc_5120(dev, rms_norm_eps=args.norm_eps, hc_eps=args.hc_eps)
+            self._shifted_mhc_warmed = True
+        if self.engram_layout is not None:
+            self._ensure_engram_stream(dev)
 
     def _load_wo_a(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
         o_groups = self.args.o_groups
