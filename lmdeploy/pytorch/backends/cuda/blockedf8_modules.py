@@ -90,6 +90,67 @@ class TritonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
         return blocked_gemm_fp8(input_quant, input_scale, weight.t(), scale.t(), out_dtype=x.dtype)
 
 
+class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
+    """Block-32 FP8 linear that caches a BF16 dequantized weight in update_weights().
+
+    Canonical FP8 weights and float32 scales remain owned by the module so
+    online weight updates refresh cleanly without precision loss. The derived
+    BF16 weight is non-persistent and released when the module moves off CUDA
+    (e.g. during sleep).
+    """
+
+    def __init__(self,
+                 in_features: int,
+                 out_features: int,
+                 block_size: int,
+                 out_dtype: torch.dtype = torch.bfloat16,
+                 fp8_dtype: torch.dtype = torch.float8_e4m3fn):
+        super().__init__(in_features, out_features, block_size, out_dtype, fp8_dtype)
+        self._bf16_weight: torch.Tensor | None = None
+        self._needs_refresh: bool = False
+
+    def _dequantize(self, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        out_features, in_features = weight.shape
+        scale_rows, scale_cols = scale.shape
+        bs = self.block_size
+        aligned_out = scale_rows * bs
+        aligned_in = scale_cols * bs
+        if out_features == aligned_out and in_features == aligned_in:
+            w = weight.reshape(scale_rows, bs, scale_cols, bs)
+        else:
+            w = weight.new_zeros((aligned_out, aligned_in))
+            w[:out_features, :in_features].copy_(weight)
+            w = w.reshape(scale_rows, bs, scale_cols, bs)
+        dequant = (w.float() * scale.float()[:, None, :, None]).reshape(aligned_out, aligned_in)
+        if out_features != aligned_out or in_features != aligned_in:
+            dequant = dequant[:out_features, :in_features].contiguous()
+        target_dtype = self.out_dtype if self.out_dtype is not None else torch.bfloat16
+        return dequant.to(target_dtype)
+
+    def update_weights(self, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None):
+        if weight.device.type == 'meta':
+            self._bf16_weight = None
+            self._needs_refresh = False
+        else:
+            self._bf16_weight = self._dequantize(weight, scale)
+            self._needs_refresh = False
+        return weight, scale, bias
+
+    def release_weights(self):
+        """Drop the cached BF16 weight (e.g. on sleep offload)."""
+        if self._bf16_weight is not None:
+            self._needs_refresh = True
+        self._bf16_weight = None
+
+    def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
+        bf16_weight = self._bf16_weight
+        if bf16_weight is None or bf16_weight.device != weight.device or bf16_weight.shape != weight.shape:
+            bf16_weight = self._dequantize(weight, scale)
+        if bf16_weight.dtype != x.dtype:
+            bf16_weight = bf16_weight.to(x.dtype)
+        return torch.nn.functional.linear(x, bf16_weight)
+
+
 class GluonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     """Hopper Gluon blocked-FP8 linear implementation."""
 
@@ -367,6 +428,16 @@ def _has_gluon() -> bool:
     return True
 
 
+@functools.lru_cache
+def _is_sm90() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+
+
+def _supports_block32_bf16_dequant(block_size: int, dtype: torch.dtype | None, fp8_dtype: torch.dtype) -> bool:
+    return (_is_sm90() and block_size == 32 and dtype in (None, torch.bfloat16)
+            and fp8_dtype == torch.float8_e4m3fn)
+
+
 def _supports_deep_gemm(block_size: int, dtype: torch.dtype, fp8_dtype: torch.dtype) -> bool:
     return (_has_deep_gemm() and block_size == 128 and dtype == torch.bfloat16
             and fp8_dtype == torch.float8_e4m3fn)
@@ -397,6 +468,9 @@ def _build_linear_blocked_f8(
                     impl_cls = HopperSmallMLinearBlockedF8Impl
         elif _supports_gluon(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = GluonLinearBlockedF8Impl
+        elif (not enable_deterministic
+              and _supports_block32_bf16_dequant(spec.block_size, spec.output_dtype, spec.fp8_dtype)):
+            impl_cls = Block32BF16DequantLinearBlockedF8Impl
         else:
             impl_cls = TritonLinearBlockedF8Impl
     elif provider == 'deepgemm':
