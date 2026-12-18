@@ -1,6 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -449,3 +452,346 @@ def test_blocked_fp8_b32_triton_and_bf16_agree(monkeypatch):
     scale = ref.abs().max()
     torch.testing.assert_close(lin_triton(x).float() / scale, ref / scale, atol=5e-2, rtol=2e-2)
     torch.testing.assert_close(lin_bf16(x).float() / scale, ref / scale, atol=1e-2, rtol=1e-2)
+
+
+def _cos_diff(a: torch.Tensor, b: torch.Tensor) -> float:
+    af, bf = a.double(), b.double()
+    denom = (af.square() + bf.square()).sum().item()
+    if denom == 0.0:
+        return 0.0
+    return 1.0 - 2.0 * (af * bf).sum().item() / denom
+
+
+def _has_sm89_plus() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)
+
+
+_V41_DENSE_SHAPES = [
+    (1280, 5120),
+    (512, 5120),
+    (1792, 5120),
+    (8192, 1280),
+    (4096, 1280),
+    (5120, 2048),
+    (5120, 1024),
+    (1152, 5120),
+    (576, 5120),
+    (5120, 576),
+    (5120, 288),
+    (25600, 6144),
+    (32, 32),
+]
+
+
+@pytest.mark.skipif(not _has_sm89_plus(), reason='Requires CUDA SM89+')
+@torch.inference_mode()
+def test_fp8_b32_gemv_parity_all_v41_shapes():
+    from lmdeploy.pytorch.backends.cuda.blockedf8_modules import Block32BF16DequantLinearBlockedF8Impl
+    from lmdeploy.pytorch.kernels.cuda.blocked_gemv_fp8 import DEFAULT_MAX_M, fp8_b32_gemv, warmup_fp8_b32_gemv
+
+    assert DEFAULT_MAX_M == 4
+    assert warmup_fp8_b32_gemv('cuda'), 'CUDA FP8 b32 GEMV warmup failed unexpectedly on SM89+'
+
+    for idx, (n, k) in enumerate(_V41_DENSE_SHAPES):
+        w_dense, w_q, _, w_s = _make_block_fp8_weight(n, k, block_size=32, device='cuda', seed=100 + idx)
+        w_bf16 = w_dense.to(torch.bfloat16)
+        impl = Block32BF16DequantLinearBlockedF8Impl(k, n, 32, torch.bfloat16, torch.float8_e4m3fn)
+        impl._bf16_weight = w_bf16
+
+        for m in (0, 1, 2, 3, 4, 8):
+            x = torch.randn(m, k, dtype=torch.bfloat16, device='cuda')
+            out = impl.forward(x, w_q, w_s)
+            assert out.shape == (m, n)
+            assert out.dtype == torch.bfloat16
+            if m == 0:
+                continue
+            ref_f32 = (x.float() @ w_dense.T).to(torch.bfloat16)
+            ref_bf16 = torch.nn.functional.linear(x, w_bf16)
+            assert _cos_diff(out, ref_f32) < 5e-5, f'impl vs fp32 failed for ({m}, {n}, {k})'
+            assert _cos_diff(out, ref_bf16) < 5e-5, f'impl vs bf16 failed for ({m}, {n}, {k})'
+            if 1 <= m <= DEFAULT_MAX_M:
+                direct = fp8_b32_gemv(x, w_q, w_s)
+                assert torch.equal(out, direct)
+        del w_dense, w_q, w_s, w_bf16, impl
+
+
+@pytest.mark.skipif(not _has_sm89_plus(), reason='Requires CUDA SM89+')
+@torch.inference_mode()
+def test_fp8_b32_gemv_dispatch_merged_bias_nd_and_fallbacks(monkeypatch, caplog):
+    from lmdeploy.pytorch.backends.cuda import blockedf8_modules as mod
+    from lmdeploy.pytorch.kernels.cuda import blocked_gemv_fp8 as gemv_mod
+    from lmdeploy.pytorch.nn.linear.blocked_fp8 import BlockedF8Linear, MergedBlockedF8Linear
+
+    assert gemv_mod.warmup_fp8_b32_gemv('cuda')
+
+    # Verify MergedBlockedF8Linear (wq_a_wkv and shared_w13 shapes) routes through Block32BF16Dequant + GEMV.
+    if torch.cuda.get_device_capability()[0] == 9:
+        for k, splits in ((5120, [1280, 512]), (5120, [576, 576])):
+            merged = MergedBlockedF8Linear(
+                k, splits, bias=False, dtype=torch.bfloat16, device='cuda',
+                is_tp=False, scale_fmt='ue8m0', block_size=32,
+            )
+            assert isinstance(merged.impl, mod.Block32BF16DequantLinearBlockedF8Impl)
+            w_parts = []
+            for sid, out_s in enumerate(splits):
+                wd, wq, ws, _ = _make_block_fp8_weight(out_s, k, 32, device='cuda', seed=200 + sid)
+                merged.weight.weight_loader(merged.weight, wq, sid)
+                merged.weight_scale_inv.weight_loader(merged.weight_scale_inv, ws, sid)
+                w_parts.append(wd)
+            merged.update_weights()
+            w_cat = torch.cat(w_parts, dim=0)
+
+            calls = []
+            orig_try = mod.try_fp8_b32_gemv
+
+            def spy(x, w, s, *args, _orig=orig_try, _calls=calls, **kwargs):
+                res = _orig(x, w, s, *args, **kwargs)
+                _calls.append((x.size(0), res is not None))
+                return res
+
+            monkeypatch.setattr(mod, 'try_fp8_b32_gemv', spy)
+            for m in (1, 2, 4, 8):
+                x = torch.randn(m, k, dtype=torch.bfloat16, device='cuda')
+                out = merged(x)
+                ref = (x.float() @ w_cat.T).to(torch.bfloat16)
+                assert _cos_diff(out, ref) < 5e-5
+            assert calls == [(1, True), (2, True), (4, True)]
+            monkeypatch.undo()
+
+    # 3D input + bias on BlockedF8Linear.
+    lin = BlockedF8Linear(128, 64, bias=True, dtype=torch.bfloat16, device='cuda', scale_fmt='ue8m0', block_size=32)
+    wd, wq, ws, _ = _make_block_fp8_weight(64, 128, 32, device='cuda', seed=301)
+    bias = torch.randn(64, dtype=torch.bfloat16, device='cuda') * 0.2
+    lin.weight.weight_loader(lin.weight, wq)
+    lin.weight_scale_inv.weight_loader(lin.weight_scale_inv, ws)
+    lin.bias.weight_loader(lin.bias, bias)
+    lin.update_weights()
+    x3d = torch.randn(2, 2, 128, dtype=torch.bfloat16, device='cuda')
+    out3d = lin(x3d)
+    ref3d = (x3d.float() @ wd.T + bias.float()).to(torch.bfloat16)
+    assert out3d.shape == (2, 2, 64)
+    assert _cos_diff(out3d, ref3d) < 5e-5
+
+    # Unaligned N=48 falls back cleanly to cuBLAS BF16.
+    wu_d, wu_q, wu_s_e8, _ = _make_block_fp8_weight(48, 128, 32, device='cuda', seed=302)
+    wu_s = wu_s_e8.float()
+    assert not gemv_mod.can_use_fp8_b32_gemv(torch.randn(1, 128, dtype=torch.bfloat16, device='cuda'), wu_q, wu_s)
+    lin_u = BlockedF8Linear(128, 48, bias=False, dtype=torch.bfloat16, device='cuda', scale_fmt='ue8m0', block_size=32)
+    lin_u.weight.weight_loader(lin_u.weight, wu_q)
+    lin_u.weight_scale_inv.weight_loader(lin_u.weight_scale_inv, wu_s_e8)
+    lin_u.update_weights()
+    for m in (1, 2, 4):
+        xu = torch.randn(m, 128, dtype=torch.bfloat16, device='cuda')
+        assert _cos_diff(lin_u(xu), (xu.float() @ wu_d.T).to(torch.bfloat16)) < 5e-5
+
+    # Non-contiguous x and FP16 x fall back cleanly.
+    x_nc = torch.randn(128, 4, dtype=torch.bfloat16, device='cuda').t()
+    assert not x_nc.is_contiguous()
+    assert gemv_mod.try_fp8_b32_gemv(x_nc, wq, ws.float()) is None
+    assert _cos_diff(lin(x_nc), (x_nc.float() @ wd.T + bias.float()).to(torch.bfloat16)) < 5e-5
+
+    x_fp16 = torch.randn(2, 128, dtype=torch.float16, device='cuda')
+    assert gemv_mod.try_fp8_b32_gemv(x_fp16, wq, ws.float()) is None
+
+    # Env opt-out disables GEMV and matches reference via BF16 cuBLAS.
+    x2 = torch.randn(2, 128, dtype=torch.bfloat16, device='cuda')
+    monkeypatch.setenv('LMDEPLOY_V41_FP8_B32_GEMV', '0')
+    assert not gemv_mod.is_fp8_b32_gemv_enabled()
+    assert gemv_mod.try_fp8_b32_gemv(x2, wq, ws.float()) is None
+    assert _cos_diff(lin(x2), (x2.float() @ wd.T + bias.float()).to(torch.bfloat16)) < 5e-5
+
+    # Graceful single-warning fallback when load_inline fails (e.g. missing nvcc).
+    monkeypatch.setenv('LMDEPLOY_V41_FP8_B32_GEMV', '1')
+    arch = torch.cuda.get_device_capability()
+    monkeypatch.setattr(gemv_mod, '_EXT_CACHE', {})
+    monkeypatch.setattr(gemv_mod, '_EXT_FAILED', set())
+    monkeypatch.setattr(gemv_mod, '_try_load_ready', lambda build_dir, ext_name: None)
+    import torch.utils.cpp_extension as cpp_ext
+
+    monkeypatch.setattr(cpp_ext, 'load_inline', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('nvcc missing')))
+    with caplog.at_level('WARNING', logger='lmdeploy'):
+        assert gemv_mod.warmup_fp8_b32_gemv('cuda') is False
+        assert gemv_mod.warmup_fp8_b32_gemv('cuda') is False
+        assert arch in gemv_mod._EXT_FAILED
+        assert gemv_mod.try_fp8_b32_gemv(x2, wq, ws.float()) is None
+        assert _cos_diff(lin(x2), (x2.float() @ wd.T + bias.float()).to(torch.bfloat16)) < 5e-5
+    warn_msgs = [r.message for r in caplog.records if 'block-32 FP8 CUDA GEMV' in r.message]
+    assert len(warn_msgs) == 1
+
+
+@pytest.mark.skipif(not _has_sm89_plus(), reason='Requires CUDA SM89+')
+@torch.inference_mode()
+def test_fp8_b32_gemv_cudagraph_and_reload(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.blockedf8_modules import Block32BF16DequantLinearBlockedF8Impl
+    from lmdeploy.pytorch.kernels.cuda import blocked_gemv_fp8 as gemv_mod
+    from lmdeploy.pytorch.nn.linear.blocked_fp8 import BlockedF8Linear
+
+    k, n = 512, 256
+    lin = BlockedF8Linear(k, n, bias=False, dtype=torch.bfloat16, device='cuda', scale_fmt='ue8m0', block_size=32)
+    if torch.cuda.get_device_capability()[0] == 9:
+        assert isinstance(lin.impl, Block32BF16DequantLinearBlockedF8Impl)
+
+    w1_d, w1_q, w1_s, _ = _make_block_fp8_weight(n, k, 32, device='cuda', seed=401)
+    lin.weight.weight_loader(lin.weight, w1_q)
+    lin.weight_scale_inv.weight_loader(lin.weight_scale_inv, w1_s)
+    lin.update_weights()  # warms up GEMV before CUDA graph capture
+
+    for m in (1, 2, 4):
+        x = torch.randn(m, k, dtype=torch.bfloat16, device='cuda')
+        eager = lin(x)
+        static_x = x.clone()
+        g = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(g):
+            torch.cuda.set_sync_debug_mode('error')
+            try:
+                static_out = lin(static_x)
+            finally:
+                torch.cuda.set_sync_debug_mode('default')
+        torch.cuda.set_sync_debug_mode('error')
+        try:
+            g.replay()
+        finally:
+            torch.cuda.set_sync_debug_mode('default')
+        torch.cuda.synchronize()
+        assert torch.equal(static_out, eager)
+
+    # Online weight update reflects new canonical FP8 tensor at M=1 and M=4.
+    w2_d, w2_q, w2_s, _ = _make_block_fp8_weight(n, k, 32, device='cuda', seed=402)
+    lin.weight.weight_loader(lin.weight, w2_q)
+    lin.weight_scale_inv.weight_loader(lin.weight_scale_inv, w2_s)
+    lin.update_weights()
+    for m in (1, 4):
+        x = torch.randn(m, k, dtype=torch.bfloat16, device='cuda')
+        out = lin(x)
+        assert _cos_diff(out, (x.float() @ w2_d.T).to(torch.bfloat16)) < 5e-5
+        assert _cos_diff(out, (x.float() @ w1_d.T).to(torch.bfloat16)) > 1e-2
+
+    # Unwarmed extension must never trigger load_inline during CUDA graph capture.
+    monkeypatch.setattr(gemv_mod, '_EXT_CACHE', {})
+    monkeypatch.setattr(gemv_mod, '_EXT_FAILED', set())
+    import torch.utils.cpp_extension as cpp_ext
+
+    def _fail_in_graph(*args, **kwargs):
+        raise AssertionError('built in graph')
+
+    monkeypatch.setattr(cpp_ext, 'load_inline', _fail_in_graph)
+    x1 = torch.randn(1, k, dtype=torch.bfloat16, device='cuda')
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2):
+        assert gemv_mod.try_fp8_b32_gemv(x1, w2_q, w2_s.float()) is None
+        out_fb = lin(x1)
+    g2.replay()
+    assert _cos_diff(out_fb, (x1.float() @ w2_d.T).to(torch.bfloat16)) < 5e-5
+
+
+@pytest.mark.skipif(not _has_sm89_plus(), reason='Requires CUDA SM89+')
+def test_fp8_b32_gemv_concurrent_multirank_lock(tmp_path):
+    """Two concurrent processes share one cache dir; only one compiles via load_inline."""
+    worker_code = r"""
+import json, os, sys, time
+import torch
+import torch.utils.cpp_extension as cpp_ext
+from lmdeploy.pytorch.kernels.cuda import blocked_gemv_fp8 as gemv_mod
+
+barrier_dir = sys.argv[1]
+rank = int(sys.argv[2])
+out_file = sys.argv[3]
+
+builds = 0
+orig_load_inline = cpp_ext.load_inline
+
+def counted_load_inline(*args, **kwargs):
+    global builds
+    builds += 1
+    return orig_load_inline(*args, **kwargs)
+
+cpp_ext.load_inline = counted_load_inline
+
+# Synchronize both processes before warmup.
+open(os.path.join(barrier_dir, f'ready_{rank}'), 'w').close()
+while not (os.path.exists(os.path.join(barrier_dir, 'ready_0'))
+           and os.path.exists(os.path.join(barrier_dir, 'ready_1'))):
+    time.sleep(0.01)
+
+ok = gemv_mod.warmup_fp8_b32_gemv('cuda')
+torch.manual_seed(7)
+x = torch.randn(2, 64, dtype=torch.bfloat16, device='cuda')
+w = (torch.randn(32, 64, device='cuda') * 0.5).to(torch.float8_e4m3fn)
+s = torch.ones((1, 2), dtype=torch.float32, device='cuda') * 0.25
+y = gemv_mod.fp8_b32_gemv(x, w, s)
+torch.cuda.synchronize()
+with open(out_file, 'w') as f:
+    json.dump({'ok': ok, 'builds': builds, 'sum': y.float().sum().item()}, f)
+"""
+    cache_dir = tmp_path / 'cache'
+    barrier_dir = tmp_path / 'barrier'
+    cache_dir.mkdir()
+    barrier_dir.mkdir()
+    env = os.environ.copy()
+    env['TMPDIR'] = str(cache_dir)
+    env['LMDEPLOY_V41_FP8_B32_GEMV'] = '1'
+
+    procs = []
+    out_files = []
+    for rank in (0, 1):
+        out_f = tmp_path / f'rank_{rank}.json'
+        out_files.append(out_f)
+        procs.append(subprocess.Popen(
+            [sys.executable, '-c', worker_code, str(barrier_dir), str(rank), str(out_f)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ))
+
+    for rank, proc in enumerate(procs):
+        stdout, stderr = proc.communicate(timeout=180)
+        assert proc.returncode == 0, f'rank {rank} failed:\nstdout={stdout}\nstderr={stderr}'
+
+    res = [json.loads(p.read_text()) for p in out_files]
+    assert all(r['ok'] for r in res)
+    assert sum(r['builds'] for r in res) == 1, f'Expected exactly 1 load_inline compile, got {res}'
+    assert res[0]['sum'] == res[1]['sum']
+
+
+@pytest.mark.skipif(not _has_sm90_plus(), reason='Requires CUDA SM90+')
+@torch.inference_mode()
+def test_fp8_b32_gemv_faster_than_bf16_cold_l2():
+    from lmdeploy.pytorch.kernels.cuda.blocked_gemv_fp8 import fp8_b32_gemv, warmup_fp8_b32_gemv
+
+    assert warmup_fp8_b32_gemv('cuda')
+    n, k, r = 25600, 6144, 4  # 4 x 150 MB FP8 = 600 MB >> 60 MB H200 L2
+    w_dense, w_q, _, w_s = _make_block_fp8_weight(n, k, 32, device='cuda', seed=500)
+    w_bf16 = w_dense.to(torch.bfloat16).contiguous()
+    wqs = [w_q.clone() for _ in range(r)]
+    wss = [w_s.clone() for _ in range(r)]
+    wbs = [w_bf16.clone() for _ in range(r)]
+    del w_dense, w_q, w_s, w_bf16
+
+    def bench_us(fn):
+        for _ in range(2):
+            fn()
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            fn()
+        for _ in range(3):
+            g.replay()
+        torch.cuda.synchronize()
+        starts = [torch.cuda.Event(enable_timing=True) for _ in range(15)]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in range(15)]
+        for i in range(15):
+            starts[i].record()
+            g.replay()
+            ends[i].record()
+        torch.cuda.synchronize()
+        return sorted(s.elapsed_time(e) * 1000.0 / r for s, e in zip(starts, ends))[7]
+
+    for m, thresh in ((1, 0.8), (2, 0.8), (4, 0.95)):
+        x = torch.randn(m, k, dtype=torch.bfloat16, device='cuda')
+        ys = [torch.empty((m, n), dtype=torch.bfloat16, device='cuda') for _ in range(r)]
+        t_bf16 = bench_us(lambda: [torch.nn.functional.linear(x, wbs[i]) for i in range(r)])
+        t_gemv = bench_us(lambda: [fp8_b32_gemv(x, wqs[i], wss[i], out=ys[i]) for i in range(r)])
+        assert t_gemv < t_bf16 * thresh, f'M={m}: expected gemv ({t_gemv:.1f} us) < {thresh} * bf16 ({t_bf16:.1f} us)'
+
