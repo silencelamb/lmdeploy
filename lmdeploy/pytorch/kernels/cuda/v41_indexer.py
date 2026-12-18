@@ -6,10 +6,12 @@ Differences vs DeepSeek-V4:
   - Supports both ``compress_ratio=1`` (``entries_per_block=64``) and
     ``compress_ratio=2`` (``entries_per_block=32``) under ``V41_BLOCK_SIZE=64``.
   - On SM90, ``deep_gemm 2.5.0`` ``fp8_paged_mqa_logits`` only accepts
-    ``block_kv == 64`` (and its ``indices`` kwarg is SM100-only). For
-    ``entries_per_block == 32`` on SM90 (or unsupported head counts), scoring
-    falls back to the Triton ``fp8_index`` kernel operating directly on
-    zero-copy FP8/FP32 views of the packed 132 B ``uint8`` index-K cache.
+    ``block_kv == 64`` (and its ``indices`` kwarg is SM100-only). SM90 therefore
+    uses transposed Hopper FP8 WGMMA Triton kernels (``v41_mqa_logits.py``) for
+    candidate-only scoring (when ``max_k_seqlen`` exceeds the candidate width in
+    decode, or ``> 32768`` in prefill) and for ``entries_per_block == 32``
+    (``r=2``), falling back to ``ds_index.fp8_index`` for ``num_heads < 32`` or
+    non-SM90 GPUs.
   - Level-1 candidate source (L20) pools causal logits in blocks of 8 via
     ``amax``, force-pins ``last = (compress_lens - 1) // 8`` to ``+inf`` when
     ``compress_lens > 0``, and returns compact ``[T, <=2048]`` ``int32`` block
@@ -39,12 +41,19 @@ from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
     sparse_index_topk,
 )
 from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
+from lmdeploy.pytorch.kernels.cuda.v41_mqa_logits import (
+    candidate_fp8_paged_mqa_logits,
+    r2_fp8_paged_mqa_logits,
+    sm90_wgmma_mqa_supported,
+)
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
 
 # Cap transient FP32 score buffers to ~256 MiB per chunk during long prefill.
 V41_INDEX_MAX_SCORE_BYTES = 256 * 1024 * 1024
+# Prefill crossover where candidate-only WGMMA beats full deep_gemm + gather.
+V41_CAND_MQA_PREFILL_MIN_SEQ = 32768
 
 try:
     import deep_gemm as _deep_gemm
@@ -267,6 +276,33 @@ def _select_topk_left_packed(
     return idx
 
 
+def _topk_from_gathered_candidates(
+    cand_scores: torch.Tensor,
+    cand_pos: torch.Tensor,
+    index_topk: int,
+    ones_q: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select left-packed top-``index_topk`` logical indices from gathered
+    candidate ``(scores, pos)`` pairs."""
+    n_rows, cand_width = cand_scores.shape
+    full_lens = torch.full((n_rows, ), cand_width, dtype=torch.int32, device=cand_scores.device)
+    # When cand_width <= index_topk, sparse_index_topk emits 0..cand_width-1 in
+    # order without skipping -inf slots from partially filled blocks; use sorted
+    # torch.topk in that small regime so valid entries stay strictly left-packed.
+    local_topk = _select_topk_left_packed(
+        cand_scores,
+        full_lens,
+        index_topk,
+        ones_q,
+        prefer_torch=(cand_width <= index_topk),
+    )
+    valid_local = local_topk >= 0
+    mapped = cand_pos.gather(1, local_topk.clamp_min(0).to(torch.long))
+    mapped = torch.where(valid_local, mapped, -1)
+    topk_len = (mapped >= 0).sum(dim=-1, dtype=torch.int32)
+    return mapped, topk_len
+
+
 def _select_from_candidates(
     scores: torch.Tensor,
     cand_blocks: torch.Tensor,
@@ -318,22 +354,7 @@ def _select_from_candidates(
         cand_scores = torch.where(valid, gathered, float('-inf'))
         cand_pos = torch.where(valid, pos, -1)
 
-    full_lens = torch.full((n_rows, ), cand_width, dtype=torch.int32, device=scores.device)
-    # When cand_width <= index_topk, sparse_index_topk emits 0..cand_width-1 in
-    # order without skipping -inf slots from partially filled blocks; use sorted
-    # torch.topk in that small regime so valid entries stay strictly left-packed.
-    local_topk = _select_topk_left_packed(
-        cand_scores,
-        full_lens,
-        index_topk,
-        ones_q,
-        prefer_torch=(cand_width <= index_topk),
-    )
-    valid_local = local_topk >= 0
-    mapped = cand_pos.gather(1, local_topk.clamp_min(0).to(torch.long))
-    mapped = torch.where(valid_local, mapped, -1)
-    topk_len = (mapped >= 0).sum(dim=-1, dtype=torch.int32)
-    return mapped, topk_len
+    return _topk_from_gathered_candidates(cand_scores, cand_pos, index_topk, ones_q)
 
 
 class V41IndexerRunner:
@@ -355,8 +376,8 @@ class V41IndexerRunner:
             raise ValueError(f'V41IndexerRunner supports compress_ratio in (1, 2), got {compress_ratio}.')
         if is_candidate_source and uses_candidates:
             raise ValueError('An indexer layer cannot be both is_candidate_source and uses_candidates.')
-        if head_dim % 128 != 0:
-            raise ValueError(f'V41IndexerRunner requires head_dim divisible by 128, got {head_dim}.')
+        if head_dim != 128:
+            raise ValueError(f'V41IndexerRunner requires head_dim == 128, got {head_dim}.')
         self.index_topk = index_topk
         self.compress_ratio = compress_ratio
         self.num_heads = num_heads
@@ -450,7 +471,8 @@ class V41IndexerRunner:
         else:
             cand_2d = None
 
-        if total_tokens == 0 or max_k_seqlen == 0 or score_meta.block_offsets.size(1) == 0:
+        if (total_tokens == 0 or max_k_seqlen == 0 or score_meta.block_offsets.size(1) == 0
+                or (cand_2d is not None and cand_2d.size(1) == 0)):
             out_idx = torch.full((total_tokens, self.index_topk), -1, dtype=torch.int32, device=device)
             out_len = torch.zeros((total_tokens, ), dtype=torch.int32, device=device)
             out_cand = (torch.empty((total_tokens, 0), dtype=torch.int32, device=device)
@@ -465,16 +487,53 @@ class V41IndexerRunner:
         q_scale_weighted = q_scale * weights_2d.to(torch.float32)
 
         entries_per_block = index_k_cache.size(1)
+        topk_seqlens = score_meta.topk_seqlens
+        context_lens_2d = score_meta.context_lens
+        page_table = score_meta.block_offsets
+        wgmma_ok = sm90_wgmma_mqa_supported(device, head_dim, num_heads)
+
+        # Candidate-only Hopper FP8 WGMMA fast path (bypasses full deep_gemm + gather).
+        # Uses strictly host-side Python ints (zero CUDA syncs in decode).
+        if (cand_2d is not None and wgmma_ok and self.candidate_block_size == 8
+                and entries_per_block % self.candidate_block_size == 0):
+            cand_width = cand_2d.size(1) * self.candidate_block_size
+            use_cand_mqa = (max_k_seqlen > cand_width if meta.is_decoding
+                            else (max_k_seqlen > V41_CAND_MQA_PREFILL_MIN_SEQ and max_k_seqlen > cand_width))
+            if use_cand_mqa:
+                cand_chunk = max(1, min(total_tokens, self.max_score_bytes // (cand_width * 4)))
+                if cand_chunk >= total_tokens:
+                    cand_scores, cand_pos = candidate_fp8_paged_mqa_logits(
+                        q_fp8_3d, q_scale_weighted, index_k_cache, page_table, cand_2d, topk_seqlens,
+                        candidate_block_size=self.candidate_block_size, is_decoding=meta.is_decoding,
+                        max_k_seqlen=max_k_seqlen)
+                    ones_q = torch.ones((total_tokens, ), dtype=torch.int32, device=device)
+                    topk_idx, topk_len = _topk_from_gathered_candidates(
+                        cand_scores, cand_pos, self.index_topk, ones_q)
+                    return V4IndexerOutput(indices_in_kvcache=topk_idx, topk_length=topk_len), None
+
+                out_idx = torch.empty((total_tokens, self.index_topk), dtype=torch.int32, device=device)
+                out_len = torch.empty((total_tokens, ), dtype=torch.int32, device=device)
+                base_ones = torch.ones((cand_chunk, ), dtype=torch.int32, device=device)
+                for start in range(0, total_tokens, cand_chunk):
+                    end = min(start + cand_chunk, total_tokens)
+                    cand_scores, cand_pos = candidate_fp8_paged_mqa_logits(
+                        q_fp8_3d[start:end], q_scale_weighted[start:end], index_k_cache,
+                        page_table[start:end], cand_2d[start:end], topk_seqlens[start:end],
+                        candidate_block_size=self.candidate_block_size, is_decoding=meta.is_decoding,
+                        max_k_seqlen=max_k_seqlen)
+                    idx_c, len_c = _topk_from_gathered_candidates(
+                        cand_scores, cand_pos, self.index_topk, base_ones[:end - start])
+                    out_idx[start:end] = idx_c
+                    out_len[start:end] = len_c
+                return V4IndexerOutput(indices_in_kvcache=out_idx, topk_length=out_len), None
+
         use_deep_gemm = deep_gemm_paged_mqa_supported(device, entries_per_block, num_heads)
-        if not use_deep_gemm:
+        use_r2_wgmma = (not use_deep_gemm) and entries_per_block == 32 and wgmma_ok
+        if not use_deep_gemm and not use_r2_wgmma:
             k_vals, k_scales = _get_v4_packed_index_cache_views(index_k_cache, head_dim)
             k_scales_2d = k_scales.squeeze(-1)
         else:
             k_vals = k_scales_2d = None
-
-        topk_seqlens = score_meta.topk_seqlens
-        context_lens_2d = score_meta.context_lens
-        page_table = score_meta.block_offsets
 
         row_bytes = max_k_seqlen * 4
         chunk_size = max(1, min(total_tokens, self.max_score_bytes // row_bytes))
@@ -502,6 +561,10 @@ class V41IndexerRunner:
                     max_k_seqlen,
                     False,
                 )
+            elif use_r2_wgmma:
+                scores = r2_fp8_paged_mqa_logits(
+                    q_fp8_3d, q_scale_weighted, index_k_cache, page_table, topk_seqlens,
+                    max_k_seqlen, is_decoding=meta.is_decoding)
             else:
                 cu_q_rows = (meta.cu_q_seqlens if meta.is_decoding and meta.cu_q_seqlens.dtype == torch.int32
                              else torch.arange(total_tokens + 1, dtype=torch.int32, device=device))
@@ -541,7 +604,8 @@ class V41IndexerRunner:
             score_meta.chunk_size = chunk_size
 
         base_ones = torch.ones((chunk_size, ), dtype=torch.int32, device=device)
-        base_cu_q = None if use_deep_gemm else torch.arange(chunk_size + 1, dtype=torch.int32, device=device)
+        base_cu_q = (None if (use_deep_gemm or use_r2_wgmma)
+                     else torch.arange(chunk_size + 1, dtype=torch.int32, device=device))
 
         for chunk_i, start in enumerate(range(0, total_tokens, chunk_size)):
             end = min(start + chunk_size, total_tokens)
@@ -561,6 +625,10 @@ class V41IndexerRunner:
                     max_k_seqlen,
                     False,
                 )
+            elif use_r2_wgmma:
+                scores = r2_fp8_paged_mqa_logits(
+                    q_fp8_3d[start:end], q_scale_weighted[start:end], index_k_cache,
+                    bo_c, sl_c, max_k_seqlen, is_decoding=meta.is_decoding)
             else:
                 scores = self._score_chunk_triton(
                     q_fp8_3d[start:end], q_scale_weighted[start:end], k_vals, k_scales_2d,
