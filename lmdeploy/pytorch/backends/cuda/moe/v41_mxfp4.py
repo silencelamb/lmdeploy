@@ -254,6 +254,7 @@ def _save_autotune_cache_atomic(tuner: Any, cache_path: str) -> None:
     os.close(fd)
     try:
         tuner.save_configs(tmp_path)
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, cache_path)
     finally:
         if os.path.exists(tmp_path):
@@ -437,6 +438,9 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         if drop_residuals:
             self._r1_scaled = None
             self._r2_scaled = None
+            self._gate_up_repacked = False
+            self._down_repacked = False
+            self._needs_repack = False
 
     @torch.inference_mode()
     def _maybe_run_autotune(
@@ -679,6 +683,9 @@ class HummingV41EPGemmState:
             self._ws2_2 = None
             self._cfg1 = None
             self._cfg2 = None
+            self._gate_up_repacked = False
+            self._down_repacked = False
+            self._needs_repack = False
 
     def _transform_pair(self, weight: torch.Tensor, scale: torch.Tensor, rows: int, cols: int):
         (

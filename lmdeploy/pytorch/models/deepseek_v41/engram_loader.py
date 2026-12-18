@@ -95,6 +95,8 @@ def _load_cudart():
                 cand.cudaHostGetDevicePointer.restype = ctypes.c_int
                 cand.cudaGetErrorString.argtypes = [ctypes.c_int]
                 cand.cudaGetErrorString.restype = ctypes.c_char_p
+                cand.cudaGetLastError.argtypes = []
+                cand.cudaGetLastError.restype = ctypes.c_int
                 lib = cand
                 break
             except OSError:
@@ -199,6 +201,8 @@ class ShmTableHandle:
         elapsed = time.perf_counter() - t0
         if rc != 0:
             err = cudart.cudaGetErrorString(rc).decode('utf-8', errors='replace')
+            if hasattr(cudart, 'cudaGetLastError'):
+                cudart.cudaGetLastError()
             logger.warning(
                 'Engram cudaHostRegister(%.2f GiB, 0x%x) failed (rc=%d: %s); falling back to CPU sync gather.',
                 total_bytes / (1024**3),
@@ -213,6 +217,8 @@ class ShmTableHandle:
         if rc_dp != 0 or not dev_ptr.value:
             err = cudart.cudaGetErrorString(rc_dp).decode('utf-8', errors='replace')
             cudart.cudaHostUnregister(ctypes.c_void_p(host_ptr))
+            if hasattr(cudart, 'cudaGetLastError'):
+                cudart.cudaGetLastError()
             logger.warning(
                 'Engram cudaHostGetDevicePointer failed (rc=%d: %s); falling back to CPU sync gather.',
                 rc_dp,

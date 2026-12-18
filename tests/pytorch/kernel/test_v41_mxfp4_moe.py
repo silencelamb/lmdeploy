@@ -330,6 +330,157 @@ def test_autotune_cache_load_and_save_hooks(monkeypatch, tmp_path):
         assert [t[0] for t in fwd_tokens] == [1, 4]
         assert ('ctx', True) in events
         assert any(e[0] == 'save' for e in events)
+        assert (cache_file.stat().st_mode & 0o777) == 0o644
+
+
+def test_cuda_comm_policy_allows_replicated_tp_ep(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.comm import policy as comm_policy
+    from lmdeploy.pytorch.config import DistConfig
+
+    for name in ('enable_flashinfer_allreduce', 'enable_symm_mem_allreduce', 'enable_symm_mem_lmhead'):
+        monkeypatch.setattr(comm_policy.envs, name, False)
+
+    for tp in (4, 8):
+        cfg_default = DistConfig(tp=tp, dp=1, ep=tp)
+        assert cfg_default.communication_backend == 'nccl'
+        assert comm_policy.get_cuda_communication_policy(cfg_default, 'tp') == (False, False, False)
+        assert comm_policy.requires_cuda_peer_visibility(cfg_default, 'default') is False
+
+        cfg_auto = DistConfig(tp=tp, dp=1, ep=tp, communication_backend='auto')
+        assert comm_policy.get_cuda_communication_policy(cfg_auto, 'tp') == (False, False, True)
+        assert comm_policy.requires_cuda_peer_visibility(cfg_auto, 'default') is True
+
+        monkeypatch.setattr(comm_policy.envs, 'enable_flashinfer_allreduce', True)
+        assert comm_policy.get_cuda_communication_policy(cfg_default, 'tp') == (True, False, False)
+        assert comm_policy.requires_cuda_peer_visibility(cfg_default, 'default') is True
+        monkeypatch.setattr(comm_policy.envs, 'enable_flashinfer_allreduce', False)
+
+        monkeypatch.setattr(comm_policy.envs, 'enable_symm_mem_allreduce', True)
+        assert comm_policy.get_cuda_communication_policy(cfg_default, 'tp') == (False, True, False)
+        assert comm_policy.requires_cuda_peer_visibility(cfg_default, 'default') is True
+        monkeypatch.setattr(comm_policy.envs, 'enable_symm_mem_allreduce', False)
+
+        monkeypatch.setattr(comm_policy.envs, 'enable_symm_mem_lmhead', True)
+        assert comm_policy.get_cuda_communication_policy(cfg_default, 'tp') == (False, False, True)
+        monkeypatch.setattr(comm_policy.envs, 'enable_symm_mem_lmhead', False)
+
+        cfg_mb = DistConfig(tp=tp, dp=1, ep=tp, enable_microbatch=True, communication_backend='auto')
+        assert comm_policy.get_cuda_communication_policy(cfg_mb, 'tp') is None
+
+    for cfg in (
+        DistConfig(tp=1, dp=4, ep=4, communication_backend='auto'),
+        DistConfig(tp=2, dp=4, ep=8, communication_backend='auto'),
+        DistConfig(tp=4, dp=2, ep=8, communication_backend='auto'),
+        SimpleNamespace(attn_tp=2, dcp=1, dp=1, ep=2, enable_microbatch=False, communication_backend='auto'),
+    ):
+        assert comm_policy.get_cuda_communication_policy(cfg, 'tp') is None
+        assert comm_policy.requires_cuda_peer_visibility(cfg, 'default') is False
+
+
+def test_fused_moe_shared_out_and_all_reduce_override(monkeypatch):
+    from lmdeploy.pytorch.nn.moe import v4_fp4 as nn_v4
+
+    for ep, attn_tp, moe_tp, req_ep_ar, expected_needs in (
+        (4, 4, 1, True, True),    # TP4+EP4 FlashInfer
+        (4, 4, 1, False, False),  # TP4+EP4 Triton/DeepEP
+        (1, 4, 4, False, True),   # TP4+EP1
+        (4, 1, 1, False, False),  # DP4+EP4
+        (1, 1, 1, False, False),  # TP1
+    ):
+        dp_val = 1 if ep == attn_tp or ep == 1 else 4
+        ar_calls = _patch_dist(monkeypatch, dp=dp_val, ep=ep, attn_tp=attn_tp, moe_tp=moe_tp)
+        moe_red_calls = []
+
+        def fake_moe_reduce(ret, rank, tp_mode, group, _calls=moe_red_calls):
+            _calls.append(ret.clone())
+            return ret
+
+        monkeypatch.setattr(nn_v4, 'moe_reduce', fake_moe_reduce)
+
+        class FakeImpl:
+            requires_ep_all_reduce = req_ep_ar
+
+            def forward(self, x, *a, **kw):
+                return torch.full_like(x, 2.0)
+
+        monkeypatch.setattr(nn_v4, 'get_backend', lambda: SimpleNamespace(build_op=lambda spec, **kw: FakeImpl()))
+        layer = nn_v4.FusedMoEV4FP4(128, 512, 8, 2, device='cpu')
+        assert layer.needs_post_all_reduce is expected_needs
+
+        x = torch.zeros(3, 128, dtype=torch.bfloat16)
+        shared = torch.full((3, 128), 5.0, dtype=torch.bfloat16)
+        w = torch.ones(3, 2)
+        ids = torch.zeros(3, 2, dtype=torch.long)
+
+        out = layer(x, w, ids, shared_out=shared, all_reduce=True)
+        assert torch.all(out == 7.0)
+        if ep > 1:
+            assert len(ar_calls) == (1 if req_ep_ar else 0)
+            assert len(moe_red_calls) == 0
+        else:
+            assert len(ar_calls) == 0
+            assert len(moe_red_calls) == 1
+            assert torch.all(moe_red_calls[0] == 7.0)
+
+        ar_calls.clear()
+        moe_red_calls.clear()
+        out_no_ar = layer(x, w, ids, shared_out=shared, all_reduce=False)
+        assert torch.all(out_no_ar == 7.0)
+        assert ar_calls == [] and moe_red_calls == []
+
+
+def test_engram_uses_lmdeploy_dist_and_clears_cuda_last_error(monkeypatch):
+    import mmap
+    import tempfile
+
+    import lmdeploy.pytorch.distributed as lmd_dist
+    from lmdeploy.pytorch.models.deepseek_v41 import engram, engram_loader
+
+    assert engram.dist is lmd_dist
+
+    last_err_calls = []
+
+    class FakeCudart:
+
+        def __init__(self, reg_rc=0, dp_rc=0):
+            self.reg_rc = reg_rc
+            self.dp_rc = dp_rc
+            self.unreg = 0
+
+        def cudaHostRegister(self, ptr, nbytes, flags):
+            return self.reg_rc
+
+        def cudaHostGetDevicePointer(self, out_ptr, ptr, flags):
+            return self.dp_rc
+
+        def cudaHostUnregister(self, ptr):
+            self.unreg += 1
+            return 0
+
+        def cudaGetErrorString(self, rc):
+            return b'fake error'
+
+        def cudaGetLastError(self):
+            last_err_calls.append(1)
+            return 0
+
+    if not torch.cuda.is_available():
+        pytest.skip('Requires CUDA')
+
+    for reg_rc, dp_rc, expect_unreg in ((2, 0, 0), (0, 11, 1)):
+        last_err_calls.clear()
+        fake = FakeCudart(reg_rc=reg_rc, dp_rc=dp_rc)
+        monkeypatch.setattr(engram_loader, '_load_cudart', lambda _f=fake: _f)
+        with tempfile.TemporaryFile() as tf:
+            tf.write(b'\x00' * 4096)
+            tf.flush()
+            mm = mmap.mmap(tf.fileno(), 4096)
+            handle = engram_loader.ShmTableHandle(mm, '/fake', unlinked=True)
+            ok, _ = handle.register_uva((16, 256), (16, 8), 0, 4096, device='cuda:0')
+            assert ok is False
+            assert fake.unreg == expect_unreg
+            assert len(last_err_calls) == 1
+            handle.close()
 
 
 @pytest.mark.skipif(not (_HAS_SM90 and _HAS_FLASHINFER), reason='Requires SM90 CUDA + FlashInfer MXFP4')
@@ -537,9 +688,11 @@ def test_flashinfer_update_idempotent_reload_sleep_and_vram(mode, monkeypatch):
     assert not torch.equal(out_new, out1)
     assert _cos_diff(out_new, ref_new) < (5e-3 if mode == 'flashinfer_humming' else 5e-5)
 
-    # sleep(2) -> meta drops residuals.
+    # sleep(2) -> meta drops residuals and resets repacked flags.
     layer.to('meta')
     assert layer.impl._r1_scaled is None and layer.impl._r2_scaled is None
+    assert layer.impl._gate_up_repacked is False and layer.impl._down_repacked is False
+    assert layer.gate_up._repacked is False and layer.down._repacked is False
 
     # Deferred update_weights() on CPU then .to('cuda').
     cpu_layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cpu')
