@@ -169,6 +169,7 @@ def _build_ctx_for_config(
     *,
     enable_return_routed_experts: bool = False,
     enable_deterministic: bool = False,
+    language_model_only: bool = False,
 ):
     from lmdeploy.pytorch.config import QuantizationConfig
     from lmdeploy.pytorch.models.patch import BuildModelContext
@@ -178,6 +179,7 @@ def _build_ctx_for_config(
         quant_config=qcfg,
         enable_return_routed_experts=enable_return_routed_experts,
         enable_deterministic=enable_deterministic,
+        language_model_only=language_model_only,
         fp32_lm_head=False,
         tie_word_embeddings=False,
     )
@@ -356,7 +358,7 @@ class TestDeepseekV41CacheCollectionAndManifest:
         assert len(all_keys) == 96085
 
         hf_config = config_from_pretrained(str(META_CONFIG))
-        bm_ctx = _build_ctx_for_config(hf_config)
+        bm_ctx = _build_ctx_for_config(hf_config, language_model_only=True)
         ctx_mgr = StepContextManager(bm_ctx)
         with build_model_context(bm_ctx):
             model = DeepseekV41ForCausalLM(hf_config, ctx_mgr, dtype=torch.bfloat16, device='meta')
