@@ -1,0 +1,633 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Unit tests for DeepSeek-V4.1 Engram hashing, range loader, and two-pass hook."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import os.path as osp
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from lmdeploy.pytorch.distributed import DistGroup
+from lmdeploy.pytorch.models.deepseek_v41.engram import (
+    EngramHasher,
+    EngramLayout,
+    V41Engram,
+    build_compressed_token_map,
+    is_prime,
+)
+from lmdeploy.pytorch.models.deepseek_v41.engram_loader import (
+    build_engram_s3_client,
+    load_engram_weights,
+    resolve_engram_tensor_locs,
+    unwrap_dist_group,
+)
+from lmdeploy.pytorch.weight_loader.model_weight_loader import ModelWeightLoader
+
+_META_DIR = '/work/scratch/meta'
+_HAS_META = osp.isfile(osp.join(_META_DIR, 'tokenizer.json')) and osp.isfile(
+    osp.join(_META_DIR, 'inference', 'engram.py'))
+_EXPECTED_SHA256 = 'c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481'
+_REAL_S3_ENDPOINT = 'http://hdd2.h.pjlab.org.cn:8060'
+_REAL_S3_URI = 's3://pjlab-shared-public/public-models/deepseek-ai/DeepSeek-V4.1-Flash-1214'
+
+
+def _load_ref_engram_module():
+    spec = importlib.util.spec_from_file_location('ref_dsv41_engram', osp.join(_META_DIR, 'inference', 'engram.py'))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_fake_s3_client(file_map: dict[tuple[str, str], bytes], calls: list[dict] | None = None):
+    class _Body:
+
+        def __init__(self, data: bytes):
+            self._bio = io.BytesIO(data)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def readinto(self, b) -> int:
+            return self._bio.readinto(b)
+
+        def close(self) -> None:
+            self._bio.close()
+
+    class _Client:
+
+        def get_object(self, Bucket: str, Key: str, Range: str | None = None):
+            if calls is not None:
+                calls.append({'Bucket': Bucket, 'Key': Key, 'Range': Range})
+            raw = file_map[(Bucket, Key)]
+            if Range is not None:
+                assert Range.startswith('bytes=')
+                s_str, e_str = Range[len('bytes='):].split('-')
+                start, end = int(s_str), int(e_str)
+                assert 0 <= start <= end < len(raw)
+                raw = raw[start:end + 1]
+            return {'Body': _Body(raw)}
+
+    return _Client()
+
+
+def test_miller_rabin_and_prime_sums():
+    assert not is_prime(0) and not is_prime(1)
+    assert is_prime(2) and is_prime(3) and not is_prime(4)
+    # Carmichael numbers and known primes near 16M
+    assert not is_prime(561) and not is_prime(1105) and not is_prime(341550071728321)
+    assert is_prime(16000057)
+
+    cfg = SimpleNamespace(
+        engram_layer_ids=[1, 14],
+        engram_num_embeddings=[384006168, 384016682],
+        engram_max_ngram_size=4,
+        engram_vocab_size=16000000,
+        engram_n_heads=8,
+        engram_head_dim=256,
+    )
+    layout = EngramLayout.from_config(cfg)
+    assert layout is not None
+    assert layout.n_hash_cols == 24
+    sums = [sum(p for g in lp for p in g) for lp in layout.primes]
+    assert sums == [384006168, 384016682]
+    # All 48 primes are strictly disjoint
+    all_primes = [p for lp in layout.primes for g in lp for p in g]
+    assert len(set(all_primes)) == 48
+
+
+def test_layout_mismatch_raises():
+    cfg = {
+        'text_config': {
+            'engram_layer_ids': [1, 14],
+            'engram_num_embeddings': [123, 456],
+            'engram_max_ngram_size': 4,
+            'engram_vocab_size': 16000000,
+            'engram_n_heads': 8,
+            'engram_head_dim': 256,
+        }
+    }
+    with pytest.raises(ValueError, match='prime sum mismatch'):
+        EngramLayout.from_config(cfg)
+
+
+@pytest.mark.skipif(not _HAS_META, reason='Real checkpoint metadata not available at /work/scratch/meta')
+def test_compressed_token_map_and_sha256():
+    token_map, vocab_size = build_compressed_token_map(_META_DIR)
+    assert len(token_map) == 129280
+    assert vocab_size == 99092
+    sha = hashlib.sha256(np.asarray(token_map, dtype=np.int32).tobytes()).hexdigest()
+    assert sha == _EXPECTED_SHA256
+
+
+@pytest.mark.skipif(not _HAS_META, reason='Real checkpoint metadata not available at /work/scratch/meta')
+@pytest.mark.parametrize('device_str', ['cpu', 'cuda'])
+def test_hasher_exact_49248_match_vs_reference(device_str):
+    if device_str == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    device = torch.device(device_str)
+    ref_mod = _load_ref_engram_module()
+    with open(osp.join(_META_DIR, 'config.json'), encoding='utf-8') as f:
+        cfg = json.load(f)
+    tc = cfg['text_config']
+    layout = EngramLayout.from_config(tc)
+    assert layout is not None
+
+    from transformers import AutoTokenizer
+    hf_tok = AutoTokenizer.from_pretrained(_META_DIR)
+    ref_args = SimpleNamespace(
+        engram_layer_ids=tc['engram_layer_ids'],
+        engram_num_embeddings=tc['engram_num_embeddings'],
+        engram_max_ngram_size=tc['engram_max_ngram_size'],
+        engram_vocab_size=tc['engram_vocab_size'],
+        engram_n_heads=tc['engram_n_heads'],
+        engram_head_dim=tc['engram_head_dim'],
+        engram_compressed_vocab_size=tc['engram_compressed_vocab_size'],
+        engram_pad_id=tc['engram_pad_token_id'],
+        max_batch_size=8,
+        max_seq_len=256,
+    )
+    ref_layout = ref_mod.EngramLayout.from_args(ref_args)
+    ref_hasher = ref_mod.NgramHashState(ref_args, ref_layout, hf_tok).to(device)
+    hasher = EngramHasher(layout, _META_DIR, compressed_vocab_size=99092, pad_token_id=2, device=device)
+    assert hasher.token_map_sha256 == _EXPECTED_SHA256
+
+    # 8 sequences * 128 tokens = 1024 tokens * 2 layers * 24 cols = 49,152, plus extra -> >= 49,248.
+    # Specifically 8 * 129 = 1032 tokens * 48 = 49,536 (and exact 1026 * 48 = 49,248 with lengths below).
+    rng = np.random.default_rng(42)
+    seq_lens = [128, 129, 127, 130, 126, 128, 129, 129]  # sum = 1026; 1026 * 2 * 24 = 49,248!
+    assert sum(seq_lens) * 2 * 24 == 49248
+    max_len = max(seq_lens)
+    ids_full = torch.tensor(rng.integers(0, 129280, size=(8, max_len), dtype=np.int64), device=device)
+    img_full = torch.tensor(rng.random(size=(8, max_len)) < 0.08, device=device)
+    # Force an image token right across chunk boundaries (positions 0, 1, 2, 3, 63, 64, 65).
+    img_full[0, [0, 3, 64]] = True
+    img_full[1, [1, 2, 63, 65]] = True
+    ids_full[img_full] = 129264
+
+    ref_out = ref_hasher(ids_full, start_pos=0, token_mask=~img_full)  # [8, max_len, 2, 24]
+
+    # Run through EngramHasher with jagged random chunk sizes (1..17) + duplicate -1 pad slots.
+    state_cache = torch.full((12, 3), 999999, dtype=torch.int32, device=device)  # deliberately dirty
+    slots = [0, 3, 5, 2, 9, 1, 7, 11]
+    cursors = [0] * 8
+    collected = [[] for _ in range(8)]
+    while any(cursors[b] < seq_lens[b] for b in range(8)):
+        step_ids, step_img, step_lens, step_hist, step_slots, active = [], [], [], [], [], []
+        for b in range(8):
+            rem = seq_lens[b] - cursors[b]
+            if rem == 0:
+                continue
+            take = int(min(rem, rng.integers(1, 18)))
+            c = cursors[b]
+            step_ids.append(ids_full[b, c:c + take])
+            step_img.append(img_full[b, c:c + take])
+            step_lens.append(take)
+            step_hist.append(c)
+            step_slots.append(slots[b])
+            active.append((b, take))
+            cursors[b] += take
+        # Append two padded -1 state slots (seq_len=0) to ensure no race with real slot 0!
+        step_lens.extend([0, 0])
+        step_hist.extend([0, 0])
+        step_slots.extend([-1, -1])
+
+        flat_ids = torch.cat(step_ids, dim=0).unsqueeze(0)  # [1, T]
+        flat_img = torch.cat(step_img, dim=0).unsqueeze(0)  # [1, T]
+        out = hasher(
+            flat_ids,
+            torch.tensor(step_lens, dtype=torch.int32, device=device),
+            torch.tensor(step_hist, dtype=torch.int32, device=device),
+            torch.tensor(step_slots, dtype=torch.int32, device=device),
+            state_cache,
+            image_mask=flat_img,
+        )
+        off = 0
+        for b, take in active:
+            collected[b].append(out[off:off + take])
+            off += take
+
+    total_checked = 0
+    for b in range(8):
+        got = torch.cat(collected[b], dim=0)
+        exp = ref_out[b, :seq_lens[b]]
+        assert torch.equal(got, exp), f'Mismatch on seq {b}'
+        total_checked += got.numel()
+    assert total_checked == 49248
+
+
+def _write_synthetic_ckpt(tmp_path, num_rows: int = 128, head_dim: int = 64, layer_id: int = 1):
+    rng = np.random.default_rng(7)
+    w_u8 = torch.tensor(rng.integers(0, 256, size=(num_rows, head_dim), dtype=np.uint8))
+    # Avoid FP8 NaN (0x7F, 0xFF) so BF16 reference comparison stays finite.
+    w_u8 = torch.where((w_u8 & 0x7F) == 0x7F, torch.zeros_like(w_u8), w_u8)
+    s_u8 = torch.tensor(rng.integers(0, 255, size=(num_rows, head_dim // 32), dtype=np.uint8))
+    # Include explicit edge E8M0 bytes 0 (2^-127), 127 (1.0), 130 (8.0)
+    s_u8[0, 0] = 0
+    s_u8[0, 1] = 127
+    s_u8[1, 0] = 130
+    w_name, s_name = V41Engram.embed_tensor_names(layer_id)
+    small_w = torch.randn(4, 32, dtype=torch.bfloat16)
+    other_w = torch.randn(8, 8, dtype=torch.bfloat16)
+
+    shard0 = 'model-00001-of-00003.safetensors'
+    shard1 = 'model-00002-of-00003.safetensors'
+    shard_unused = 'model-00003-of-00003.safetensors'
+    save_file({'other.weight': other_w}, str(tmp_path / shard0))
+    save_file(
+        {
+            w_name: w_u8.view(torch.float8_e4m3fn),
+            s_name: s_u8.view(torch.float8_e8m0fnu),
+            f'layers.{layer_id}.engram.q_weight': small_w,
+        },
+        str(tmp_path / shard1),
+    )
+    save_file({'mtp.0.unused': torch.ones(2, dtype=torch.float32)}, str(tmp_path / shard_unused))
+    index = {
+        'weight_map': {
+            'other.weight': shard0,
+            w_name: shard1,
+            s_name: shard1,
+            f'layers.{layer_id}.engram.q_weight': shard1,
+            'mtp.0.unused': shard_unused,
+        }
+    }
+    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps(index), encoding='utf-8')
+    return w_u8, s_u8, shard0, shard1, shard_unused
+
+
+@pytest.mark.parametrize('use_s3', [False, True])
+def test_range_loader_cpu_shm_and_gpu_and_e8m0_exact(tmp_path, use_s3):
+    w_u8, s_u8, shard0, shard1, _ = _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    shm_dir = tmp_path / 'shm'
+    calls: list[dict] = []
+    if use_s3:
+        file_map = {
+            ('bkt', f'pfx/{shard0}'): (tmp_path / shard0).read_bytes(),
+            ('bkt', f'pfx/{shard1}'): (tmp_path / shard1).read_bytes(),
+        }
+        client = _make_fake_s3_client(file_map, calls)
+        runai_uri = 's3://bkt/pfx'
+    else:
+        client = None
+        runai_uri = None
+
+    # CPU /dev/shm placement with tiny chunk_bytes (forces multi-chunk parallel reads)
+    lw, ls, vs, ve, handle = load_engram_weights(
+        str(tmp_path),
+        w_name,
+        s_name,
+        num_embeddings=128,
+        head_dim=64,
+        block_size=32,
+        layer_id=1,
+        placement='cpu',
+        runai_uri=runai_uri,
+        chunk_bytes=512,
+        max_workers=4,
+        shm_dir=str(shm_dir),
+        s3_client=client,
+    )
+    assert handle is not None and handle.unlinked
+    assert list(shm_dir.iterdir()) == [], 'shm file must be unlinked immediately after mmap'
+    assert (vs, ve) == (0, 128)
+    assert lw.dtype == torch.uint8 and ls.dtype == torch.uint8
+    assert torch.equal(lw, w_u8)
+    assert torch.equal(ls, s_u8)
+    if use_s3:
+        assert len(calls) > 4
+    del lw, ls
+    handle.close()
+
+    # GPU placement (on CUDA if available, else CPU device)
+    dev = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
+    gw, gs, gvs, gve, ghandle = load_engram_weights(
+        str(tmp_path),
+        w_name,
+        s_name,
+        num_embeddings=128,
+        head_dim=64,
+        block_size=32,
+        layer_id=1,
+        placement='gpu',
+        device=dev,
+        runai_uri=runai_uri,
+        chunk_bytes=512,
+        max_workers=4,
+        s3_client=client,
+    )
+    assert ghandle is None
+    assert (gvs, gve) == (0, 128)
+    assert gw.device == dev and gs.device == dev
+    assert torch.equal(gw.cpu(), w_u8)
+    assert torch.equal(gs.cpu(), s_u8)
+
+
+def test_engram_module_to_cuda_keeps_cpu_table_and_matches_ref(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    num_rows, head_dim, n_heads, max_ng = 128, 64, 2, 3  # n_hash_cols = 4
+    hidden_size, hc_mult = 32, 4
+    w_u8, s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    # Keep scales moderate so dot products stay well-behaved for BF16 comparison.
+    s_u8.copy_(torch.randint(120, 134, s_u8.shape, dtype=torch.uint8))
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    save_file(
+        {
+            w_name: w_u8.view(torch.float8_e4m3fn),
+            s_name: s_u8.view(torch.float8_e8m0fnu),
+        },
+        str(tmp_path / 'model-00002-of-00003.safetensors'),
+    )
+    layout = EngramLayout(
+        max_ngram_size=max_ng,
+        layer_ids=(1, ),
+        num_embeddings=(num_rows, ),
+        primes=(((32, 32), (32, 32)), ),
+        n_heads=n_heads,
+        head_dim=head_dim,
+    )
+    shm_dir = tmp_path / 'shm_mod'
+    mod_cpu = V41Engram(1, 0, layout, hidden_size, hc_mult, 1e-20, None, torch.bfloat16, 'cuda:0', placement='cpu')
+    mod_gpu = V41Engram(1, 0, layout, hidden_size, hc_mult, 1e-20, None, torch.bfloat16, 'cuda:0', placement='gpu')
+    mod_cpu.load_embed_from_source(str(tmp_path), shm_dir=str(shm_dir), chunk_bytes=512)
+    mod_gpu.load_embed_from_source(str(tmp_path), device='cuda:0', chunk_bytes=512)
+    torch.manual_seed(0)
+    mod_cpu.wkv.weight.copy_(torch.randn_like(mod_cpu.wkv.weight) * 0.01)
+    mod_gpu.wkv.weight.copy_(mod_cpu.wkv.weight)
+    mod_gpu.q_weight.copy_(torch.randn_like(mod_cpu.q_weight))
+    mod_cpu.q_weight.copy_(mod_gpu.q_weight)
+    mod_gpu.k_weight.copy_(torch.randn_like(mod_cpu.k_weight))
+    mod_cpu.k_weight.copy_(mod_gpu.k_weight)
+
+    # model.to('cuda:0') MUST keep CPU table on CPU!
+    mod_cpu.to('cuda:0')
+    assert mod_cpu.store.weight is not None and mod_cpu.store.weight.device.type == 'cpu'
+    assert mod_gpu.store.weight is not None and mod_gpu.store.weight.device.type == 'cuda'
+
+    x = torch.randn(1, 16, hc_mult, hidden_size, dtype=torch.bfloat16, device='cuda:0')
+    hash_ids = torch.randint(0, num_rows, (16, 4), dtype=torch.int64, device='cuda:0')
+    img_mask = torch.zeros(16, dtype=torch.bool, device='cuda:0')
+    img_mask[[2, 9]] = True
+
+    out_cpu = mod_cpu(x, hash_ids, image_mask=img_mask)
+    out_gpu = mod_gpu(x, hash_ids, image_mask=img_mask)
+    assert torch.isfinite(out_cpu).all()
+    assert torch.equal(out_cpu, out_gpu)
+    # Image positions pass through untouched.
+    assert torch.equal(out_cpu[0, [2, 9]], x[0, [2, 9]])
+
+    # Compare against exact PyTorch FP32 reference.
+    w_ref = w_u8.view(torch.float8_e4m3fn).float().unflatten(-1, (-1, 32))
+    s_ref = s_u8.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
+    emb_ref = (w_ref * s_ref).flatten(-2).to(torch.bfloat16)[hash_ids.cpu()].to('cuda:0').flatten(-2)
+    kv = mod_cpu.wkv(emb_ref)
+    key, val = kv.split([hc_mult * hidden_size, hidden_size], dim=-1)
+    key = key.float().unflatten(-1, (hc_mult, hidden_size))
+    h = x[0].float()
+    wt = mod_cpu.q_weight.float() * mod_cpu.k_weight.float()
+    rstd = torch.rsqrt(h.square().mean(-1) + 1e-20) * torch.rsqrt(key.square().mean(-1) + 1e-20)
+    dot = (h * wt * key).sum(-1) * rstd * (hidden_size**-0.5)
+    gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
+    gate = gate.masked_fill(img_mask.unsqueeze(-1), 0.0)
+    ref = (h + gate.unsqueeze(-1) * val.float().unsqueeze(-2)).to(torch.bfloat16).unsqueeze(0)
+    assert torch.allclose(out_cpu, ref, atol=1e-2, rtol=1e-2)
+
+    # Sleep / wakeup lifecycle
+    mod_cpu.on_sleep(1)
+    assert mod_cpu.store.is_loaded  # level 1 keeps /dev/shm untouched
+    mod_gpu.on_sleep(1)
+    assert not mod_gpu.store.is_loaded
+    mod_gpu.on_wakeup()
+    assert mod_gpu.store.is_loaded and mod_gpu.store.weight.device.type == 'cuda'
+    assert torch.equal(mod_gpu(x, hash_ids, image_mask=img_mask), out_gpu)
+    mod_cpu.on_sleep(2)
+    assert not mod_cpu.store.is_loaded
+    mod_cpu.on_wakeup()
+    assert mod_cpu.store.is_loaded
+    mod_cpu.store.close()
+    mod_gpu.store.close()
+
+
+def test_weight_loader_two_pass_local_and_runai(tmp_path):
+    _, _, _, shard1, shard_unused = _write_synthetic_ckpt(tmp_path, num_rows=32, head_dim=64, layer_id=1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+
+    events: list[str] = []
+    loaded_names: list[str] = []
+
+    class _DummyModel(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+
+        def is_unused_checkpoint_weight(self, name: str) -> bool:
+            return name in (w_name, s_name) or name.startswith('mtp.')
+
+        def load_weights(self, weights):
+            for k, _ in weights:
+                loaded_names.append(k)
+            events.append('load_weights')
+
+        def load_external_weights(self, model_path, *, runai_uri=None, device=None, runai_config=None):
+            events.append(f'load_external:{model_path}:{runai_uri}')
+
+        def to(self, *args, **kwargs):
+            events.append('to_device')
+            return super().to(*args, **kwargs)
+
+    # Local path: unused shard never opened, unused engram.embed never read, external runs before to().
+    opened_files: list[str] = []
+    from safetensors.torch import safe_open as real_safe_open
+
+    def _spy_safe_open(path, *args, **kwargs):
+        opened_files.append(osp.basename(path))
+        return real_safe_open(path, *args, **kwargs)
+
+    model = _DummyModel()
+    with patch('lmdeploy.pytorch.weight_loader.model_weight_loader.safe_open', side_effect=_spy_safe_open):
+        ModelWeightLoader(str(tmp_path)).load_model_weights(model, device=torch.device('cpu'))
+
+    assert shard_unused not in opened_files
+    assert shard1 in opened_files  # contains non-unused q_weight
+    assert set(loaded_names) == {'other.weight', 'layers.1.engram.q_weight'}
+    ext_idx = next(i for i, e in enumerate(events) if e.startswith('load_external:'))
+    to_idx = events.index('to_device')
+    assert ext_idx < to_idx
+    assert events[ext_idx].endswith(':None')
+
+    # Run:ai path: verify tensor_names excludes engram.embed.* and mtp.*, and hook runs before to().
+    runai_dir = tmp_path / 'runai_cache'
+    runai_dir.mkdir()
+    (runai_dir / 'model.safetensors.index.json').write_text((tmp_path / 'model.safetensors.index.json').read_text())
+    (runai_dir / '.lmdeploy_runai_source.json').write_text(
+        json.dumps({
+            'model_uri': 's3://bkt/pfx',
+            's3_endpoint': None
+        }))
+    captured: dict = {}
+
+    class _FakeStreamer:
+
+        total_size = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream_files(self, files, **kwargs):
+            captured['files'] = files
+            captured['tensor_names'] = kwargs['tensor_names']
+
+        def get_tensors(self):
+            return iter([('other.weight', torch.zeros(1))])
+
+    events.clear()
+    loaded_names.clear()
+    fake_mod = SimpleNamespace(SafetensorsStreamer=_FakeStreamer)
+    with patch.dict('sys.modules', {'runai_model_streamer': fake_mod}), \
+            patch('lmdeploy.pytorch.weight_loader.model_weight_loader.get_runai_s3_credentials', return_value=None), \
+            patch('lmdeploy.utils.get_runai_s3_endpoint', return_value=None):
+        ModelWeightLoader(str(runai_dir)).load_model_weights(
+            model,
+            device=torch.device('cpu'),
+            runai_config={
+                'distributed': False,
+                'memory_limit': 0
+            },
+        )
+
+    assert captured['tensor_names'] == ['layers.1.engram.q_weight', 'other.weight']
+    assert all(shard_unused not in f for f in captured['files'])
+    ext_idx = next(i for i, e in enumerate(events) if e.startswith('load_external:'))
+    to_idx = events.index('to_device')
+    assert ext_idx < to_idx
+    assert events[ext_idx].endswith(':s3://bkt/pfx')
+
+
+@pytest.mark.skipif(not _HAS_META, reason='Real checkpoint metadata not available at /work/scratch/meta')
+def test_real_s3_header_only_range_check(monkeypatch):
+    monkeypatch.setenv('RUNAI_STREAMER_S3_ENDPOINT', _REAL_S3_ENDPOINT)
+    monkeypatch.setenv('AWS_ENDPOINT_URL', _REAL_S3_ENDPOINT)
+    monkeypatch.setenv('RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING', '0')
+    monkeypatch.setenv('RUNAI_STREAMER_S3_UNSIGNED', '1')
+    monkeypatch.setenv('AWS_DEFAULT_REGION', 'us-east-1')
+    monkeypatch.setenv('AWS_EC2_METADATA_DISABLED', 'true')
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    client = build_engram_s3_client(max_workers=2)
+    locs = resolve_engram_tensor_locs(_META_DIR, (w_name, s_name), runai_uri=_REAL_S3_URI, s3_client=client)
+    w_loc, s_loc = locs[w_name], locs[s_name]
+    assert w_loc.shard_name == 'model-00047-of-00048.safetensors'
+    assert w_loc.dtype == 'F8_E4M3' and w_loc.shape == (384006168, 256)
+    assert w_loc.nbytes == 384006168 * 256
+    assert w_loc.data_start >= 8
+    assert s_loc.dtype == 'F8_E8M0' and s_loc.shape == (384006168, 8)
+    assert s_loc.nbytes == 384006168 * 8
+
+
+def test_triton_e8m0_all_256_bytes_and_row_sharding():
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    from lmdeploy.pytorch.models.deepseek_v41.engram import EngramTableStore
+
+    # 256 rows, head_dim=32 -> 1 scale byte per row covering all 256 uint8 values.
+    w_u8 = torch.full((256, 32), 0x38, dtype=torch.uint8)  # 0x38 in E4M3FN = 1.0
+    s_u8 = torch.arange(256, dtype=torch.uint8).unsqueeze(1)
+    assert w_u8.view(torch.float8_e4m3fn).float().eq(1.0).all()
+
+    idx = torch.arange(256, dtype=torch.int64, device='cuda:0').unsqueeze(1)
+    ref = s_u8.view(torch.float8_e8m0fnu).float().expand(256, 32).unsqueeze(1).to('cuda:0')
+
+    store_cpu = EngramTableStore(256, 32, 32, placement='cpu', device='cuda:0')
+    store_cpu.set_tables(w_u8.clone(), s_u8.clone(), 0, 256)
+    out_cpu = store_cpu.lookup(idx, out_dtype=torch.float32)
+
+    store_r0 = EngramTableStore(256, 32, 32, placement='gpu', device='cuda:0')
+    store_r0.set_tables(w_u8[:128].to('cuda:0'), s_u8[:128].to('cuda:0'), 0, 128)
+    store_r1 = EngramTableStore(256, 32, 32, placement='gpu', device='cuda:0')
+    store_r1.set_tables(w_u8[128:].to('cuda:0'), s_u8[128:].to('cuda:0'), 128, 256)
+    out_gpu_sum = store_r0.lookup(idx, out_dtype=torch.float32) + store_r1.lookup(idx, out_dtype=torch.float32)
+
+    assert torch.equal(out_cpu[:255], ref[:255])
+    assert torch.isnan(out_cpu[255]).all()
+    assert torch.equal(out_gpu_sum[:255], ref[:255])
+    assert torch.isnan(out_gpu_sum[255]).all()
+
+
+def test_real_runai_streamer_excludes_engram_embed(tmp_path):
+    runai_mod = pytest.importorskip('runai_model_streamer')
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    shard = tmp_path / 'model-00001-of-00001.safetensors'
+    big_w = torch.zeros((4096, 256), dtype=torch.uint8).view(torch.float8_e4m3fn)  # 1 MiB
+    big_s = torch.full((4096, 8), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)  # 32 KiB
+    small_q = torch.ones((4, 32), dtype=torch.bfloat16)  # 256 B
+    save_file({w_name: big_w, s_name: big_s, 'layers.1.engram.q_weight': small_q}, str(shard))
+    with runai_mod.SafetensorsStreamer() as streamer:
+        streamer.stream_files([str(shard)],
+                              device='cpu',
+                              is_distributed=False,
+                              tensor_names=['layers.1.engram.q_weight'],
+                              owned=True)
+        got = list(streamer.get_tensors())
+    assert streamer.total_size == small_q.numel() * small_q.element_size()
+    assert [name for name, _ in got] == ['layers.1.engram.q_weight']
+
+
+def test_unwrap_dist_group_real_dataclass_and_auto_placement(monkeypatch):
+    # Real DistGroup has no .world_size attribute.
+    assert not hasattr(DistGroup(), 'world_size')
+    assert unwrap_dist_group(None) == (None, 1, 0)
+    assert unwrap_dist_group(DistGroup(rank=0)) == (None, 1, 0)
+
+    cpu_pg = object()
+    gpu_pg = object()
+    dg = DistGroup(rank=2, cpu_group=cpu_pg, gpu_group=gpu_pg)
+    def _fake_ws(group=None):
+        return 4 if group in (cpu_pg, gpu_pg) else 1
+
+    with patch('torch.distributed.is_initialized', return_value=True), \
+            patch('torch.distributed.get_world_size', side_effect=_fake_ws), \
+            patch('torch.distributed.get_rank', return_value=3):
+        assert unwrap_dist_group(dg, prefer_cpu=True) == (cpu_pg, 4, 2)
+        assert unwrap_dist_group(dg, prefer_cpu=False) == (gpu_pg, 4, 2)
+        dg_gpu_only = DistGroup(rank=1, cpu_group=None, gpu_group=gpu_pg)
+        assert unwrap_dist_group(dg_gpu_only, prefer_cpu=True) == (gpu_pg, 4, 1)
+        raw_pg = gpu_pg
+        assert unwrap_dist_group(raw_pg, prefer_cpu=False) == (raw_pg, 4, 3)
+
+    with patch('torch.distributed.is_initialized', return_value=False):
+        assert unwrap_dist_group(dg, prefer_cpu=False) == (gpu_pg, 1, 0)
+
+    # Auto placement follows attn_tp (not global world_size, so DP8+EP8 stays CPU).
+    monkeypatch.delenv('LMDEPLOY_ENGRAM_PLACEMENT', raising=False)
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(16, ),
+        primes=(((4, 4), (4, 4)), ),
+        n_heads=2,
+        head_dim=32,
+    )
+    with patch('lmdeploy.pytorch.models.deepseek_v41.engram.get_tp_world_rank', return_value=(1, 0)) as mock_tp:
+        m_dp = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cpu', placement='auto')
+        assert m_dp.placement == 'cpu' and m_dp.store.placement == 'cpu'
+        mock_tp.assert_called_once_with('attn')
+    with patch('lmdeploy.pytorch.models.deepseek_v41.engram.get_tp_world_rank', return_value=(8, 0)):
+        m_tp8 = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cpu', placement='auto')
+        assert m_tp8.placement == 'gpu' and m_tp8.store.placement == 'gpu'
+
+
+
