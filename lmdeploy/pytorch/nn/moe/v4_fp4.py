@@ -53,11 +53,33 @@ class V4ExpertWeights(nn.Module):
         scale = torch.empty((num_local_experts, out_features, in_features // 32),
                             dtype=torch.float8_e8m0fnu,
                             device=device)
+        self._canonical_weight_shape = tuple(weight.shape)
+        self._canonical_scale_shape = tuple(scale.shape)
+        self._weight_repacked = False
+        self._scale_repacked = False
         self.register_parameter('weight', nn.Parameter(weight, requires_grad=False))
         self.register_parameter('scale', nn.Parameter(scale, requires_grad=False))
 
         self.weight.weight_loader = self.weight_loader
         self.scale.weight_loader = self.scale_loader
+
+    @property
+    def _repacked(self) -> bool:
+        return self._weight_repacked and self._scale_repacked
+
+    def _reset_if_repacked(self, param: nn.Parameter, *, is_scale: bool):
+        if is_scale:
+            if not self._scale_repacked:
+                return
+            self._scale_repacked = False
+            canon_shape, canon_dtype = self._canonical_scale_shape, torch.float8_e8m0fnu
+        else:
+            if not self._weight_repacked:
+                return
+            self._weight_repacked = False
+            canon_shape, canon_dtype = self._canonical_weight_shape, torch.int8
+        if tuple(param.data.shape) != canon_shape or param.data.dtype != canon_dtype:
+            param.data = torch.empty(canon_shape, dtype=canon_dtype, device=param.device)
 
     def _get_local_param(self, param: nn.Parameter, expert_id: int, shard_id: str):
         local_id = expert_id - self.expert_offset
@@ -73,26 +95,34 @@ class V4ExpertWeights(nn.Module):
         raise RuntimeError(f'Unsupported shard_id={shard_id} for weight_type={self.weight_type}')
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
-        param_data = self._get_local_param(param, expert_id, shard_id)
-        if param_data is None:
+        local_id = expert_id - self.expert_offset
+        if local_id < 0 or local_id >= self.num_local_experts:
             return
+        self._reset_if_repacked(param, is_scale=False)
+        param_data = self._get_local_param(param, expert_id, shard_id)
         _copy_raw_or_cast(param_data, loaded_weight, _RAW_FP4_DTYPES)
 
     def scale_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
-        param_data = self._get_local_param(param, expert_id, shard_id)
-        if param_data is None:
+        local_id = expert_id - self.expert_offset
+        if local_id < 0 or local_id >= self.num_local_experts:
             return
+        self._reset_if_repacked(param, is_scale=True)
+        param_data = self._get_local_param(param, expert_id, shard_id)
         _copy_raw_or_cast(param_data, loaded_weight, _RAW_E8M0_DTYPES)
 
-    def update(self, weight: torch.Tensor, scale: torch.Tensor):
-        weight_loader = self.weight.weight_loader
-        scale_loader = self.scale.weight_loader
-        weight = nn.Parameter(weight, requires_grad=False)
-        scale = nn.Parameter(scale, requires_grad=False)
-        weight.weight_loader = weight_loader
-        scale.weight_loader = scale_loader
-        self.register_parameter('weight', weight)
-        self.register_parameter('scale', scale)
+    def update(self, weight: torch.Tensor, scale: torch.Tensor, *, repacked: bool = False):
+        if weight is not self.weight:
+            weight_loader = self.weight.weight_loader
+            weight = nn.Parameter(weight, requires_grad=False)
+            weight.weight_loader = weight_loader
+            self.register_parameter('weight', weight)
+        if scale is not self.scale:
+            scale_loader = self.scale.weight_loader
+            scale = nn.Parameter(scale, requires_grad=False)
+            scale.weight_loader = scale_loader
+            self.register_parameter('scale', scale)
+        self._weight_repacked = repacked
+        self._scale_repacked = repacked
 
 
 class V4ExpertTPWeights(nn.Module):
@@ -135,10 +165,32 @@ class V4ExpertTPWeights(nn.Module):
         else:
             raise RuntimeError(f'Unsupported V4 expert weight_type: {weight_type}')
 
+        self._canonical_weight_shape = tuple(weight.shape)
+        self._canonical_scale_shape = tuple(scale.shape)
+        self._weight_repacked = False
+        self._scale_repacked = False
         self.register_parameter('weight', nn.Parameter(weight, requires_grad=False))
         self.register_parameter('scale', nn.Parameter(scale, requires_grad=False))
         self.weight.weight_loader = self.weight_loader
         self.scale.weight_loader = self.scale_loader
+
+    @property
+    def _repacked(self) -> bool:
+        return self._weight_repacked and self._scale_repacked
+
+    def _reset_if_repacked(self, param: nn.Parameter, *, is_scale: bool):
+        if is_scale:
+            if not self._scale_repacked:
+                return
+            self._scale_repacked = False
+            canon_shape, canon_dtype = self._canonical_scale_shape, torch.float8_e8m0fnu
+        else:
+            if not self._weight_repacked:
+                return
+            self._weight_repacked = False
+            canon_shape, canon_dtype = self._canonical_weight_shape, torch.int8
+        if tuple(param.data.shape) != canon_shape or param.data.dtype != canon_dtype:
+            param.data = torch.empty(canon_shape, dtype=canon_dtype, device=param.device)
 
     def _split_loaded_weight(self, loaded_weight: torch.Tensor, dim: int, sizes: list[int]):
         return loaded_weight.split(sizes, dim=dim)[self.rank].contiguous()
@@ -168,24 +220,30 @@ class V4ExpertTPWeights(nn.Module):
         raise RuntimeError(f'Unsupported shard_id={shard_id} for weight_type={self.weight_type}')
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
+        self._reset_if_repacked(param, is_scale=False)
         loaded_weight = self._chunk_loaded_weight(loaded_weight, shard_id, is_scale=False)
         target = self._get_target_slice(param, expert_id, shard_id)
         _copy_raw_or_cast(target, loaded_weight, _RAW_FP4_DTYPES)
 
     def scale_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
+        self._reset_if_repacked(param, is_scale=True)
         loaded_weight = self._chunk_loaded_weight(loaded_weight, shard_id, is_scale=True)
         target = self._get_target_slice(param, expert_id, shard_id)
         _copy_raw_or_cast(target, loaded_weight, _RAW_E8M0_DTYPES)
 
-    def update(self, weight: torch.Tensor, scale: torch.Tensor):
-        weight_loader = self.weight.weight_loader
-        scale_loader = self.scale.weight_loader
-        weight = nn.Parameter(weight, requires_grad=False)
-        scale = nn.Parameter(scale, requires_grad=False)
-        weight.weight_loader = weight_loader
-        scale.weight_loader = scale_loader
-        self.register_parameter('weight', weight)
-        self.register_parameter('scale', scale)
+    def update(self, weight: torch.Tensor, scale: torch.Tensor, *, repacked: bool = False):
+        if weight is not self.weight:
+            weight_loader = self.weight.weight_loader
+            weight = nn.Parameter(weight, requires_grad=False)
+            weight.weight_loader = weight_loader
+            self.register_parameter('weight', weight)
+        if scale is not self.scale:
+            scale_loader = self.scale.weight_loader
+            scale = nn.Parameter(scale, requires_grad=False)
+            scale.weight_loader = scale_loader
+            self.register_parameter('scale', scale)
+        self._weight_repacked = repacked
+        self._scale_repacked = repacked
 
 
 class FusedMoEV4FP4(nn.Module):
@@ -226,6 +284,8 @@ class FusedMoEV4FP4(nn.Module):
         self.tp_rank = tp_rank
         self.tp_mode = tp_mode
         self.tp_group = dist_ctx.moe_tp_group.gpu_group
+        self.attn_tp_group = getattr(dist_ctx, 'attn_tp_group', None)
+        self.ep_group = getattr(dist_ctx, 'ep_gpu_group', None)
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
@@ -305,14 +365,58 @@ class FusedMoEV4FP4(nn.Module):
             )
 
         self.act_group_size = act_group_size
+        self._requires_ep_all_reduce = bool(getattr(self.impl, 'requires_ep_all_reduce', False))
         if hasattr(self.impl, 'set_act_group_size'):
             self.impl.set_act_group_size(act_group_size)
 
     def update_weights(self):
+        mark_unrepacked = getattr(self.impl, 'mark_unrepacked', None)
+        if mark_unrepacked is not None:
+            mark_unrepacked(gate_up=not self.gate_up._repacked, down=not self.down._repacked)
         gate_up_weight, gate_up_scale, down_weight, down_scale = self.impl.update_weights(
             self.gate_up.weight, self.gate_up.scale, self.down.weight, self.down.scale)
-        self.gate_up.update(gate_up_weight, gate_up_scale)
-        self.down.update(down_weight, down_scale)
+        repacked = bool(getattr(self.impl, '_repacked', False))
+        self.gate_up.update(gate_up_weight, gate_up_scale, repacked=repacked)
+        self.down.update(down_weight, down_scale, repacked=repacked)
+
+    def release_weights(self, *, drop_residuals: bool = False):
+        release = getattr(self.impl, 'release_weights', None)
+        if release is not None:
+            release(drop_residuals=drop_residuals)
+
+    def _apply(self, fn, recurse=True):
+        """Release transient GPU buffers on offload and restore/repack on return to CUDA."""
+        gate_up = self._modules.get('gate_up')
+        weight = gate_up._parameters.get('weight') if gate_up is not None else None
+        was_cuda = weight is not None and weight.is_cuda
+        result = super()._apply(fn, recurse=recurse)
+        impl = getattr(self, 'impl', None)
+        if impl is None or gate_up is None:
+            return result
+        weight = gate_up._parameters.get('weight')
+        if weight is None:
+            return result
+        is_cuda = weight.is_cuda
+        if was_cuda and not is_cuda:
+            if weight.device.type == 'meta':
+                self.release_weights(drop_residuals=True)
+            else:
+                offload = getattr(impl, 'offload_residuals', None)
+                if offload is not None:
+                    offload(weight.device)
+                self.release_weights(drop_residuals=False)
+        elif not was_cuda and is_cuda:
+            if getattr(impl, '_needs_repack', False):
+                self.update_weights()
+            elif getattr(impl, '_repacked', False):
+                ensure = getattr(impl, 'ensure_buffers', None)
+                if ensure is not None:
+                    ensure(weight.device)
+        elif was_cuda and is_cuda and getattr(impl, '_repacked', False):
+            ensure = getattr(impl, 'ensure_buffers', None)
+            if ensure is not None:
+                ensure(weight.device)
+        return result
 
     def forward(self, hidden_states: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.LongTensor):
         out = self.impl.forward(hidden_states,
@@ -323,6 +427,10 @@ class FusedMoEV4FP4(nn.Module):
                                 self.down.weight,
                                 self.down.scale)
         if self.ep_size > 1:
-            # EP: impl handles dispatch/combine, no all-reduce needed.
+            if self._requires_ep_all_reduce:
+                if self.attn_tp_group is not None and self.attn_tp_group.gpu_group is not None:
+                    self.attn_tp_group.all_reduce_(out)
+                elif self.ep_group is not None:
+                    torch.distributed.all_reduce(out, group=self.ep_group)
             return out
         return moe_reduce(out, rank=self.tp_rank, tp_mode=self.tp_mode, group=self.tp_group)
