@@ -35,6 +35,7 @@ from lmdeploy.pytorch.consts import (
 )
 from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
+from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
     SHIFTED_MHC_5120_MAX_TOKENS,
     can_use_shifted_mhc_5120,
@@ -59,6 +60,7 @@ from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_v
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
+from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul
 from lmdeploy.pytorch.nn.linear import (
     build_colwise_linear,
@@ -71,15 +73,26 @@ from lmdeploy.pytorch.nn.moe.route import RouterGemm
 from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.utils import get_logger
+from lmdeploy.vl.constants import Modality
 
 from .engram import _ENGRAM_UVA_MAX_TOKENS, EngramHasher, EngramLayout, V41Engram
+from .image_processor import image_token_types, llm_grid
+from .vision import (
+    VL_DELIMITER_KEYS,
+    V41Aligner,
+    V41VisionArgs,
+    V41VisionModel,
+    build_image_span_embeddings,
+    expected_vl_weight_names,
+)
 
 logger = get_logger('lmdeploy')
 
 _LAYER_PREFIX_RE = re.compile(r'^layers\.(\d+)\.')
 _EXPERT_PARAM_RE = re.compile(r'\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)$')
-_IMAGE_EXACT_KEYS = frozenset({'image_start', 'image_end', 'image_newline'})
-_UNUSED_PREFIXES = ('mtp.', 'vision.', 'aligner.')
+_IMAGE_EXACT_KEYS = frozenset(VL_DELIMITER_KEYS)
+_VISION_PREFIXES = ('vision.', 'aligner.')
+_UNUSED_PREFIXES = ('mtp.',)
 _STACKED_SHARED_EXPERT_MAPPING = (
     ('.w13', '.w1', 0),
     ('.w13', '.w3', 1),
@@ -1229,6 +1242,152 @@ class V41Block(nn.Module):
         return x, ffn_pre
 
 
+@dataclass(frozen=True)
+class _V41VisionSpan:
+    """One image (or mid-image chunk slice) overlapping the current packed prefill batch."""
+
+    pixel_values: torch.Tensor
+    n_h: int
+    n_w: int
+    token_types: torch.Tensor
+    span_lo: int
+    span_hi: int
+    dst_lo: int
+    dst_hi: int
+
+
+class V41InputProcessor(BaseModelInputProcessor):
+    """Validate DeepSeek-V4.1 image payloads and wrap each image into ``MultiModalData``."""
+
+    def __init__(self, config: Any, dtype: torch.dtype | None = None):
+        self.image_token_id = int(getattr(config, 'image_token_id', 129264))
+        vcfg = getattr(config, 'vision_config', None)
+        if isinstance(vcfg, Mapping):
+            self.downsample_ratio = int(vcfg.get('downsample_ratio', 3))
+        else:
+            self.downsample_ratio = int(getattr(vcfg, 'downsample_ratio', 3))
+        self.dtype = dtype
+
+    @staticmethod
+    def _normalize_offset(offset: Any, image_tokens: int) -> tuple[int, int]:
+        if isinstance(offset, torch.Tensor):
+            offset = offset.tolist()
+        if isinstance(offset, (tuple, list)):
+            if len(offset) != 2:
+                raise ValueError(f'DeepSeek-V4.1 image offset must be a (start, end) pair, got {offset!r}.')
+            start, end = int(offset[0]), int(offset[1])
+        else:
+            start = int(offset)
+            end = start + image_tokens
+        if start < 0 or end < start:
+            raise ValueError(f'Invalid DeepSeek-V4.1 image token span: ({start}, {end}).')
+        return start, end
+
+    def preprocess_input(
+        self,
+        input_ids: list[int],
+        input_multimodals: list[dict[str, Any]] | None = None,
+        **kwargs,
+    ) -> PreprocessInputResult:
+        del kwargs
+        if not input_multimodals:
+            return PreprocessInputResult(input_ids=input_ids, input_multimodals=input_multimodals)
+
+        image_inputs: list[MultiModalData] = []
+        ids_tensor = torch.as_tensor(input_ids, dtype=torch.long)
+        previous_end = 0
+        for idx, input_mm in enumerate(input_multimodals):
+            modality = input_mm.get('modality', Modality.IMAGE)
+            if modality not in (Modality.IMAGE, Modality.IMAGE.value):
+                raise NotImplementedError(
+                    f'DeepSeek-V4.1 supports static images only, got modality {modality!r} at index {idx}.'
+                )
+            try:
+                pixel_values = input_mm['pixel_values']
+                grid_raw = input_mm['image_grid_thw']
+                image_token_id = int(input_mm['image_token_id'])
+                offset = input_mm['offset']
+            except KeyError as exc:
+                raise ValueError(
+                    f'Missing DeepSeek-V4.1 image field {exc.args[0]!r} at index {idx}.'
+                ) from exc
+
+            if image_token_id != self.image_token_id:
+                raise ValueError(
+                    f'DeepSeek-V4.1 image token id {image_token_id} does not match '
+                    f'config image_token_id={self.image_token_id}.'
+                )
+            if not isinstance(pixel_values, torch.Tensor) or pixel_values.ndim != 4 or pixel_values.shape[1] != 3:
+                raise ValueError(
+                    f'DeepSeek-V4.1 pixel_values must have shape [patches, 3, P, P], '
+                    f'got {getattr(pixel_values, "shape", None)}.'
+                )
+            grid_thw = torch.as_tensor(grid_raw, dtype=torch.int64)
+            if grid_thw.numel() != 3:
+                raise ValueError(
+                    f'Each DeepSeek-V4.1 image requires one [t, h, w] grid, got {tuple(grid_thw.shape)}.'
+                )
+            grid_thw = grid_thw.reshape(1, 3)
+            t, n_h, n_w = (int(v) for v in grid_thw[0].tolist())
+            if t != 1 or n_h <= 0 or n_w <= 0:
+                raise ValueError(f'Invalid DeepSeek-V4.1 image grid {(t, n_h, n_w)}.')
+            if pixel_values.shape[0] != n_h * n_w:
+                raise ValueError(
+                    f'DeepSeek-V4.1 pixel patch count mismatch: grid {(n_h, n_w)} expects {n_h * n_w}, '
+                    f'got {pixel_values.shape[0]}.'
+                )
+
+            raw_types = input_mm.get('token_types')
+            if raw_types is None:
+                n_llm_h, n_llm_w = llm_grid(n_h, n_w, 1, self.downsample_ratio)
+                token_types = image_token_types(n_llm_h, n_llm_w).to(dtype=torch.int64)
+            else:
+                token_types = torch.as_tensor(raw_types, dtype=torch.int64).reshape(-1)
+
+            raw_count = input_mm.get('image_tokens', token_types.numel())
+            image_tokens = int(raw_count.item() if isinstance(raw_count, torch.Tensor) else raw_count)
+            if token_types.numel() != image_tokens:
+                raise ValueError(
+                    f'DeepSeek-V4.1 token_types length {token_types.numel()} != image_tokens={image_tokens}.'
+                )
+            start, end = self._normalize_offset(offset, image_tokens)
+            if start < previous_end:
+                raise ValueError(
+                    f'DeepSeek-V4.1 image spans must be non-overlapping and ordered; '
+                    f'image {idx} starts at {start} before {previous_end}.'
+                )
+            if end - start != image_tokens:
+                raise ValueError(
+                    f'DeepSeek-V4.1 image span length {end - start} != image_tokens={image_tokens}.'
+                )
+            if end > ids_tensor.numel():
+                raise ValueError(
+                    f'DeepSeek-V4.1 image span ({start}, {end}) exceeds {ids_tensor.numel()} input tokens.'
+                )
+            if not torch.all(ids_tensor[start:end] == image_token_id):
+                raise ValueError(
+                    f'DeepSeek-V4.1 image span ({start}, {end}) must contain only image token id {image_token_id}.'
+                )
+            previous_end = end
+
+            if self.dtype is not None and pixel_values.is_floating_point():
+                pixel_values = pixel_values.to(dtype=self.dtype)
+            image_inputs.append(
+                MultiModalData(
+                    data=pixel_values,
+                    start=start,
+                    end=end,
+                    content_hash=input_mm.get('content_hash'),
+                    meta={
+                        'image_grid_thw': grid_thw,
+                        'token_types': token_types,
+                        'image_token_id': image_token_id,
+                    },
+                )
+            )
+        return PreprocessInputResult(input_ids=input_ids, input_multimodals={'image': image_inputs})
+
+
 class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     """DeepSeek-V4.1-Flash causal language model."""
 
@@ -1252,11 +1411,21 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         args = self.args
 
         build_ctx = get_build_model_context()
+        self.language_model_only = bool(build_ctx.language_model_only)
+        self.image_token_id = int(getattr(config, 'image_token_id', 129264))
         self.routed_experts_shape = (args.n_layers, args.n_activated_experts)
         self.enable_return_routed_experts = build_ctx.enable_return_routed_experts
         self.enable_deterministic = build_ctx.enable_deterministic
         self._has_target_aux_hidden_states = bool(build_ctx.spec_model_ctx.target_aux_hidden_state_layers)
         self._decoder_replay_cut: int | None = max(args.kv_source_layer_ids) if args.kv_source_layer_ids else None
+
+        raw_vcfg = getattr(config, 'vision_config', None)
+        self.vision_args: V41VisionArgs | None = None
+        if not self.language_model_only and raw_vcfg is not None:
+            vargs = V41VisionArgs.from_config(config, text_hidden_size=args.dim)
+            if vargs.vision_enabled:
+                self.vision_args = vargs
+        self.has_vision: bool = self.vision_args is not None
 
         text_cfg = getattr(config, 'text_config', config)
         engram_layout = EngramLayout.from_config(text_cfg)
@@ -1338,6 +1507,30 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             dtype=self.dtype,
             device=self.device,
         )
+        if self.has_vision:
+            assert self.vision_args is not None
+            self.vision: V41VisionModel | None = V41VisionModel(
+                self.vision_args, dtype=self.dtype, device=self.device
+            )
+            self.aligner: V41Aligner | None = V41Aligner(
+                self.vision_args, text_hidden_size=args.dim, dtype=self.dtype, device=self.device
+            )
+            self.image_start: nn.Parameter | None = nn.Parameter(
+                torch.empty(args.dim, dtype=self.dtype, device=self.device), requires_grad=False
+            )
+            self.image_end: nn.Parameter | None = nn.Parameter(
+                torch.empty(args.dim, dtype=self.dtype, device=self.device), requires_grad=False
+            )
+            self.image_newline: nn.Parameter | None = nn.Parameter(
+                torch.empty(args.dim, dtype=self.dtype, device=self.device), requires_grad=False
+            )
+        else:
+            self.vision = None
+            self.aligner = None
+            self.image_start = None
+            self.image_end = None
+            self.image_newline = None
+        self.input_processor = V41InputProcessor(config, dtype=self.dtype)
 
         self._has_r2_layers = any(r == 2 for r in args.compress_ratios)
         self._load_buffers: dict[str, torch.Tensor] = {}
@@ -1394,6 +1587,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     def get_input_embeddings(self):
         return self.embed
+
+    def get_input_processor(self) -> BaseModelInputProcessor:
+        return self.input_processor
 
     def get_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.norm(hidden_states)
@@ -1546,7 +1742,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> bool:
-        """Disable CUDA graphs outside decode or when CPU Engram lacks UVA."""
+        """Disable CUDA graphs outside text-only decode or when CPU Engram lacks UVA."""
+        if (
+            inputs_embeds is not None
+            or kwargs.get('vision_items') is not None
+            or kwargs.get('image_mask') is not None
+        ):
+            return False
         context = self.ctx_mgr.current_context()
         if context is None or not context.global_is_decoding():
             return False
@@ -1727,6 +1929,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     def on_sleep(self, level: int = 1) -> None:
         if level >= 2:
             self._load_buffers.clear()
+        if self.vision is not None:
+            self.vision.clear_cache()
         for layer in self.layers:
             if layer.engram is not None:
                 layer.engram.on_sleep(level)
@@ -1737,7 +1941,23 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 layer.engram.on_wakeup()
 
     @staticmethod
-    def _reject_image_inputs(context: StepContext, kwargs: Mapping[str, Any]) -> None:
+    def _has_multimodal_values(input_multimodals: Any) -> bool:
+        return bool(input_multimodals) and any(
+            bool(v)
+            for item in input_multimodals
+            if item
+            for v in (item.values() if isinstance(item, dict) else (item,))
+        )
+
+    @staticmethod
+    def _reject_image_inputs(
+        context: StepContext,
+        kwargs: Mapping[str, Any],
+        vision_items: Any = None,
+        image_mask: torch.Tensor | None = None,
+    ) -> None:
+        if vision_items is not None or image_mask is not None:
+            raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
         for key in ('pixel_values', 'images', 'vision_groups', 'grid_thw', 'image_grid_thw'):
             val = kwargs.get(key)
             if val is not None and (not isinstance(val, (list, tuple)) or len(val) > 0):
@@ -1746,15 +1966,110 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return
         if getattr(context, 'is_chunk_multimodal', False):
             raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
-        mm = getattr(context, 'input_multimodals', None)
-        if mm and any(bool(item) for item in mm):
+        if DeepseekV41ForCausalLM._has_multimodal_values(getattr(context, 'input_multimodals', None)):
             raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
         vis = getattr(context, 'vision_inputs', None)
         if vis is not None:
-            if (vis.input_multimodals and any(bool(item) for item in vis.input_multimodals)) or (
+            if DeepseekV41ForCausalLM._has_multimodal_values(vis.input_multimodals) or (
                 vis.input_embeddings and any(bool(item) for item in vis.input_embeddings)
             ):
                 raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+
+    @staticmethod
+    def _extract_vision_items(
+        context: StepContext | None,
+        q_seqlens: torch.Tensor | None,
+        start_pos: torch.Tensor | None,
+    ) -> list[_V41VisionSpan] | None:
+        """Resolve per-chunk overlapping image slices (supports mid-image chunked prefill)."""
+        if context is None:
+            return None
+        input_multimodals = getattr(context, 'input_multimodals', None)
+        if not DeepseekV41ForCausalLM._has_multimodal_values(input_multimodals):
+            return None
+        if q_seqlens is None or start_pos is None:
+            raise ValueError('DeepSeek-V4.1 multimodal prefill requires q_seqlens and start_pos.')
+
+        q_lens = [int(v) for v in q_seqlens.reshape(-1).tolist()]
+        starts = [int(v) for v in start_pos.reshape(-1).tolist()]
+        spans: list[_V41VisionSpan] = []
+        cursor = 0
+        for req_mm, q_len, hist_len in zip(input_multimodals, q_lens, starts):
+            if req_mm:
+                unsupported = [k for k, v in req_mm.items() if k != 'image' and v]
+                if unsupported:
+                    raise NotImplementedError(
+                        f'DeepSeek-V4.1 only supports image inputs, got {sorted(unsupported)}.'
+                    )
+                req_end = hist_len + q_len
+                for mm in req_mm.get('image', ()):
+                    mm_end = mm.start if mm.end is None else mm.end
+                    ov_start = max(int(mm.start), hist_len)
+                    ov_end = min(int(mm_end), req_end)
+                    if ov_start >= ov_end:
+                        continue
+                    meta = mm.meta or {}
+                    grid_thw = meta['image_grid_thw'].reshape(-1).tolist()
+                    n_h, n_w = int(grid_thw[1]), int(grid_thw[2])
+                    spans.append(
+                        _V41VisionSpan(
+                            pixel_values=mm.data,
+                            n_h=n_h,
+                            n_w=n_w,
+                            token_types=meta['token_types'],
+                            span_lo=ov_start - int(mm.start),
+                            span_hi=ov_end - int(mm.start),
+                            dst_lo=cursor + (ov_start - hist_len),
+                            dst_hi=cursor + (ov_end - hist_len),
+                        )
+                    )
+            cursor += q_len
+        return spans or None
+
+    @staticmethod
+    def _build_image_mask(
+        total_tokens: int,
+        vision_items: list[_V41VisionSpan],
+        device: torch.device,
+    ) -> torch.Tensor:
+        mask = torch.zeros((1, total_tokens), dtype=torch.bool, device=device)
+        for item in vision_items:
+            types_slice = item.token_types[item.span_lo:item.span_hi].to(device=device)
+            mask[0, item.dst_lo:item.dst_hi] = types_slice >= 0
+        return mask
+
+    def _apply_vision_embeddings(
+        self,
+        h_emb: torch.Tensor,
+        vision_items: list[_V41VisionSpan],
+    ) -> torch.Tensor:
+        if h_emb.size(0) != 1:
+            raise ValueError(f'DeepSeek-V4.1 multimodal prefill expects packed batch dim 1, got {tuple(h_emb.shape)}.')
+        assert (
+            self.vision is not None
+            and self.aligner is not None
+            and self.image_start is not None
+            and self.image_end is not None
+            and self.image_newline is not None
+        )
+        device = h_emb.device
+        dtype = h_emb.dtype
+        align_dtype = self.aligner.w1.weight.dtype
+        for item in vision_items:
+            feats = self.vision(item.pixel_values.to(device=device), item.n_h, item.n_w)
+            if feats.dtype != align_dtype:
+                feats = feats.to(dtype=align_dtype)
+            aligned = self.aligner(feats, item.n_h, item.n_w)
+            span = build_image_span_embeddings(
+                aligned,
+                item.token_types,
+                self.image_start,
+                self.image_end,
+                self.image_newline,
+                out_dtype=dtype,
+            )
+            h_emb[0, item.dst_lo:item.dst_hi] = span[item.span_lo:item.span_hi]
+        return h_emb
 
     def _compute_rotary_pair(
         self,
@@ -1780,7 +2095,17 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             raise RuntimeError('DeepSeek-V4.1 requires state_ids to provide stable cache slots.')
 
         context = self.ctx_mgr.current_context()
-        self._reject_image_inputs(context, kwargs)
+        vision_items: list[_V41VisionSpan] | None = kwargs.pop('vision_items', None)
+        image_mask: torch.Tensor | None = kwargs.pop('image_mask', None)
+        if not self.has_vision:
+            self._reject_image_inputs(context, kwargs, vision_items=vision_items, image_mask=image_mask)
+        else:
+            for key in ('pixel_values', 'images', 'vision_groups', 'grid_thw', 'image_grid_thw'):
+                val = kwargs.get(key)
+                if val is not None and (not isinstance(val, (list, tuple)) or len(val) > 0):
+                    raise NotImplementedError(
+                        f'DeepSeek-V4.1 expects multimodal payloads via StepContext.input_multimodals, not {key!r}.'
+                    )
 
         safe_state_ids = state_ids.to(torch.long)
         v41_meta = V41AttentionMetadata.from_step_context(
@@ -1790,6 +2115,43 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             named_state_caches=context.named_state_caches,
             block_caches=context.block_caches,
         )
+
+        if (
+            self.has_vision
+            and vision_items is None
+            and context is not None
+            and self._has_multimodal_values(context.input_multimodals)
+        ):
+            vision_items = self._extract_vision_items(context, context.q_seqlens, v41_meta.start_pos)
+
+        ext_embeddings = None
+        if self.has_vision and context is not None:
+            cand_emb = getattr(context, 'input_embeddings', None)
+            if cand_emb is not None and len(cand_emb) > 0:
+                if vision_items is not None:
+                    raise ValueError('DeepSeek-V4.1 image payloads cannot be mixed with external input_embeddings.')
+                ext_embeddings = cand_emb
+
+        if vision_items is not None:
+            if v41_meta.is_decoding:
+                raise ValueError('DeepSeek-V4.1 image payloads must not be replayed during decode.')
+            if inputs_embeds is not None:
+                raise ValueError('DeepSeek-V4.1 image inputs cannot be combined with precomputed inputs_embeds.')
+            if input_ids is None:
+                raise ValueError('DeepSeek-V4.1 image inputs require input_ids.')
+            image_mask = self._build_image_mask(
+                input_ids.size(0) * input_ids.size(1), vision_items, input_ids.device
+            )
+        elif ext_embeddings is not None:
+            emb_idx = context.input_embedding_indexing
+            if emb_idx is None:
+                raise ValueError('DeepSeek-V4.1 external input_embeddings require input_embedding_indexing.')
+            if image_mask is None:
+                ref_shape = inputs_embeds.shape[:2] if inputs_embeds is not None else input_ids.shape[:2]
+                image_mask = torch.zeros(ref_shape, dtype=torch.bool, device=position_ids.device)
+                image_mask[:, emb_idx] = True
+        elif image_mask is not None:
+            image_mask = image_mask.to(device=position_ids.device, dtype=torch.bool)
 
         engram_hashes = None
         engram_prefetched: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
@@ -1811,7 +2173,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 history_lengths,
                 safe_state_ids,
                 history_cache,
-                image_mask=None,
+                image_mask=image_mask,
             )
             prefetch_dtype = inputs_embeds.dtype if inputs_embeds is not None else self.embed.weight.dtype
             engram_prefetched = self._launch_engram_prefetch(
@@ -1827,6 +2189,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if input_ids is None:
                 raise ValueError('Either input_ids or inputs_embeds must be provided.')
             h_emb = self.embed(input_ids)
+        if vision_items is not None:
+            h_emb = self._apply_vision_embeddings(h_emb, vision_items)
+        elif ext_embeddings is not None:
+            h_emb[:, context.input_embedding_indexing, :] = ext_embeddings.to(device=h_emb.device, dtype=h_emb.dtype)
 
         num_tokens = h_emb.size(0) * h_emb.size(1)
         rope_ref = torch.empty(0, dtype=torch.float32, device=h_emb.device)
@@ -1917,7 +2283,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 h = layer.engram(
                     h,
                     engram_hashes[:, layer.engram.layer_hash_index, :],
-                    image_mask=None,
+                    image_mask=image_mask,
                     prefetched=pf_tensor,
                 )
 
@@ -1936,6 +2302,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 pre_attn_in = attn_in_full.index_select(1, replay_rows).contiguous()
                 h = h.index_select(1, replay_rows).contiguous()
                 pre_mix = pre_mix.index_select(1, replay_rows).contiguous()
+                if image_mask is not None:
+                    image_mask = image_mask.index_select(1, replay_rows).contiguous()
                 cos_p, sin_p, neg_sin_p = rotary_pos_emb_plain
                 rotary_pos_emb_plain = (
                     cos_p.index_select(0, replay_rows).contiguous(),
@@ -1978,7 +2346,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     pre_mix,
                     rotary_pos_emb=rot_emb,
                     compress_pos_emb=comp_emb,
-                    image_mask=None,
+                    image_mask=image_mask,
                     all_routed_experts=all_routed_experts,
                     skip_kv_write=skip_kv_write,
                     pre_attn_in=pre_attn_in,
@@ -2046,7 +2414,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     rms_norm_eps=args.norm_eps,
                     hc_eps=args.hc_eps,
                 )
-                ffn_out = layer.ffn(ffn_in, image_mask=None, all_routed_experts=all_routed_experts)
+                ffn_out = layer.ffn(ffn_in, image_mask=image_mask, all_routed_experts=all_routed_experts)
                 pending_post = (ffn_out, h, ffn_pre, ffn_post, ffn_comb)
             else:
                 h = layer.hc_prepost.post_expand(attn_out, h, attn_post, attn_comb)
@@ -2059,7 +2427,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     layer.hc_ffn_base,
                 )
                 ffn_in = layer.ffn_norm(layer.hc_prepost.pre_reduce(h, attn_pre, h.dtype))
-                ffn_out = layer.ffn(ffn_in, image_mask=None, all_routed_experts=all_routed_experts)
+                ffn_out = layer.ffn(ffn_in, image_mask=image_mask, all_routed_experts=all_routed_experts)
                 h = layer.hc_prepost.post_expand(ffn_out, h, ffn_post, ffn_comb)
                 pre_mix = ffn_pre
 
@@ -2083,7 +2451,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         inputs_embeds: torch.Tensor | None = None,
         context: StepContext = None,
     ):
-        return dict(
+        model_inputs = dict(
             input_ids=context.input_ids,
             position_ids=context.position_ids,
             past_key_values=past_key_values,
@@ -2091,12 +2459,26 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             inputs_embeds=inputs_embeds,
             state_ids=context.state_offsets,
         )
+        if not self.has_vision:
+            return model_inputs
+        if self._has_multimodal_values(getattr(context, 'input_multimodals', None)):
+            is_decoding = getattr(context, 'is_decoding', getattr(context.attn_metadata, 'is_decoding', False))
+            if is_decoding:
+                raise ValueError('DeepSeek-V4.1 image payloads must not be replayed during decode.')
+            q_seqlens = context.q_seqlens
+            start_pos = context.kv_seqlens - q_seqlens
+            vision_items = self._extract_vision_items(context, q_seqlens, start_pos)
+            if vision_items is not None:
+                model_inputs['vision_items'] = vision_items
+        return model_inputs
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Return whether ``name`` is excluded from Pass-1 streaming (symmetric across ranks)."""
         if name in self._engram_embed_names:
             return True
-        if name in _IMAGE_EXACT_KEYS or name.startswith(_UNUSED_PREFIXES):
+        if name.startswith(_UNUSED_PREFIXES):
+            return True
+        if not self.has_vision and (name in _IMAGE_EXACT_KEYS or name.startswith(_VISION_PREFIXES)):
             return True
         match = _LAYER_PREFIX_RE.match(name)
         if match is not None and int(match.group(1)) >= self.args.n_layers:
@@ -2163,6 +2545,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         engram_layers = set(self.engram_layout.layer_ids) if self.engram_layout is not None else set()
 
         expected = {'embed.weight', 'norm.weight', 'head.weight'}
+        if self.has_vision:
+            assert self.vision_args is not None
+            expected.update(expected_vl_weight_names(self.vision_args))
         for lid in range(args.n_layers):
             prefix = f'layers.{lid}'
             expected.update((
@@ -2333,7 +2718,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if '.ffn.' in name:
+            if name.startswith(_VISION_PREFIXES) or name in _IMAGE_EXACT_KEYS:
+                if name not in params_dict:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                load_weight(params_dict[name], loaded_weight)
+            elif '.ffn.' in name:
                 self._load_weights_ffn(name, loaded_weight, params_dict)
             elif '.attn.' in name:
                 self._load_weights_attn(name, loaded_weight, params_dict)
