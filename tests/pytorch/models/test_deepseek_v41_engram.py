@@ -7,7 +7,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import multiprocessing as mp
 import os.path as osp
+import socket
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -628,6 +630,402 @@ def test_unwrap_dist_group_real_dataclass_and_auto_placement(monkeypatch):
     with patch('lmdeploy.pytorch.models.deepseek_v41.engram.get_tp_world_rank', return_value=(8, 0)):
         m_tp8 = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cpu', placement='auto')
         assert m_tp8.placement == 'gpu' and m_tp8.store.placement == 'gpu'
+
+
+def _make_tiny_wordlevel_tokenizer(vocab_size: int = 64):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    vocab = {f'tok_{i}': i for i in range(vocab_size)}
+    return Tokenizer(WordLevel(vocab=vocab, unk_token='tok_0'))
+
+
+def test_cpu_uva_parity_vs_cpu_sync_and_fallback(tmp_path, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    num_rows, head_dim = 512, 64
+    w_u8, s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    # Rows 0..255 cover all 256 E8M0 scale bytes (including 0x00 and 0xFF).
+    w_u8[:256, :] = 0x38
+    s_u8[:256, :] = torch.arange(256, dtype=torch.uint8).unsqueeze(1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    save_file(
+        {
+            w_name: w_u8.view(torch.float8_e4m3fn),
+            s_name: s_u8.view(torch.float8_e8m0fnu),
+        },
+        str(tmp_path / 'model-00002-of-00003.safetensors'),
+    )
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(num_rows, ),
+        primes=(((128, 128), (128, 128)), ),
+        n_heads=2,
+        head_dim=head_dim,
+    )
+    shm_dir = tmp_path / 'shm_uva'
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    m_uva = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cuda:0', placement='cpu')
+    m_uva.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(shm_dir), chunk_bytes=1024)
+    assert m_uva.store.has_uva
+    assert m_uva.store.weight is not None and m_uva.store.weight.device.type == 'cpu'
+
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+    m_sync = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cuda:0', placement='cpu')
+    m_sync.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(shm_dir), chunk_bytes=1024)
+    assert not m_sync.store.has_uva
+    assert m_sync.prefetch_local(torch.zeros((2, 4), dtype=torch.int64, device='cuda:0'), torch.cuda.Stream()) is None
+
+    # All 256 edge rows (reshaped [64, 4]) + 128 random rows ([32, 4])
+    idx_edge = torch.arange(256, dtype=torch.int64, device='cuda:0').view(64, 4)
+    out_uva_f32 = m_uva.store.lookup(idx_edge, out_dtype=torch.float32)
+    out_sync_f32 = m_sync.store.lookup(idx_edge, out_dtype=torch.float32)
+    valid = torch.arange(256, device='cuda:0') != 255
+    assert (out_uva_f32.view(256, head_dim)[valid] - out_sync_f32.view(256, head_dim)[valid]).abs().max().item() == 0.0
+    assert torch.isnan(out_uva_f32.view(256, head_dim)[255]).all()
+
+    idx_rand = torch.randint(256, num_rows, (32, 4), dtype=torch.int64, device='cuda:0')
+    assert torch.equal(
+        m_uva.store.lookup(idx_rand, out_dtype=torch.bfloat16),
+        m_sync.store.lookup(idx_rand, out_dtype=torch.bfloat16),
+    )
+
+    # Fallback when cudaHostRegister returns an error.
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    fake_rt = SimpleNamespace(
+        cudaHostRegister=lambda ptr, sz, flg: 2,
+        cudaGetErrorString=lambda rc: b'out of memory',
+    )
+    m_fb = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cuda:0', placement='cpu')
+    with patch('lmdeploy.pytorch.models.deepseek_v41.engram_loader._load_cudart', return_value=fake_rt):
+        m_fb.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(shm_dir), chunk_bytes=1024)
+    assert not m_fb.store.has_uva
+    assert torch.equal(
+        m_fb.store.lookup(idx_rand, out_dtype=torch.bfloat16),
+        m_sync.store.lookup(idx_rand, out_dtype=torch.bfloat16),
+    )
+    m_uva.store.close()
+    m_sync.store.close()
+    m_fb.store.close()
+    assert list(shm_dir.iterdir()) == []
+
+
+def test_cpu_uva_pinned_crossover_at_1025(tmp_path, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    num_rows, head_dim = 128, 64
+    _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(num_rows, ),
+        primes=(((32, 32), (32, 32)), ),
+        n_heads=2,
+        head_dim=head_dim,
+    )
+    shm_dir = tmp_path / 'shm_pin'
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    m_uva = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cuda:0', placement='cpu')
+    m_uva.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(shm_dir), chunk_bytes=512)
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+    m_sync = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cuda:0', placement='cpu')
+    m_sync.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(shm_dir), chunk_bytes=512)
+
+    idx = torch.randint(0, num_rows, (1025, 4), dtype=torch.int64, device='cuda:0')
+    assert m_uva.store._pin_idx is None
+    out_pin = m_uva.store.lookup(idx, out_dtype=torch.bfloat16)
+    assert m_uva.store._pin_idx is not None and m_uva.store._pin_idx.numel() == 1025 * 4
+    out_sync = m_sync.store.lookup(idx, out_dtype=torch.bfloat16)
+    assert torch.equal(out_pin, out_sync)
+
+    # Also check prefetch_local at T=1025 uses UVA async and matches bitwise.
+    side = torch.cuda.Stream()
+    fork_ev, done_ev = torch.cuda.Event(), torch.cuda.Event()
+    fork_ev.record()
+    side.wait_event(fork_ev)
+    pf = m_uva.prefetch_local(idx, side)
+    done_ev.record(side)
+    torch.cuda.current_stream().wait_event(done_ev)
+    assert pf is not None and torch.equal(pf, out_sync)
+
+    # on_sleep(1) frees pinned scratch while preserving /dev/shm + UVA.
+    m_uva.on_sleep(1)
+    assert m_uva.store._pin_idx is None and m_uva.store._dev_w is None
+    assert m_uva.store.is_loaded and m_uva.store.has_uva
+    m_uva.store.close()
+    m_sync.store.close()
+
+
+@pytest.mark.parametrize('placement', ['cpu', 'gpu'])
+def test_cuda_graph_engram_and_prefetch_fork_join(tmp_path, monkeypatch, placement):
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    num_rows, head_dim = 128, 64
+    w_u8, s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    s_u8.copy_(torch.randint(120, 132, s_u8.shape, dtype=torch.uint8))
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    save_file(
+        {
+            w_name: w_u8.view(torch.float8_e4m3fn),
+            s_name: s_u8.view(torch.float8_e8m0fnu),
+        },
+        str(tmp_path / 'model-00002-of-00003.safetensors'),
+    )
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(num_rows, ),
+        primes=(((31, 29), (23, 19)), ),
+        n_heads=2,
+        head_dim=head_dim,
+    )
+    tok = _make_tiny_wordlevel_tokenizer(64)
+    hasher = EngramHasher(layout, tok, compressed_vocab_size=64, pad_token_id=2, device='cuda:0')
+    mod = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cuda:0', placement=placement)
+    torch.manual_seed(3)
+    mod.wkv.weight.copy_(torch.randn_like(mod.wkv.weight) * 0.01)
+    mod.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(tmp_path / 'shm_cg'), chunk_bytes=512)
+
+    # Unconditional clamp check when image_mask=None.
+    hc_clamp = torch.zeros((4, 2), dtype=torch.int32, device='cuda:0')
+    oob_ids = torch.tensor([[99999, -5]], dtype=torch.int64, device='cuda:0')
+    clamped_ids = torch.tensor([[63, 0]], dtype=torch.int64, device='cuda:0')
+    h_oob = hasher(oob_ids, torch.tensor([2], device='cuda:0'), torch.tensor([0], device='cuda:0'),
+                   torch.tensor([0], device='cuda:0'), hc_clamp.clone())
+    h_cl = hasher(clamped_ids, torch.tensor([2], device='cuda:0'), torch.tensor([0], device='cuda:0'),
+                  torch.tensor([0], device='cuda:0'), hc_clamp.clone())
+    assert torch.equal(h_oob, h_cl)
+
+    bsz = 8
+    in_ids = torch.randint(0, 64, (1, bsz), dtype=torch.int64, device='cuda:0')
+    seq_l = torch.ones(bsz, dtype=torch.int32, device='cuda:0')
+    hist_l = torch.full((bsz, ), 4, dtype=torch.int32, device='cuda:0')
+    s_ids = torch.arange(bsz, dtype=torch.int32, device='cuda:0')
+    hc_init = torch.randint(0, 64, (16, 2), dtype=torch.int32, device='cuda:0')
+    hc_inline = hc_init.clone()
+    hc_pf = hc_init.clone()
+    x_in = torch.randn(1, bsz, 4, 32, dtype=torch.bfloat16, device='cuda:0')
+
+    cap_stream = torch.cuda.Stream()
+    side_stream = torch.cuda.Stream()
+    fork_ev = torch.cuda.Event()
+    done_ev = torch.cuda.Event()
+
+    cap_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(cap_stream):
+        for _ in range(2):
+            ht = hasher(in_ids, seq_l, hist_l, s_ids, hc_init.clone())
+            _ = mod(x_in, ht[:, 0])
+            fork_ev.record(cap_stream)
+            side_stream.wait_event(fork_ev)
+            pf_t = mod.prefetch_local(ht[:, 0], side_stream)
+            done_ev.record(side_stream)
+            cap_stream.wait_event(done_ev)
+            _ = mod(x_in, ht[:, 0], prefetched=pf_t)
+    torch.cuda.current_stream().wait_stream(cap_stream)
+    torch.cuda.synchronize()
+
+    g_inline = torch.cuda.CUDAGraph()
+    g_pf = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_inline, stream=cap_stream):
+            torch.cuda.set_sync_debug_mode('error')
+            h_g = hasher(in_ids, seq_l, hist_l, s_ids, hc_inline)
+            y_inline = mod(x_in, h_g[:, 0])
+            torch.cuda.set_sync_debug_mode(0)
+
+        with torch.cuda.graph(g_pf, stream=cap_stream):
+            torch.cuda.set_sync_debug_mode('error')
+            h_p = hasher(in_ids, seq_l, hist_l, s_ids, hc_pf)
+            fork_ev.record(cap_stream)
+            side_stream.wait_event(fork_ev)
+            pf = mod.prefetch_local(h_p[:, 0], side_stream)
+            done_ev.record(side_stream)
+            cap_stream.wait_event(done_ev)
+            y_pf = mod(x_in, h_p[:, 0], prefetched=pf)
+            torch.cuda.set_sync_debug_mode(0)
+
+        # Replay with mutated inputs under sync_debug_mode('error').
+        new_ids = torch.randint(0, 64, (1, bsz), dtype=torch.int64, device='cuda:0')
+        new_x = torch.randn_like(x_in)
+        torch.cuda.set_sync_debug_mode('error')
+        in_ids.copy_(new_ids)
+        x_in.copy_(new_x)
+        hc_inline.copy_(hc_init)
+        hc_pf.copy_(hc_init)
+        g_inline.replay()
+        g_pf.replay()
+        torch.cuda.set_sync_debug_mode(0)
+    finally:
+        torch.cuda.set_sync_debug_mode(0)
+
+    torch.cuda.synchronize()
+    hc_ref = hc_init.clone()
+    h_ref = hasher(new_ids, seq_l, hist_l, s_ids, hc_ref)
+    y_ref = mod(new_x, h_ref[:, 0])
+    assert torch.equal(y_inline, y_ref)
+    assert torch.equal(y_pf, y_ref)
+    assert torch.equal(hc_inline, hc_ref)
+    assert torch.equal(hc_pf, hc_ref)
+    del g_inline, g_pf
+    mod.store.close()
+
+
+def test_shm_handle_close_sleep_wakeup_unregister_order(tmp_path, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    _write_synthetic_ckpt(tmp_path, num_rows=64, head_dim=64, layer_id=1)
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(64, ),
+        primes=(((16, 16), (16, 16)), ),
+        n_heads=2,
+        head_dim=64,
+    )
+    shm_dir = tmp_path / 'shm_order'
+    mod = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cuda:0', placement='cpu')
+    mod.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(shm_dir), chunk_bytes=512)
+    assert mod.store.has_uva and mod.store._shm_handle is not None
+    idx = torch.randint(0, 64, (4, 4), dtype=torch.int64, device='cuda:0')
+    ref = mod.store.lookup(idx, out_dtype=torch.bfloat16)
+
+    order: list[str] = []
+    handle = mod.store._shm_handle
+    real_cudart = handle._cudart
+    real_unreg = real_cudart.cudaHostUnregister
+    real_mm = handle._mm
+
+    class _SpyCudart:
+
+        def cudaHostUnregister(self, ptr):
+            order.append('unregister')
+            return real_unreg(ptr)
+
+        def cudaGetErrorString(self, rc):
+            return real_cudart.cudaGetErrorString(rc)
+
+    class _SpyMmap:
+
+        def close(self):
+            order.append('close')
+            return real_mm.close()
+
+    handle._cudart = _SpyCudart()
+    handle._mm = _SpyMmap()
+    mod.on_sleep(2)
+    assert order == ['unregister', 'close']
+    # Idempotent second close
+    handle.close()
+    assert order == ['unregister', 'close']
+    assert not mod.store.is_loaded and not mod.store.has_uva
+
+    mod.on_wakeup()
+    assert mod.store.is_loaded and mod.store.has_uva
+    assert torch.equal(mod.store.lookup(idx, out_dtype=torch.bfloat16), ref)
+    mod.store.close()
+    torch.cuda.synchronize()
+    assert list(shm_dir.iterdir()) == []
+
+
+def _two_rank_engram_worker(rank: int, port: int, ckpt_dir: str, shm_dir: str, out_q):
+    import os
+
+    import torch.distributed as dist
+
+    os.environ['MASTER_ADDR'] = '127.0.0.1'
+    os.environ['MASTER_PORT'] = str(port)
+    os.environ['LMDEPLOY_ENGRAM_CPU_UVA'] = '1'
+    try:
+        dist.init_process_group('gloo', rank=rank, world_size=2)
+        torch.cuda.set_device(0)
+        w_name, s_name = V41Engram.embed_tensor_names(1)
+        dg = DistGroup(rank=rank, cpu_group=dist.group.WORLD, gpu_group=None)
+        lw, ls, vs, ve, handle = load_engram_weights(
+            ckpt_dir,
+            w_name,
+            s_name,
+            num_embeddings=128,
+            head_dim=64,
+            block_size=32,
+            layer_id=1,
+            placement='cpu',
+            device='cuda:0',
+            tp_group=dg,
+            chunk_bytes=512,
+            max_workers=2,
+            shm_dir=shm_dir,
+        )
+        assert handle is not None and handle.has_uva and handle.uva_weight is not None
+        # Both ranks see the complete table (each loaded half) and shm file is already unlinked.
+        shm_entries = os.listdir(shm_dir)
+        from safetensors.torch import load_file
+        gt = load_file(osp.join(ckpt_dir, 'model-00002-of-00003.safetensors'))
+        w_ok = bool(torch.equal(lw, gt[w_name].view(torch.uint8)))
+        s_ok = bool(torch.equal(ls, gt[s_name].view(torch.uint8)))
+        # Verify UVA lookup on GPU matches CPU reference bitwise across both halves.
+        import hashlib
+
+        from lmdeploy.pytorch.models.deepseek_v41.engram import EngramTableStore
+        store = EngramTableStore(128, 64, 32, placement='cpu', device='cuda:0')
+        store.set_tables(lw, ls, vs, ve, handle)
+        ref_store = EngramTableStore(128, 64, 32, placement='cpu', device='cuda:0')
+        ref_store.set_tables(lw, ls, vs, ve, None)
+        idx = torch.arange(128, dtype=torch.int64, device='cuda:0').view(32, 4)
+        uva_out = store.lookup(idx, out_dtype=torch.bfloat16).cpu()
+        ref_out = ref_store.lookup(idx, out_dtype=torch.bfloat16).cpu()
+        uva_ok = bool(torch.equal(uva_out.view(torch.uint16), ref_out.view(torch.uint16)))
+        uva_sha = hashlib.sha256(uva_out.view(torch.uint16).contiguous().numpy().tobytes()).hexdigest()
+        ref_store.close()
+        del lw, ls, handle, ref_store
+        store.close()
+        dist.barrier()
+        out_q.put({
+            'rank': rank,
+            'ok': w_ok and s_ok and uva_ok and shm_entries == [],
+            'w_ok': w_ok,
+            's_ok': s_ok,
+            'uva_ok': uva_ok,
+            'shm_entries': shm_entries,
+            'uva_sha': uva_sha,
+        })
+    except Exception as exc:
+        import traceback
+        out_q.put({'rank': rank, 'ok': False, 'err': f'{exc}\n{traceback.format_exc()}'})
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_two_rank_shared_unlinked_shm_uva(tmp_path):
+    if not torch.cuda.is_available() or not torch.distributed.is_gloo_available():
+        pytest.skip('Requires CUDA and gloo')
+    _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
+    shm_dir = tmp_path / 'shm_2r'
+    shm_dir.mkdir()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context('spawn')
+    q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_two_rank_engram_worker, args=(r, port, str(tmp_path), str(shm_dir), q))
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    res = sorted((q.get(timeout=60) for _ in range(2)), key=lambda d: d['rank'])
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+    assert all(r['ok'] for r in res), res
+    assert res[0]['uva_sha'] == res[1]['uva_sha']
+    assert list(shm_dir.iterdir()) == []
+
+
 
 
 

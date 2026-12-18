@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - CPU-only environments without triton
 logger = get_logger('lmdeploy')
 
 _ENGRAM_BLOCK_SIZE = 32
+_ENGRAM_UVA_MAX_TOKENS = 1024
 _MILLER_RABIN_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 _EXPECTED_TOKEN_MAP_SHA256 = 'c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481'
 
@@ -379,9 +380,7 @@ class EngramHasher(nn.Module):
         offsets = self.offsets if self.offsets.device == dev else self.offsets.to(dev)
         multipliers = self.multipliers if self.multipliers.device == dev else self.multipliers.to(dev)
 
-        safe_ids = ids_1d.to(torch.long)
-        if image_mask is not None:
-            safe_ids = safe_ids.clamp(0, self.vocab_size - 1)
+        safe_ids = ids_1d.to(torch.long).clamp(0, self.vocab_size - 1)
         compressed = token_map.index_select(0, safe_ids)  # [T] int64
         if image_mask is not None:
             dead_mask = image_mask.reshape(total_tokens).bool()
@@ -526,9 +525,17 @@ class EngramTableStore:
 
         self.weight: torch.Tensor | None = None
         self.scale: torch.Tensor | None = None
+        self.uva_weight: torch.Tensor | None = None
+        self.uva_weight_fp8: torch.Tensor | None = None
+        self.uva_scale: torch.Tensor | None = None
         self.vocab_start_idx: int = 0
         self.vocab_end_idx: int = 0
         self._shm_handle: ShmTableHandle | None = None
+        self._pin_idx: torch.Tensor | None = None
+        self._pin_w: torch.Tensor | None = None
+        self._pin_s: torch.Tensor | None = None
+        self._dev_w: torch.Tensor | None = None
+        self._dev_s: torch.Tensor | None = None
         self._offloaded_weight: torch.Tensor | None = None
         self._offloaded_scale: torch.Tensor | None = None
         self._last_load_kwargs: dict[str, Any] | None = None
@@ -536,6 +543,10 @@ class EngramTableStore:
     @property
     def is_loaded(self) -> bool:
         return self.weight is not None and self.scale is not None
+
+    @property
+    def has_uva(self) -> bool:
+        return self.placement == 'cpu' and self.uva_weight_fp8 is not None and self.uva_scale is not None
 
     def set_tables(
         self,
@@ -551,6 +562,43 @@ class EngramTableStore:
         self.vocab_start_idx = vocab_start_idx
         self.vocab_end_idx = vocab_end_idx
         self._shm_handle = shm_handle
+        if shm_handle is not None and shm_handle.has_uva:
+            assert shm_handle.uva_weight is not None and shm_handle.uva_scale is not None
+            self.uva_weight = shm_handle.uva_weight
+            self.uva_weight_fp8 = shm_handle.uva_weight.view(torch.float8_e4m3fn)
+            self.uva_scale = shm_handle.uva_scale
+
+    def _ensure_pin_scratch(self, total_rows: int, device: torch.device) -> tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        scale_cols = self.head_dim // self.block_size
+        if (self._pin_idx is None or self._pin_idx.numel() < total_rows or self._dev_w is None
+                or self._dev_w.device != device):
+            try:
+                self._pin_idx = torch.empty(total_rows, dtype=torch.long, pin_memory=True)
+                self._pin_w = torch.empty((total_rows, self.head_dim), dtype=torch.uint8, pin_memory=True)
+                self._pin_s = torch.empty((total_rows, scale_cols), dtype=torch.uint8, pin_memory=True)
+            except RuntimeError:
+                self._pin_idx = torch.empty(total_rows, dtype=torch.long)
+                self._pin_w = torch.empty((total_rows, self.head_dim), dtype=torch.uint8)
+                self._pin_s = torch.empty((total_rows, scale_cols), dtype=torch.uint8)
+            self._dev_w = torch.empty((total_rows, self.head_dim), dtype=torch.uint8, device=device)
+            self._dev_s = torch.empty((total_rows, scale_cols), dtype=torch.uint8, device=device)
+        assert (self._pin_idx is not None and self._pin_w is not None and self._pin_s is not None
+                and self._dev_w is not None and self._dev_s is not None)
+        return (
+            self._pin_idx[:total_rows],
+            self._pin_w[:total_rows],
+            self._pin_s[:total_rows],
+            self._dev_w[:total_rows],
+            self._dev_s[:total_rows],
+        )
+
+    def clear_scratch(self) -> None:
+        self._pin_idx = None
+        self._pin_w = None
+        self._pin_s = None
+        self._dev_w = None
+        self._dev_s = None
 
     def load_from_source(self, **kwargs) -> None:
         self._last_load_kwargs = dict(kwargs)
@@ -563,13 +611,13 @@ class EngramTableStore:
         )
         self.set_tables(weight_u8, scale_u8, v_start, v_end, handle)
 
-    def lookup(
+    def lookup_local(
         self,
         hash_ids: torch.Tensor,
-        tp_group=None,
         out_dtype: torch.dtype = torch.bfloat16,
+        force_uva: bool = False,
     ) -> torch.Tensor:
-        """Gather and dequantize ``hash_ids`` ``[T, C]`` -> ``[T, C, head_dim]``."""
+        """Gather and dequantize ``hash_ids`` ``[T, C]`` -> ``[T, C, head_dim]`` without ``all_reduce``."""
         if not self.is_loaded:
             raise RuntimeError('EngramTableStore has not been loaded yet.')
         assert self.weight is not None and self.scale is not None
@@ -580,7 +628,55 @@ class EngramTableStore:
             return torch.empty(out_shape, dtype=out_dtype, device=dev)
 
         flat_ids = hash_ids.reshape(-1)
+        num_tokens = int(hash_ids.shape[0]) if hash_ids.ndim >= 2 else 1
         if self.placement == 'cpu':
+            is_capturing = dev.type == 'cuda' and torch.cuda.is_current_stream_capturing()
+            if is_capturing and not self.has_uva:
+                raise RuntimeError('CPU Engram requires UVA (LMDEPLOY_ENGRAM_CPU_UVA=1) during CUDA graph capture.')
+            use_uva = (self.has_uva and dev.type == 'cuda' and triton is not None
+                       and (force_uva or is_capturing or num_tokens <= _ENGRAM_UVA_MAX_TOKENS))
+            if use_uva:
+                assert self.uva_weight_fp8 is not None and self.uva_scale is not None
+                out = torch.empty((total_rows, self.head_dim), dtype=out_dtype, device=dev)
+                block_d = triton.next_power_of_2(self.head_dim)
+                _engram_gather_dequant_fp8_kernel[(total_rows, )](
+                    flat_ids,
+                    self.uva_weight_fp8,
+                    self.uva_scale,
+                    out,
+                    0,
+                    self.num_embeddings,
+                    int(self.uva_weight_fp8.stride(0)),
+                    int(self.uva_scale.stride(0)),
+                    int(out.stride(0)),
+                    D=self.head_dim,
+                    GROUP_SIZE=self.block_size,
+                    BLOCK_D=block_d,
+                )
+                return out.view(out_shape)
+
+            if dev.type == 'cuda' and triton is not None and num_tokens > _ENGRAM_UVA_MAX_TOKENS:
+                pin_idx, pin_w, pin_s, dev_w, dev_s = self._ensure_pin_scratch(total_rows, dev)
+                pin_idx.copy_(flat_ids, non_blocking=False)
+                torch.index_select(self.weight, 0, pin_idx, out=pin_w)
+                torch.index_select(self.scale, 0, pin_idx, out=pin_s)
+                dev_w.copy_(pin_w, non_blocking=True)
+                dev_s.copy_(pin_s, non_blocking=True)
+                out = torch.empty((total_rows, self.head_dim), dtype=out_dtype, device=dev)
+                block_d = triton.next_power_of_2(self.head_dim)
+                _engram_dequant_fp8_kernel[(total_rows, )](
+                    dev_w.view(torch.float8_e4m3fn),
+                    dev_s,
+                    out,
+                    dev_w.stride(0),
+                    dev_s.stride(0),
+                    out.stride(0),
+                    D=self.head_dim,
+                    GROUP_SIZE=self.block_size,
+                    BLOCK_D=block_d,
+                )
+                return out.view(out_shape)
+
             idx_cpu = flat_ids.detach().to('cpu', dtype=torch.long)
             w_cpu = self.weight.index_select(0, idx_cpu)
             s_cpu = self.scale.index_select(0, idx_cpu)
@@ -633,14 +729,26 @@ class EngramTableStore:
             out = _dequant_fp8_e8m0_cpu(w_rows, s_rows, self.block_size, out_dtype)
             out = out.masked_fill(out_of_bounds.unsqueeze(-1), 0)
 
-        pg, world_size, _ = unwrap_dist_group(tp_group, prefer_cpu=False)
-        if world_size > 1 and pg is not None:
-            dist.all_reduce(out, group=pg)
         if out.device != dev:
             out = out.to(dev)
         return out.view(out_shape)
 
+    def lookup(
+        self,
+        hash_ids: torch.Tensor,
+        tp_group=None,
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        """Gather and dequantize ``hash_ids`` ``[T, C]`` -> ``[T, C, head_dim]`` (with ``all_reduce`` in GPU mode)."""
+        out = self.lookup_local(hash_ids, out_dtype=out_dtype)
+        if self.placement == 'gpu' and out.numel() > 0:
+            pg, world_size, _ = unwrap_dist_group(tp_group, prefer_cpu=False)
+            if world_size > 1 and pg is not None:
+                dist.all_reduce(out, group=pg)
+        return out
+
     def on_sleep(self, level: int = 1) -> None:
+        self.clear_scratch()
         if self.placement == 'cpu':
             if level >= 2:
                 self.close()
@@ -673,6 +781,10 @@ class EngramTableStore:
     def close(self) -> None:
         self.weight = None
         self.scale = None
+        self.uva_weight = None
+        self.uva_weight_fp8 = None
+        self.uva_scale = None
+        self.clear_scratch()
         handle = self._shm_handle
         self._shm_handle = None
         if handle is not None:
@@ -785,20 +897,57 @@ class V41Engram(nn.Module):
     def on_wakeup(self) -> None:
         self.store.on_wakeup()
 
+    def prefetch_local(
+        self,
+        hash_ids: torch.Tensor,
+        stream: torch.cuda.Stream,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | None:
+        """Launch local gather+dequant on ``stream`` without NCCL ``all_reduce``.
+
+        CUDA-graph safe when the caller forks/joins ``stream`` via CUDA events around this
+        call. Returns ``None`` if the table cannot be gathered asynchronously (e.g. CPU mode
+        without UVA or non-CUDA device), in which case ``forward`` computes inline.
+        """
+        if not self.store.is_loaded or hash_ids.device.type != 'cuda':
+            return None
+        if self.placement == 'cpu' and not self.store.has_uva:
+            return None
+        caller_stream = torch.cuda.current_stream(hash_ids.device)
+        hash_2d = hash_ids.reshape(-1, self.layout.n_hash_cols)
+        target_dtype = out_dtype if out_dtype is not None else self.q_weight.dtype
+        with torch.cuda.stream(stream):
+            emb = self.store.lookup_local(hash_2d, out_dtype=target_dtype, force_uva=self.store.has_uva)
+        if not torch.cuda.is_current_stream_capturing():
+            hash_2d.record_stream(stream)
+            emb.record_stream(caller_stream)
+        return emb
+
     def forward(
         self,
         x: torch.Tensor,
         hash_ids: torch.Tensor,
         image_mask: torch.Tensor | None = None,
+        prefetched: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Inject gated Engram lookup into residual stream ``x`` (``[1, T, hc_mult, D]``)."""
         orig_shape = x.shape
         x_3d = x.reshape(-1, self.hc_mult, self.hidden_size)
         total_tokens = x_3d.shape[0]
-        hash_2d = hash_ids.reshape(total_tokens, self.layout.n_hash_cols)
+        if prefetched is not None:
+            emb = prefetched
+            if self.placement == 'gpu' and emb.numel() > 0:
+                pg, world_size, _ = unwrap_dist_group(self._tp_group, prefer_cpu=False)
+                if world_size > 1 and pg is not None:
+                    dist.all_reduce(emb, group=pg)
+            if emb.dtype != x.dtype:
+                emb = emb.to(x.dtype)
+            emb_flat = emb.reshape(total_tokens, self.layout.n_hash_cols * self.layout.head_dim)
+        else:
+            hash_2d = hash_ids.reshape(total_tokens, self.layout.n_hash_cols)
+            emb_flat = self.store.lookup(hash_2d, tp_group=self._tp_group, out_dtype=x.dtype).flatten(-2)
 
-        emb = self.store.lookup(hash_2d, tp_group=self._tp_group, out_dtype=x.dtype).flatten(-2)
-        kv = self.wkv(emb)
+        kv = self.wkv(emb_flat)
         key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
         weight = self.q_weight.float() * self.k_weight.float()
