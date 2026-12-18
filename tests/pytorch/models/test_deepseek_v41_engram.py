@@ -335,6 +335,103 @@ def test_range_loader_cpu_shm_and_gpu_and_e8m0_exact(tmp_path, use_s3):
     assert torch.equal(gs.cpu(), s_u8)
 
 
+@pytest.mark.parametrize('use_s3', [False, True])
+@pytest.mark.parametrize('max_workers', [2, 4])
+def test_gpu_range_loader_under_inference_mode_multiworker(tmp_path, use_s3: bool, max_workers: int):
+    """Worker threads must copy cleanly into inference-mode GPU buffers (load_model_weights uses inference_mode)."""
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA required')
+    from lmdeploy.pytorch.models.deepseek_v41.engram import EngramTableStore
+
+    w_u8, s_u8, shard0, shard1, _ = _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    calls: list[dict] = []
+    if use_s3:
+        file_map = {
+            ('bkt', f'pfx/{shard0}'): (tmp_path / shard0).read_bytes(),
+            ('bkt', f'pfx/{shard1}'): (tmp_path / shard1).read_bytes(),
+        }
+        client = _make_fake_s3_client(file_map, calls)
+        runai_uri = 's3://bkt/pfx'
+    else:
+        client = None
+        runai_uri = None
+
+    # Use a non-zero CUDA device when available so worker-thread default device 0 is also exercised.
+    dev = torch.device('cuda:1') if torch.cuda.device_count() >= 2 else torch.device('cuda:0')
+    with torch.inference_mode():
+        gw, gs, gvs, gve, ghandle = load_engram_weights(
+            str(tmp_path),
+            w_name,
+            s_name,
+            num_embeddings=128,
+            head_dim=64,
+            block_size=32,
+            layer_id=1,
+            placement='gpu',
+            device=dev,
+            runai_uri=runai_uri,
+            chunk_bytes=128,
+            max_workers=max_workers,
+            s3_client=client,
+        )
+    assert ghandle is None
+    assert (gvs, gve) == (0, 128)
+    assert gw.device == dev and gs.device == dev
+    assert gw.is_inference() and gs.is_inference()
+    assert torch.equal(gw.cpu(), w_u8)
+    assert torch.equal(gs.cpu(), s_u8)
+    if use_s3:
+        assert len(calls) > 4
+
+    # Exercise GPU sleep(1/2)/wakeup and CPU placement under inference_mode once.
+    if not use_s3 and max_workers == 2:
+        store = EngramTableStore(num_embeddings=128, head_dim=64, block_size=32, placement='gpu', device=dev)
+        with torch.inference_mode():
+            store.load_from_source(
+                model_path=str(tmp_path),
+                weight_name=w_name,
+                scale_name=s_name,
+                layer_id=1,
+                device=dev,
+                chunk_bytes=128,
+                max_workers=2,
+            )
+            store.on_sleep(1)
+            assert store.weight is None and store._offloaded_weight is not None
+            store.on_wakeup()
+            assert store.weight is not None and store.weight.device == dev
+            assert torch.equal(store.weight.cpu(), w_u8)
+            store.on_sleep(2)
+            assert store.weight is None and store._offloaded_weight is None
+            store.on_wakeup()
+            assert store.weight is not None and store.weight.device == dev
+            assert torch.equal(store.weight.cpu(), w_u8)
+        store.close()
+
+        shm_dir = tmp_path / 'shm_inf'
+        with torch.inference_mode():
+            cw, cs, _, _, chandle = load_engram_weights(
+                str(tmp_path),
+                w_name,
+                s_name,
+                num_embeddings=128,
+                head_dim=64,
+                block_size=32,
+                layer_id=1,
+                placement='cpu',
+                chunk_bytes=128,
+                max_workers=4,
+                shm_dir=str(shm_dir),
+            )
+        try:
+            assert torch.equal(cw, w_u8)
+            assert torch.equal(cs, s_u8)
+        finally:
+            if chandle is not None:
+                chandle.close()
+
+
 def test_engram_module_to_cuda_keeps_cpu_table_and_matches_ref(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip('CUDA unavailable')
