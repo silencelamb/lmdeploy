@@ -5,6 +5,7 @@ from torch import nn
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4BuildSpec
+from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank, get_tp_world_rank
 from lmdeploy.pytorch.models.patch import get_build_model_context
 
@@ -379,10 +380,21 @@ class FusedMoEV4FP4(nn.Module):
         self.gate_up.update(gate_up_weight, gate_up_scale, repacked=repacked)
         self.down.update(down_weight, down_scale, repacked=repacked)
 
+    @property
+    def needs_post_all_reduce(self) -> bool:
+        """True when forward() sums partial outputs across TP ranks after MoE."""
+        if self.ep_size > 1:
+            return self._requires_ep_all_reduce
+        return self.tp > 1 and self.tp_mode == TPMode.DEFAULT
+
     def release_weights(self, *, drop_residuals: bool = False):
         release = getattr(self.impl, 'release_weights', None)
         if release is not None:
             release(drop_residuals=drop_residuals)
+        if drop_residuals:
+            for mod in (self.gate_up, self.down):
+                mod._weight_repacked = False
+                mod._scale_repacked = False
 
     def _apply(self, fn, recurse=True):
         """Release transient GPU buffers on offload and restore/repack on return to CUDA."""
@@ -418,7 +430,14 @@ class FusedMoEV4FP4(nn.Module):
                 ensure(weight.device)
         return result
 
-    def forward(self, hidden_states: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.LongTensor):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.LongTensor,
+        shared_out: torch.Tensor | None = None,
+        all_reduce: bool = True,
+    ):
         out = self.impl.forward(hidden_states,
                                 topk_weights,
                                 topk_ids,
@@ -426,6 +445,12 @@ class FusedMoEV4FP4(nn.Module):
                                 self.gate_up.scale,
                                 self.down.weight,
                                 self.down.scale)
+        if shared_out is not None:
+            if shared_out.dtype != out.dtype:
+                shared_out = shared_out.to(out.dtype)
+            out.add_(shared_out)
+        if not all_reduce:
+            return out
         if self.ep_size > 1:
             if self._requires_ep_all_reduce:
                 if self.attn_tp_group is not None and self.attn_tp_group.gpu_group is not None:
