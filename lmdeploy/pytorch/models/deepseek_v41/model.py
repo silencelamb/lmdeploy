@@ -16,6 +16,7 @@ from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
+from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.configurations.deepseek_v41 import (
     get_v41_compress_ratios,
     get_v41_index_source_layer_ids,
@@ -35,23 +36,38 @@ from lmdeploy.pytorch.consts import (
 from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
+    SHIFTED_MHC_5120_MAX_TOKENS,
     can_use_shifted_mhc_5120,
+    hc_mixes_prefill,
     l0_hc_mixes,
     presum_hc_fn,
     shifted_mhc_post_proj_norm,
+    split_hc_fn_bf16x2,
     warmup_shifted_mhc_5120,
 )
 from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
 from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner
+from lmdeploy.pytorch.kernels.cuda.v41_router import (
+    V41_ROUTER_MAX_EXPERTS,
+    V41_ROUTER_MAX_TOPK,
+    v41_fused_router,
+    v41_swiglu_clamp,
+)
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
-from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, Expert, V4Caches, _load_vector_shard
+from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard, _v4_swiglu_impl
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
-from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm
-from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_o_proj
+from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul
+from lmdeploy.pytorch.nn.linear import (
+    build_colwise_linear,
+    build_merged_colwise_linear,
+    build_o_proj,
+    build_rowwise_linear,
+)
 from lmdeploy.pytorch.nn.moe import FusedMoEV4FP4
+from lmdeploy.pytorch.nn.moe.route import RouterGemm
 from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.utils import get_logger
@@ -82,6 +98,41 @@ def _set_default_dtype(dtype: torch.dtype):
         yield
     finally:
         torch.set_default_dtype(prev)
+
+
+def _apply_rotary_single_inplace(
+    apply_rotary: ApplyRotaryEmb,
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> None:
+    """Apply complex RoPE in place without ``forward_single``'s copy-back."""
+    if x.numel() == 0:
+        return
+    if x.is_cuda:
+        x_3d: torch.Tensor | None = None
+        if x.dim() == 3:
+            x_3d = x
+        elif x.dim() == 4 and x.size(0) == 1:
+            x_3d = x[0]
+        elif x.dim() == 4 and x.stride(0) == x.size(1) * x.stride(1):
+            x_3d = x.view(x.size(0) * x.size(1), x.size(2), x.size(3))
+        if x_3d is not None:
+            dummy_k = x_3d.new_empty(x_3d.size(0), 0, x_3d.size(-1))
+            apply_rotary(x_3d, dummy_k, cos, sin, inplace=True, complex_mode=True)
+            return
+    apply_rotary.forward_single(x, cos, sin, inplace=True, complex_mode=True)
+
+
+def _can_fuse_shared_all_reduce(experts: FusedMoEV4FP4, attn_tp: int, dist_cfg: Any) -> bool:
+    """Return whether ``shared_experts`` partial output can piggyback on ``experts``'s single AR."""
+    if attn_tp <= 1 or not experts.needs_post_all_reduce or dist_cfg.dp != 1:
+        return False
+    attn_group = getattr(experts, 'attn_tp_group', None)
+    attn_gpu_group = None if attn_group is None else attn_group.gpu_group
+    if experts.ep_size > 1:
+        return experts.ep_size == attn_tp and attn_gpu_group is not None
+    return experts.tp == attn_tp and experts.tp_mode == TPMode.DEFAULT and experts.tp_group is attn_gpu_group
 
 
 def _dequantize_wo_a_shard(
@@ -325,7 +376,13 @@ class V41Compressor(nn.Module):
         self.layer_id = layer_id
         self.compress_ratio = compress_ratio
         self.head_dim = args.head_dim
+        self.enable_deterministic = get_build_model_context().enable_deterministic
         self.norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
+        self.register_buffer('_wkv_hi', None, persistent=False)
+        self.register_buffer('_wkv_lo', None, persistent=False)
+        self.register_buffer('_wgate_hi', None, persistent=False)
+        self.register_buffer('_wgate_lo', None, persistent=False)
+        self.router_gemm: RouterGemm | None = None
         if compress_ratio == 1:
             self.wkv = build_colwise_linear(args.dim, args.head_dim, False, dtype=dtype, device=device, is_tp=False)
             self.wgate = None
@@ -337,8 +394,31 @@ class V41Compressor(nn.Module):
             self.wgate = build_colwise_linear(
                 args.dim, args.head_dim, False, dtype=torch.float32, device=device, is_tp=False
             )
+            if not self.enable_deterministic:
+                self.router_gemm = RouterGemm(out_dtype=torch.float32)
         else:
             raise ValueError(f'V41Compressor requires compress_ratio in (1, 2), got {compress_ratio}.')
+        self._can_use_router_gemm = self.router_gemm is not None and bool(
+            getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False)
+        )
+
+    def update_weights(self) -> None:
+        """Cache BF16x2 splits of ratio-2 FP32 weights for Hopper/Blackwell BF16->FP32 GEMM."""
+        if (
+            self.compress_ratio != 2
+            or self.enable_deterministic
+            or not self._can_use_router_gemm
+            or self.wkv.weight.device.type != 'cuda'
+        ):
+            self._wkv_hi = self._wkv_lo = self._wgate_hi = self._wgate_lo = None
+            return
+        assert self.wgate is not None
+        wkv_hi, wkv_lo = split_hc_fn_bf16x2(self.wkv.weight.detach())
+        wgate_hi, wgate_lo = split_hc_fn_bf16x2(self.wgate.weight.detach())
+        self._wkv_hi = wkv_hi
+        self._wkv_lo = wkv_lo if bool(wkv_lo.any().item()) else None
+        self._wgate_hi = wgate_hi
+        self._wgate_lo = wgate_lo if bool(wgate_lo.any().item()) else None
 
     def forward(
         self,
@@ -350,9 +430,27 @@ class V41Compressor(nn.Module):
         if self.compress_ratio == 1:
             return self.norm(self.wkv(x)).view(-1, self.head_dim)
 
-        x_f32 = x.float()
-        kv = self.wkv(x_f32).view(-1, self.head_dim)
-        score = self.wgate(x_f32).view(-1, self.head_dim)
+        if (
+            not self.enable_deterministic
+            and self.router_gemm is not None
+            and self._wkv_hi is not None
+            and self._wgate_hi is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.numel() > 0
+            and self._wkv_hi.device == x.device
+        ):
+            x_2d = x.reshape(-1, x.size(-1))
+            kv = self.router_gemm(x_2d, self._wkv_hi)
+            if self._wkv_lo is not None:
+                kv = kv + self.router_gemm(x_2d, self._wkv_lo)
+            score = self.router_gemm(x_2d, self._wgate_hi)
+            if self._wgate_lo is not None:
+                score = score + self.router_gemm(x_2d, self._wgate_lo)
+        else:
+            x_f32 = x.float()
+            kv = self.wkv(x_f32).view(-1, self.head_dim)
+            score = self.wgate(x_f32).view(-1, self.head_dim)
         state = caches.state_cache(V41_COMPRESS_STATE_R2_CACHE_NAME, self.layer_id)
         pooled = c2_compress_and_update_state(kv, score, state, slot, v41_meta)
         return self.norm(pooled.to(x.dtype))
@@ -439,7 +537,7 @@ class V41Indexer(nn.Module):
         cos_c, sin_c = compress_pos_emb
         k = self.k_norm(self.wk(latent))
         k_rope = k[..., -rd:].unsqueeze(1)
-        self.apply_rotary.forward_single(k_rope, cos_c, sin_c, inplace=True, complex_mode=True)
+        _apply_rotary_single_inplace(self.apply_rotary, k_rope, cos_c, sin_c)
         k_values, k_scales = _get_v4_packed_index_cache_views(index_k_cache, self.head_dim)
         fill_compressed_kv(
             k,
@@ -473,7 +571,7 @@ class V41Indexer(nn.Module):
 
         cos, sin, _ = rotary_pos_emb
         q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
-        self.apply_rotary.forward_single(q[..., -rd:], cos, sin, inplace=True, complex_mode=True)
+        _apply_rotary_single_inplace(self.apply_rotary, q[..., -rd:], cos, sin)
         weights = self.weights_proj(x) * (self.head_dim**-0.5 * self.n_heads**-0.5)
 
         candidates = shared_state.candidate_blocks if self.uses_candidates else None
@@ -616,7 +714,7 @@ class V41Attention(nn.Module):
         rd = self.rope_head_dim
         cos_c, sin_c = compress_pos_emb
         latent_rope = latent[..., -rd:].unsqueeze(1)
-        self.apply_rotary.forward_single(latent_rope, cos_c, sin_c, inplace=True, complex_mode=True)
+        _apply_rotary_single_inplace(self.apply_rotary, latent_rope, cos_c, sin_c)
         fill_compressed_kv(
             latent,
             None,
@@ -648,19 +746,30 @@ class V41Attention(nn.Module):
         q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
         kv = self.kv_norm(self.wkv(x))
 
-        q_rope = q[..., -rd:]
-        kv_rope = kv[..., -rd:]
-        n_tokens = q_rope.shape[0] * q_rope.shape[1]
-        q_rope_3d, kv_rope_3d = self.apply_rotary(
-            q_rope.reshape(n_tokens, self.n_local_heads, rd),
-            kv_rope.reshape(n_tokens, 1, rd),
-            cos,
-            sin,
-            inplace=False,
-            complex_mode=True,
-        )
-        q[..., -rd:] = q_rope_3d.reshape_as(q_rope)
-        kv[..., -rd:] = kv_rope_3d.reshape_as(kv_rope)
+        if q.numel() > 0:
+            if q.is_cuda and q.size(0) == 1:
+                self.apply_rotary(
+                    q[0, :, :, -rd:],
+                    kv[0, :, None, -rd:],
+                    cos,
+                    sin,
+                    inplace=True,
+                    complex_mode=True,
+                )
+            else:
+                q_rope = q[..., -rd:]
+                kv_rope = kv[..., -rd:]
+                n_tokens = q_rope.shape[0] * q_rope.shape[1]
+                q_rope_3d, kv_rope_3d = self.apply_rotary(
+                    q_rope.reshape(n_tokens, self.n_local_heads, rd),
+                    kv_rope.reshape(n_tokens, 1, rd),
+                    cos,
+                    sin,
+                    inplace=False,
+                    complex_mode=True,
+                )
+                q[..., -rd:] = q_rope_3d.reshape_as(q_rope)
+                kv[..., -rd:] = kv_rope_3d.reshape_as(kv_rope)
 
         main_kv_cache = None
         index_out = None
@@ -698,7 +807,7 @@ class V41Attention(nn.Module):
             if self.is_kv_source and not skip_kv_write and latent is not None:
                 cos_c, sin_c = compress_pos_emb
                 latent_rope = latent[..., -rd:].unsqueeze(1)
-                self.apply_rotary.forward_single(latent_rope, cos_c, sin_c, inplace=True, complex_mode=True)
+                _apply_rotary_single_inplace(self.apply_rotary, latent_rope, cos_c, sin_c)
                 fill_compressed_kv(
                     latent,
                     None,
@@ -718,7 +827,7 @@ class V41Attention(nn.Module):
         )
 
         # Inverse RoPE (conjugate) on the rotary tail prior to grouped wo_a BMM.
-        self.apply_rotary.forward_single(out[..., -rd:], cos, neg_sin, inplace=True, complex_mode=True)
+        _apply_rotary_single_inplace(self.apply_rotary, out[..., -rd:], cos, neg_sin)
         total_tokens = out.size(0) * out.size(1)
         proj_in = out.view(total_tokens, self.n_local_groups, -1)
         proj_out = proj_in.new_empty(*proj_in.shape[:-1], self.o_lora_rank)
@@ -735,6 +844,7 @@ class V41Gate(nn.Module):
         self.score_func = args.score_func
         self.norm_topk_prob = args.norm_topk_prob
         self.route_scale = args.route_scale
+        self.enable_deterministic = get_build_model_context().enable_deterministic
         self.weight = nn.Parameter(
             torch.empty(args.n_routed_experts, args.dim, dtype=dtype, device=device), requires_grad=False
         )
@@ -745,19 +855,85 @@ class V41Gate(nn.Module):
         self.bias_vl = nn.Parameter(
             torch.empty(args.n_routed_experts, dtype=torch.float32, device=device), requires_grad=False
         )
+        self.router_gemm = RouterGemm(out_dtype=torch.float32) if not self.enable_deterministic else None
+        self._can_use_router_gemm = self.router_gemm is not None and bool(
+            getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False)
+        )
+        self.register_buffer('_weight_hi', None, persistent=False)
+        self.register_buffer('_weight_lo', None, persistent=False)
+
+    def update_weights(self) -> None:
+        """Cache BF16x2 split only when ``weight`` is non-BF16 (BF16 runs ``RouterGemm`` directly)."""
+        if (
+            self.enable_deterministic
+            or not self._can_use_router_gemm
+            or self.weight.device.type != 'cuda'
+            or self.weight.dtype == torch.bfloat16
+        ):
+            self._weight_hi = None
+            self._weight_lo = None
+            return
+        w_hi, w_lo = split_hc_fn_bf16x2(self.weight.detach())
+        self._weight_hi = w_hi
+        self._weight_lo = w_lo if bool(w_lo.any().item()) else None
 
     def forward(
         self,
         x: torch.Tensor,
         image_mask: torch.Tensor | None = None,
+        out_routed_experts: torch.Tensor | None = None,
+        layer_id: int = 0,
+        ids_dtype: torch.dtype = torch.int64,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        scores = F.linear(x.float(), self.weight.float())
+        if (
+            not self.enable_deterministic
+            and self._can_use_router_gemm
+            and self.router_gemm is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and x.numel() > 0
+        ):
+            if self.weight.dtype == torch.bfloat16:
+                logits = self.router_gemm(x, self.weight)
+            elif self._weight_hi is not None and self._weight_hi.device == x.device:
+                logits = self.router_gemm(x, self._weight_hi)
+                if self._weight_lo is not None:
+                    logits = logits + self.router_gemm(x, self._weight_lo)
+            else:
+                logits = F.linear(x.float(), self.weight.float())
+        else:
+            logits = F.linear(x.float(), self.weight.float())
+
+        if (
+            logits.is_cuda
+            and logits.dim() == 2
+            and not self.enable_deterministic
+            and self.score_func == 'sqrtsoftplus'
+            and 1 <= logits.size(-1) <= V41_ROUTER_MAX_EXPERTS
+            and 1 <= self.topk <= V41_ROUTER_MAX_TOPK
+            and self.topk <= logits.size(-1)
+        ):
+            return v41_fused_router(
+                logits,
+                self.bias,
+                topk=self.topk,
+                routed_scaling_factor=self.route_scale,
+                norm_topk_prob=self.norm_topk_prob,
+                eps=1e-20,
+                bias_vl=self.bias_vl,
+                image_mask=image_mask,
+                out_routed_experts=out_routed_experts,
+                layer_id=layer_id,
+                ids_dtype=ids_dtype,
+            )
+
         if self.score_func == 'sqrtsoftplus':
-            scores = F.softplus(scores).sqrt()
+            scores = F.softplus(logits).sqrt()
         elif self.score_func == 'sigmoid':
-            scores = scores.sigmoid()
+            scores = logits.sigmoid()
         elif self.score_func == 'softmax':
-            scores = scores.softmax(dim=-1)
+            scores = logits.softmax(dim=-1)
         else:
             raise ValueError(f'Unsupported DeepSeek-V4.1 scoring_func: {self.score_func!r}.')
 
@@ -769,7 +945,81 @@ class V41Gate(nn.Module):
         if self.norm_topk_prob and self.topk > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         weights = weights * self.route_scale
+        if out_routed_experts is not None and x.size(0) > 0:
+            # Record logical expert ids before EP dispatch.
+            out_routed_experts[: x.size(0), layer_id, :] = indices.to(out_routed_experts.dtype)
+        if indices.dtype != ids_dtype:
+            indices = indices.to(ids_dtype)
         return weights, indices
+
+
+class V41SharedExpert(nn.Module):
+    """DeepSeek-V4.1 shared SwiGLU expert sharded across ``attn_tp``."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        dim: int,
+        inter_dim: int,
+        swiglu_limit: float | None = None,
+        all_reduce: bool = True,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ):
+        super().__init__()
+        attn_tp, _ = get_tp_world_rank('attn')
+        is_tp = attn_tp > 1
+        if is_tp and inter_dim % attn_tp != 0:
+            raise ValueError(f'shared_experts inter_dim={inter_dim} must be divisible by attn_tp={attn_tp}.')
+        quant_config = getattr(config, 'quantization_config', None)
+        self.is_tp = is_tp
+        self.swiglu_limit = swiglu_limit
+        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.w13 = build_merged_colwise_linear(
+            dim,
+            [inter_dim, inter_dim],
+            bias=False,
+            dtype=dtype,
+            device=device,
+            quant_config=quant_config,
+            is_tp=is_tp,
+            dp_gather=False,
+            check_dist=False,
+            layer_type='attn',
+            prefix=f'layers.{layer_id}.ffn.shared_experts.w13',
+        )
+        block_size = getattr(self.w13, 'block_size', 1)
+        if is_tp and block_size > 1 and (inter_dim // attn_tp) % block_size != 0:
+            raise ValueError(
+                f'shared_experts inter_dim={inter_dim} must be divisible by attn_tp * block_size '
+                f'({attn_tp} * {block_size}).'
+            )
+        self.w2 = build_rowwise_linear(
+            inter_dim,
+            dim,
+            bias=False,
+            dtype=dtype,
+            device=device,
+            is_tp=is_tp,
+            quant_config=quant_config,
+            all_reduce=all_reduce and is_tp,
+            check_dist=False,
+            layer_type='attn',
+            prefix=f'layers.{layer_id}.ffn.shared_experts.w2',
+        )
+        self.act_fn = SiluAndMul(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.w13(x)
+        if self.swiglu_limit is not None:
+            if self.swiglu_limit > 0 and gate_up.is_cuda and not self.enable_deterministic:
+                x = v41_swiglu_clamp(gate_up, limit=self.swiglu_limit)
+            else:
+                x = _v4_swiglu_impl(gate_up, self.swiglu_limit)
+        else:
+            x = self.act_fn(gate_up)
+        return self.w2(x)
 
 
 class V41MoE(nn.Module):
@@ -795,11 +1045,19 @@ class V41MoE(nn.Module):
             swiglu_limit=args.swiglu_limit,
             device=device,
         )
-        self.shared_experts = Expert(
+        dist_cfg = get_dist_manager().current_config()
+        attn_tp, _ = get_tp_world_rank('attn')
+        self._fuse_shared_ar = _can_fuse_shared_all_reduce(self.experts, attn_tp, dist_cfg)
+        self._gate_ids_dtype = (
+            torch.int32 if type(self.experts.impl).__name__ == 'FlashInferV41MXFP4MoEImpl' else torch.int64
+        )
+        self.shared_experts = V41SharedExpert(
             config,
+            layer_id,
             args.dim,
             args.moe_inter_dim,
             swiglu_limit=args.swiglu_limit,
+            all_reduce=not self._fuse_shared_ar,
             dtype=dtype,
             device=device,
         )
@@ -813,12 +1071,19 @@ class V41MoE(nn.Module):
         shape = x.shape
         x_flat = x.view(-1, self.dim)
         flat_image_mask = None if image_mask is None else image_mask.flatten()
-        weights, indices = self.gate(x_flat, flat_image_mask)
-        if all_routed_experts is not None:
-            # Record logical expert ids before EP dispatch.
-            all_routed_experts[:, self.layer_id, :] = indices.to(all_routed_experts.dtype)
-        y = self.experts(x_flat, weights, indices)
-        y = y + self.shared_experts(x_flat)
+        weights, indices = self.gate(
+            x_flat,
+            flat_image_mask,
+            out_routed_experts=all_routed_experts,
+            layer_id=self.layer_id,
+            ids_dtype=self._gate_ids_dtype,
+        )
+        if self._fuse_shared_ar:
+            shared_out = self.shared_experts(x_flat)
+            y = self.experts(x_flat, weights, indices, shared_out=shared_out)
+        else:
+            y = self.experts(x_flat, weights, indices)
+            y = y + self.shared_experts(x_flat)
         return y.view(shape)
 
 
@@ -838,6 +1103,10 @@ class V41Block(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.norm_eps = args.norm_eps
+        self.hc_mult = args.hc_mult
+        self.hc_eps = args.hc_eps
+        self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
+        self.enable_deterministic = get_build_model_context().enable_deterministic
         self.attn = V41Attention(config, layer_id, args, dtype=dtype, device=device)
         self.ffn = V41MoE(config, layer_id, args, dtype=dtype, device=device)
         self.engram: V41Engram | None = None
@@ -868,6 +1137,52 @@ class V41Block(nn.Module):
             self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, device=device), requires_grad=False)
             self.hc_attn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
             self.hc_ffn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
+        self.register_buffer('_hc_attn_fn_hi', None, persistent=False)
+        self.register_buffer('_hc_attn_fn_lo', None, persistent=False)
+        self.register_buffer('_hc_ffn_fn_hi', None, persistent=False)
+        self.register_buffer('_hc_ffn_fn_lo', None, persistent=False)
+
+    def update_weights(self) -> None:
+        """Cache BF16x2 splits of ``hc_{attn,ffn}_fn`` for fast prefill mHC (``M > 128``)."""
+        if self.enable_deterministic or self.hc_attn_fn.device.type != 'cuda':
+            self._hc_attn_fn_hi = self._hc_attn_fn_lo = None
+            self._hc_ffn_fn_hi = self._hc_ffn_fn_lo = None
+            return
+        self._hc_attn_fn_hi, self._hc_attn_fn_lo = split_hc_fn_bf16x2(self.hc_attn_fn.detach())
+        self._hc_ffn_fn_hi, self._hc_ffn_fn_lo = split_hc_fn_bf16x2(self.hc_ffn_fn.detach())
+
+    def compute_hc_mixes(
+        self,
+        x: torch.Tensor,
+        fn: torch.Tensor,
+        fn_hi: torch.Tensor | None,
+        fn_lo: torch.Tensor | None,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute shifted mHC mixes, using BF16x2 ``hc_mixes_prefill`` for ``M > 128``."""
+        num_tokens = x.numel() // (x.size(-2) * x.size(-1))
+        if (
+            not self.enable_deterministic
+            and fn_hi is not None
+            and fn_lo is not None
+            and num_tokens > SHIFTED_MHC_5120_MAX_TOKENS
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and fn_hi.device == x.device
+        ):
+            return hc_mixes_prefill(
+                x,
+                fn_hi,
+                fn_lo,
+                scale,
+                base,
+                rms_norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+                hc_mult=self.hc_mult,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+        return self.hc_prepost.hc_mixes(x, fn, scale, base, self.norm_eps)
 
     def forward(
         self,
@@ -885,8 +1200,8 @@ class V41Block(nn.Module):
         pre_attn_in: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         residual = x
-        attn_pre, attn_post, attn_comb = self.hc_prepost.hc_mixes(
-            x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.norm_eps
+        attn_pre, attn_post, attn_comb = self.compute_hc_mixes(
+            x, self.hc_attn_fn, self._hc_attn_fn_hi, self._hc_attn_fn_lo, self.hc_attn_scale, self.hc_attn_base
         )
         attn_in = pre_attn_in if pre_attn_in is not None else self.attn_norm(
             self.hc_prepost.pre_reduce(x, pre_mix, x.dtype)
@@ -904,8 +1219,8 @@ class V41Block(nn.Module):
         x = self.hc_prepost.post_expand(x, residual, attn_post, attn_comb)
 
         residual = x
-        ffn_pre, ffn_post, ffn_comb = self.hc_prepost.hc_mixes(
-            x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.norm_eps
+        ffn_pre, ffn_post, ffn_comb = self.compute_hc_mixes(
+            x, self.hc_ffn_fn, self._hc_ffn_fn_hi, self._hc_ffn_fn_lo, self.hc_ffn_scale, self.hc_ffn_base
         )
         x = self.hc_prepost.pre_reduce(x, attn_pre, x.dtype)
         x = self.ffn_norm(x)
@@ -1032,6 +1347,24 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._engram_stream_device: torch.device | None = None
         self._engram_fork_ev: torch.cuda.Event | None = None
         self._engram_done_events: dict[int, torch.cuda.Event] = {}
+
+    @property
+    def enable_deterministic(self) -> bool:
+        return self._enable_deterministic
+
+    @enable_deterministic.setter
+    def enable_deterministic(self, value: bool) -> None:
+        flag = bool(value)
+        self._enable_deterministic = flag
+        layers = self._modules.get('layers')
+        if layers is None:
+            return
+        for layer in layers:
+            layer.enable_deterministic = flag
+            layer.ffn.gate.enable_deterministic = flag
+            layer.ffn.shared_experts.enable_deterministic = flag
+            if layer.attn.compressor is not None:
+                layer.attn.compressor.enable_deterministic = flag
 
     def _resolve_model_path(self, model_path: str | None = None) -> str | None:
         if model_path:
@@ -1654,8 +1987,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 pending_post = None
             else:
                 assert pre_mix is not None
-                attn_pre, attn_post, attn_comb = layer.hc_prepost.hc_mixes(
-                    h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, args.norm_eps
+                attn_pre, attn_post, attn_comb = layer.compute_hc_mixes(
+                    h,
+                    layer.hc_attn_fn,
+                    layer._hc_attn_fn_hi,
+                    layer._hc_attn_fn_lo,
+                    layer.hc_attn_scale,
+                    layer.hc_attn_base,
                 )
                 attn_in = (
                     pre_attn_in
@@ -1692,8 +2030,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 pending_post = (ffn_out, h, ffn_pre, ffn_post, ffn_comb)
             else:
                 h = layer.hc_prepost.post_expand(attn_out, h, attn_post, attn_comb)
-                ffn_pre, ffn_post, ffn_comb = layer.hc_prepost.hc_mixes(
-                    h, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, args.norm_eps
+                ffn_pre, ffn_post, ffn_comb = layer.compute_hc_mixes(
+                    h,
+                    layer.hc_ffn_fn,
+                    layer._hc_ffn_fn_hi,
+                    layer._hc_ffn_fn_lo,
+                    layer.hc_ffn_scale,
+                    layer.hc_ffn_base,
                 )
                 ffn_in = layer.ffn_norm(layer.hc_prepost.pre_reduce(h, attn_pre, h.dtype))
                 ffn_out = layer.ffn(ffn_in, image_mask=None, all_routed_experts=all_routed_experts)
@@ -1873,6 +2216,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
                 )
         self._refresh_l0_hc_presum()
+        for layer in self.layers:
+            layer.update_weights()
+            layer.ffn.gate.update_weights()
+            if layer.attn.compressor is not None:
+                layer.attn.compressor.update_weights()
         if len(self.layers) == 0:
             return
         dev = self.layers[0].hc_attn_fn.device
