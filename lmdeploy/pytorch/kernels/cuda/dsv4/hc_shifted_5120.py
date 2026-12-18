@@ -20,6 +20,8 @@ import tilelang
 import tilelang.language as T
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from ..utils import get_device_props
 from .hc_split_sinkhorn import hc_split_sinkhorn, pass_configs
@@ -388,3 +390,236 @@ def warmup_shifted_mhc_5120(
             comb = torch.eye(SHIFTED_MHC_5120_HC, dtype=torch.float32, device=dev).view(1, 1, 4, 4).expand(1, m, 4, 4)
             shifted_mhc_post_proj_norm(out, res, pre, post, comb, fn, scale, base, nw,
                                        rms_norm_eps=rms_norm_eps, hc_eps=hc_eps)
+
+
+def split_hc_fn_bf16x2(hc_fn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split an FP32 (or BF16) weight tensor into contiguous ``(hi_bf16, lo_bf16)``.
+
+    ``hi + lo`` retains ~16 bits of mantissa so prefill projections can execute
+    on BF16 Tensor Cores (with FP32 accumulation and FP32 output) instead of
+    non-TF32 SIMT FP32 GEMM.
+    """
+    wf = hc_fn if hc_fn.dtype == torch.float32 else hc_fn.float()
+    hi = wf.to(torch.bfloat16)
+    lo = (wf - hi.float()).to(torch.bfloat16)
+    return hi.contiguous(), lo.contiguous()
+
+
+@triton.jit(do_not_specialize=['num_rows', 'stride_x_r'])
+def _fused_bf16_rms_scale_kernel(
+    x_ptr,
+    out_ptr,
+    stride_x_r,
+    num_rows,
+    DIM: tl.constexpr,
+    eps,
+    BLOCK_K: tl.constexpr,
+):
+    """Compute ``rsqrt(mean(x_fp32^2) + eps)`` per row without an ``x.float()`` copy."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_rows:
+        return
+    base = x_ptr + row * stride_x_r
+    sq = tl.zeros((BLOCK_K, ), dtype=tl.float32)
+    for k in range(0, DIM, BLOCK_K):
+        offs_k = k + tl.arange(0, BLOCK_K)
+        x = tl.load(base + offs_k, mask=offs_k < DIM, other=0.0).to(tl.float32)
+        sq += x * x
+    inv_rms = tl.rsqrt(tl.sum(sq, axis=0) * (1.0 / DIM) + eps)
+    tl.store(out_ptr + row, inv_rms)
+
+
+def fused_bf16_rms_scale(x_flat_bf16: torch.Tensor, eps: float = 1e-20) -> torch.Tensor:
+    """Compute per-row FP32 ``rsqrt(mean(x^2) + eps)`` directly from BF16 ``[M, D]``."""
+    if x_flat_bf16.dim() != 2:
+        raise ValueError(f'fused_bf16_rms_scale expects 2D [M, D], got {tuple(x_flat_bf16.shape)}.')
+    num_rows, dim = x_flat_bf16.shape
+    out = torch.empty((num_rows, 1), dtype=torch.float32, device=x_flat_bf16.device)
+    if num_rows == 0:
+        return out
+    if dim == 0:
+        out.fill_(float(eps)**-0.5 if eps > 0 else float('inf'))
+        return out
+    if not x_flat_bf16.is_cuda:
+        xf = x_flat_bf16.float()
+        return torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+    x_in = x_flat_bf16 if x_flat_bf16.stride(-1) == 1 else x_flat_bf16.contiguous()
+    block_k = min(1024, triton.next_power_of_2(max(dim, 16)))
+    _fused_bf16_rms_scale_kernel[(num_rows, )](
+        x_in,
+        out,
+        x_in.stride(0),
+        num_rows,
+        DIM=dim,
+        eps=float(eps),
+        BLOCK_K=block_k,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit(do_not_specialize=['num_rows', 'stride_x_r'])
+def _bf16x2_proj_splitk_kernel(
+    x_ptr,
+    hi_ptr,
+    lo_ptr,
+    part_ptr,
+    stride_x_r,
+    stride_w_c: tl.constexpr,
+    num_rows,
+    CHANNELS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    """Split-K BF16x2 tensor-core projection with FP32 accumulation & FP32 output."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    mask_m = offs_m < num_rows
+    mask_n = offs_n < CHANNELS
+
+    acc_hi = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc_lo = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    k_per_split = tl.cdiv(DIM, SPLIT_K)
+    k_start = pid_k * k_per_split
+    k_end = tl.minimum(k_start + k_per_split, DIM)
+
+    for k in range(k_start, k_end, BLOCK_K):
+        offs_k = k + tl.arange(0, BLOCK_K)
+        if EVEN_K:
+            x = tl.load(x_ptr + offs_m[:, None].to(tl.int64) * stride_x_r + offs_k[None, :],
+                        mask=mask_m[:, None], other=0.0)
+            w_hi = tl.load(hi_ptr + offs_n[:, None].to(tl.int64) * stride_w_c + offs_k[None, :],
+                           mask=mask_n[:, None], other=0.0)
+            w_lo = tl.load(lo_ptr + offs_n[:, None].to(tl.int64) * stride_w_c + offs_k[None, :],
+                           mask=mask_n[:, None], other=0.0)
+        else:
+            km = offs_k < k_end
+            x = tl.load(x_ptr + offs_m[:, None].to(tl.int64) * stride_x_r + offs_k[None, :],
+                        mask=mask_m[:, None] & km[None, :], other=0.0)
+            w_hi = tl.load(hi_ptr + offs_n[:, None].to(tl.int64) * stride_w_c + offs_k[None, :],
+                           mask=mask_n[:, None] & km[None, :], other=0.0)
+            w_lo = tl.load(lo_ptr + offs_n[:, None].to(tl.int64) * stride_w_c + offs_k[None, :],
+                           mask=mask_n[:, None] & km[None, :], other=0.0)
+        acc_hi = tl.dot(x, tl.trans(w_hi), acc=acc_hi, out_dtype=tl.float32)
+        acc_lo = tl.dot(x, tl.trans(w_lo), acc=acc_lo, out_dtype=tl.float32)
+
+    base = (offs_m.to(tl.int64) * SPLIT_K + pid_k) * CHANNELS
+    tl.store(part_ptr + base[:, None] + offs_n[None, :], acc_hi + acc_lo, mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit(do_not_specialize=['num_rows'])
+def _reduce_splitk_scale_kernel(
+    part_ptr,
+    inv_rms_ptr,
+    out_ptr,
+    num_rows,
+    CHANNELS: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Reduce split-K FP32 partials and apply per-row ``inv_rms``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_rows:
+        return
+    offs_s = tl.arange(0, SPLIT_K)
+    offs_c = tl.arange(0, BLOCK_C)
+    mask_c = offs_c < CHANNELS
+    base = row * SPLIT_K * CHANNELS + offs_s[:, None] * CHANNELS + offs_c[None, :]
+    vals = tl.load(part_ptr + base, mask=mask_c[None, :], other=0.0)
+    inv_r = tl.load(inv_rms_ptr + row)
+    tl.store(out_ptr + row * CHANNELS + offs_c, tl.sum(vals, axis=0) * inv_r, mask=mask_c)
+
+
+def hc_mixes_prefill(
+    x_bf16: torch.Tensor,
+    hc_fn_hi_bf16: torch.Tensor,
+    hc_fn_lo_bf16: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_norm_eps: float = 1e-20,
+    hc_eps: float = 1e-6,
+    hc_mult: int = SHIFTED_MHC_5120_HC,
+    sinkhorn_iters: int = SHIFTED_MHC_5120_SINKHORN,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fast prefill ``(pre, post, comb)`` for ``M > 128`` without ``x.float()``.
+
+    Uses a split-K BF16x2 tensor-core Triton projection with FP32 accumulation
+    and FP32 output (avoiding BF16 output rounding of ``F.linear``) paired with
+    :func:`fused_bf16_rms_scale` and :func:`hc_split_sinkhorn`.
+    """
+    lead = x_bf16.shape[:-2]
+    hc, dim = x_bf16.shape[-2:]
+    if hc != hc_mult:
+        raise ValueError(f'Expected hc_mult={hc_mult}, got x_bf16.shape[-2]={hc}.')
+    flat_dim = hc * dim
+    channels = hc * (2 + hc)
+    num_tokens = x_bf16.numel() // flat_dim
+    device = x_bf16.device
+
+    if num_tokens == 0:
+        return (
+            torch.empty((*lead, hc), dtype=torch.float32, device=device),
+            torch.empty((*lead, hc), dtype=torch.float32, device=device),
+            torch.empty((*lead, hc, hc), dtype=torch.float32, device=device),
+        )
+
+    x_2d = x_bf16.reshape(num_tokens, flat_dim)
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    hi_2d = hc_fn_hi_bf16.reshape(channels, flat_dim)
+    if not hi_2d.is_contiguous():
+        hi_2d = hi_2d.contiguous()
+    lo_2d = hc_fn_lo_bf16.reshape(channels, flat_dim)
+    if not lo_2d.is_contiguous():
+        lo_2d = lo_2d.contiguous()
+
+    inv_rms = fused_bf16_rms_scale(x_2d, eps=rms_norm_eps)
+    if x_2d.is_cuda and x_2d.dtype == torch.bfloat16 and flat_dim >= 16 and channels <= 64:
+        split_k = 16 if (num_tokens <= 1024 and flat_dim >= 2048) else (8 if flat_dim >= 1024 else 1)
+        block_m = 64
+        block_n = max(16, triton.next_power_of_2(channels))
+        block_k = min(128, triton.next_power_of_2(max(flat_dim // split_k, 16)))
+        even_k = (flat_dim % (split_k * block_k)) == 0
+        part = torch.empty((num_tokens, split_k, channels), dtype=torch.float32, device=device)
+        _bf16x2_proj_splitk_kernel[(triton.cdiv(num_tokens, block_m), split_k)](
+            x_2d,
+            hi_2d,
+            lo_2d,
+            part,
+            x_2d.stride(0),
+            hi_2d.stride(0),
+            num_tokens,
+            CHANNELS=channels,
+            DIM=flat_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            SPLIT_K=split_k,
+            EVEN_K=even_k,
+            num_warps=4,
+            num_stages=3 if flat_dim >= 256 else 2,
+        )
+        mixes = torch.empty((num_tokens, channels), dtype=torch.float32, device=device)
+        _reduce_splitk_scale_kernel[(num_tokens, )](
+            part,
+            inv_rms,
+            mixes,
+            num_tokens,
+            CHANNELS=channels,
+            SPLIT_K=split_k,
+            BLOCK_C=block_n,
+            num_warps=2,
+        )
+    else:
+        w_f32 = hi_2d.float() + lo_2d.float()
+        mixes = F.linear(x_2d.float(), w_f32) * inv_rms
+
+    pre, post, comb = hc_split_sinkhorn(
+        mixes.unsqueeze(0), hc_scale, hc_base, hc_mult, sinkhorn_iters, hc_eps)
+    return pre.reshape(*lead, hc), post.reshape(*lead, hc), comb.reshape(*lead, hc, hc)

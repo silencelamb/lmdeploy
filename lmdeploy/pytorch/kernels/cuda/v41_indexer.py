@@ -241,8 +241,18 @@ def select_candidate_blocks(
         block_scores = block_scores.masked_fill(
             (cl > 0).unsqueeze(1) & (blk_idx == last.unsqueeze(1)), float('inf'))
 
-    top = block_scores.topk(k, dim=-1)
-    selected = torch.where(top.values > float('-inf'), top.indices.to(torch.int32), -1)
+    if num_blocks <= topk_blocks:
+        blk_ids = torch.arange(num_blocks, dtype=torch.int32, device=logits.device).unsqueeze(0)
+        selected = torch.where(block_scores > float('-inf'), blk_ids, -1)
+    elif block_scores.is_cuda and is_sparse_index_topk_supported(k):
+        ones_q = torch.ones((n_rows, ), dtype=torch.int32, device=logits.device)
+        full_lens = torch.full((n_rows, ), num_blocks, dtype=torch.int32, device=logits.device)
+        top_idx = sparse_index_topk(block_scores, ones_q, full_lens, k=k, fill=-1, descending=True)
+        top_vals = block_scores.gather(1, top_idx.clamp_min(0).to(torch.long))
+        selected = torch.where((top_idx >= 0) & (top_vals > float('-inf')), top_idx, -1)
+    else:
+        top = block_scores.topk(k, dim=-1)
+        selected = torch.where(top.values > float('-inf'), top.indices.to(torch.int32), -1)
     return selected.reshape(*leading, k)
 
 
@@ -492,6 +502,10 @@ class V41IndexerRunner:
         page_table = score_meta.block_offsets
         wgmma_ok = sm90_wgmma_mqa_supported(device, head_dim, num_heads)
 
+        cached_ones = (meta.decode_ones
+                       if (meta.is_decoding and meta.decode_ones is not None
+                           and meta.decode_ones.numel() == total_tokens) else None)
+
         # Candidate-only Hopper FP8 WGMMA fast path (bypasses full deep_gemm + gather).
         # Uses strictly host-side Python ints (zero CUDA syncs in decode).
         if (cand_2d is not None and wgmma_ok and self.candidate_block_size == 8
@@ -506,7 +520,8 @@ class V41IndexerRunner:
                         q_fp8_3d, q_scale_weighted, index_k_cache, page_table, cand_2d, topk_seqlens,
                         candidate_block_size=self.candidate_block_size, is_decoding=meta.is_decoding,
                         max_k_seqlen=max_k_seqlen)
-                    ones_q = torch.ones((total_tokens, ), dtype=torch.int32, device=device)
+                    ones_q = (cached_ones if cached_ones is not None
+                              else torch.ones((total_tokens, ), dtype=torch.int32, device=device))
                     topk_idx, topk_len = _topk_from_gathered_candidates(
                         cand_scores, cand_pos, self.index_topk, ones_q)
                     return V4IndexerOutput(indices_in_kvcache=topk_idx, topk_length=topk_len), None
@@ -544,7 +559,8 @@ class V41IndexerRunner:
 
         # Single-chunk fast path (always taken for decode and short/medium prefill).
         if chunk_size >= total_tokens:
-            ones_q = torch.ones((total_tokens, ), dtype=torch.int32, device=device)
+            ones_q = (cached_ones if cached_ones is not None
+                      else torch.ones((total_tokens, ), dtype=torch.int32, device=device))
             if use_deep_gemm:
                 sched_meta = score_meta.schedule_metadata
                 if sched_meta is None:
