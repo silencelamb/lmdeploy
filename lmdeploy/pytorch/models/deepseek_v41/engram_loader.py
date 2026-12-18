@@ -15,13 +15,17 @@ Supports two placements:
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import mmap
 import os
 import os.path as osp
 import struct
+import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -40,6 +44,81 @@ _DEFAULT_CHUNK_BYTES = 64 * 1024 * 1024
 _SAFE_WEIGHTS_INDEX_NAME = 'model.safetensors.index.json'
 _SAFE_WEIGHTS_NAME = 'model.safetensors'
 
+_CUDA_HOST_REGISTER_PORTABLE = 0x01
+_CUDA_HOST_REGISTER_MAPPED = 0x02
+_CUDA_HOST_REGISTER_READ_ONLY = 0x08
+_CUDA_HOST_REGISTER_UVA_RO = (
+    _CUDA_HOST_REGISTER_PORTABLE | _CUDA_HOST_REGISTER_MAPPED | _CUDA_HOST_REGISTER_READ_ONLY
+)
+_ENGRAM_CPU_UVA_ENV = 'LMDEPLOY_ENGRAM_CPU_UVA'
+_CUDART_LOCK = threading.Lock()
+_CUDART_LOADED = False
+_CUDART_LIB: Any = None
+
+
+def _cpu_uva_enabled() -> bool:
+    return os.getenv(_ENGRAM_CPU_UVA_ENV, '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _load_cudart():
+    """Lazily load ``libcudart`` for ``cudaHostRegister`` / ``cudaHostGetDevicePointer``."""
+    global _CUDART_LOADED, _CUDART_LIB
+    if _CUDART_LOADED:
+        return _CUDART_LIB
+    with _CUDART_LOCK:
+        if _CUDART_LOADED:
+            return _CUDART_LIB
+        candidates: list[str] = ['libcudart.so', '/usr/local/cuda/lib64/libcudart.so']
+        for pkg_name, lib_name in (('nvidia.cu13', 'libcudart.so.13'), ('nvidia.cuda_runtime', 'libcudart.so.12')):
+            try:
+                pkg = __import__(pkg_name, fromlist=['__path__'])
+                for base in getattr(pkg, '__path__', ()):
+                    candidates.append(osp.join(base, 'lib', lib_name))
+            except Exception:
+                pass
+        found = ctypes.util.find_library('cudart')
+        if found:
+            candidates.append(found)
+        lib = None
+        for path in candidates:
+            try:
+                cand = ctypes.CDLL(path)
+                cand.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+                cand.cudaHostRegister.restype = ctypes.c_int
+                cand.cudaHostUnregister.argtypes = [ctypes.c_void_p]
+                cand.cudaHostUnregister.restype = ctypes.c_int
+                cand.cudaHostGetDevicePointer.argtypes = [
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.c_void_p,
+                    ctypes.c_uint,
+                ]
+                cand.cudaHostGetDevicePointer.restype = ctypes.c_int
+                cand.cudaGetErrorString.argtypes = [ctypes.c_int]
+                cand.cudaGetErrorString.restype = ctypes.c_char_p
+                lib = cand
+                break
+            except OSError:
+                continue
+        _CUDART_LIB = lib
+        _CUDART_LOADED = True
+        return _CUDART_LIB
+
+
+class _CudaArrayView:
+    """Zero-copy ``__cuda_array_interface__`` wrapper around a raw UVA pointer.
+
+    PyTorch's ``torch.as_tensor`` rejects ``read_only=True`` in the interface tuple, so
+    we pass ``False`` here even when ``cudaHostRegister`` uses ``READ_ONLY`` (``0x0B``).
+    """
+
+    def __init__(self, ptr: int, shape: tuple[int, ...], typestr: str = '|u1'):
+        self.__cuda_array_interface__ = {
+            'shape': shape,
+            'typestr': typestr,
+            'data': (int(ptr), False),
+            'version': 3,
+        }
+
 
 @dataclass(frozen=True)
 class TensorLocation:
@@ -57,31 +136,151 @@ class TensorLocation:
 
 
 class ShmTableHandle:
-    """Owns the ``mmap`` backing a shared ``/dev/shm`` Engram table."""
+    """Owns the ``mmap`` (and optional CUDA UVA registration) backing a ``/dev/shm`` table."""
 
     def __init__(self, mm: mmap.mmap, path: str, unlinked: bool = True):
         self._mm: mmap.mmap | None = mm
         self.path = path
         self.unlinked = unlinked
+        self._cudart: Any = None
+        self._registered_host_ptr: int | None = None
+        self._registered_dev_ptr: int | None = None
+        self._uva_device: torch.device | None = None
+        self.uva_weight: torch.Tensor | None = None
+        self.uva_scale: torch.Tensor | None = None
+
+    @property
+    def has_uva(self) -> bool:
+        return self.uva_weight is not None and self.uva_scale is not None
+
+    def register_uva(
+        self,
+        weight_shape: tuple[int, int],
+        scale_shape: tuple[int, int],
+        scale_offset: int,
+        total_bytes: int,
+        device: torch.device | str | None = None,
+    ) -> tuple[bool, float]:
+        """Register the ``mmap`` with ``cudaHostRegister`` (``mapped|portable|readonly``).
+
+        Returns ``(registered, elapsed_seconds)``. On failure, logs a warning and leaves
+        the handle usable for host-only ``cpu_sync`` fallback.
+        """
+        if self._mm is None:
+            return False, 0.0
+        if self.has_uva:
+            return True, 0.0
+        if device is not None and torch.device(device).type != 'cuda':
+            return False, 0.0
+        if not torch.cuda.is_available():
+            return False, 0.0
+        cudart = _load_cudart()
+        if cudart is None:
+            logger.warning('Engram CPU UVA disabled: libcudart could not be loaded; falling back to CPU sync gather.')
+            return False, 0.0
+
+        cuda_dev = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
+        if cuda_dev.index is None:
+            cuda_dev = torch.device('cuda', torch.cuda.current_device())
+        torch.cuda.set_device(cuda_dev)
+        if not torch.cuda.is_initialized():
+            _ = torch.empty(0, device=cuda_dev)
+
+        buf_view = ctypes.c_char.from_buffer(self._mm)
+        host_ptr = ctypes.addressof(buf_view)
+        del buf_view
+
+        t0 = time.perf_counter()
+        rc = cudart.cudaHostRegister(
+            ctypes.c_void_p(host_ptr),
+            ctypes.c_size_t(total_bytes),
+            ctypes.c_uint(_CUDA_HOST_REGISTER_UVA_RO),
+        )
+        elapsed = time.perf_counter() - t0
+        if rc != 0:
+            err = cudart.cudaGetErrorString(rc).decode('utf-8', errors='replace')
+            logger.warning(
+                'Engram cudaHostRegister(%.2f GiB, 0x%x) failed (rc=%d: %s); falling back to CPU sync gather.',
+                total_bytes / (1024**3),
+                _CUDA_HOST_REGISTER_UVA_RO,
+                rc,
+                err,
+            )
+            return False, elapsed
+
+        dev_ptr = ctypes.c_void_p(0)
+        rc_dp = cudart.cudaHostGetDevicePointer(ctypes.byref(dev_ptr), ctypes.c_void_p(host_ptr), ctypes.c_uint(0))
+        if rc_dp != 0 or not dev_ptr.value:
+            err = cudart.cudaGetErrorString(rc_dp).decode('utf-8', errors='replace')
+            cudart.cudaHostUnregister(ctypes.c_void_p(host_ptr))
+            logger.warning(
+                'Engram cudaHostGetDevicePointer failed (rc=%d: %s); falling back to CPU sync gather.',
+                rc_dp,
+                err,
+            )
+            return False, elapsed
+
+        try:
+            uva_w = torch.as_tensor(_CudaArrayView(dev_ptr.value, weight_shape), device=cuda_dev)
+            uva_s = torch.as_tensor(_CudaArrayView(dev_ptr.value + scale_offset, scale_shape), device=cuda_dev)
+        except Exception as exc:
+            cudart.cudaHostUnregister(ctypes.c_void_p(host_ptr))
+            logger.warning('Engram UVA tensor wrap failed (%s); falling back to CPU sync gather.', exc)
+            return False, elapsed
+
+        self._cudart = cudart
+        self._registered_host_ptr = host_ptr
+        self._registered_dev_ptr = int(dev_ptr.value)
+        self._uva_device = cuda_dev
+        self.uva_weight = uva_w
+        self.uva_scale = uva_s
+        return True, elapsed
 
     def close(self) -> None:
-        """Close the underlying mapping (call only after dropping tensor views)."""
+        """Unregister UVA (strictly before ``mm.close()``) and close the mapping (idempotent)."""
+        self.uva_weight = None
+        self.uva_scale = None
+        host_ptr = self._registered_host_ptr
+        cudart = self._cudart
+        uva_dev = self._uva_device
+        self._registered_host_ptr = None
+        self._registered_dev_ptr = None
+        self._cudart = None
+        self._uva_device = None
+        if host_ptr is not None and cudart is not None:
+            finalizing = sys is None or sys.is_finalizing()
+            if not finalizing and torch is not None and torch.cuda.is_initialized():
+                try:
+                    torch.cuda.synchronize(uva_dev)
+                except Exception:
+                    pass
+            try:
+                rc = cudart.cudaHostUnregister(ctypes.c_void_p(host_ptr))
+                if rc != 0 and not finalizing and logger is not None:
+                    err = cudart.cudaGetErrorString(rc).decode('utf-8', errors='replace')
+                    logger.warning('Engram cudaHostUnregister failed (rc=%d: %s).', rc, err)
+            except Exception:
+                pass
         mm = self._mm
         self._mm = None
         if mm is not None:
             try:
                 mm.close()
             except BufferError:
-                logger.debug('Deferred closing Engram shm mmap because exported tensor views remain.')
+                if logger is not None:
+                    logger.debug('Deferred closing Engram shm mmap because exported tensor views remain.')
         if not self.unlinked:
             self.unlinked = True
             try:
                 os.unlink(self.path)
-            except FileNotFoundError:
+            except (FileNotFoundError, TypeError):
                 pass
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _validate_shard_name(shard_name: str) -> None:
@@ -582,6 +781,7 @@ def load_engram_weights(
     _validate_tensor_loc(w_loc, weight_name, 'F8_E4M3', (num_embeddings, head_dim))
     _validate_tensor_loc(s_loc, scale_name, 'F8_E8M0', (num_embeddings, scale_cols))
 
+    t_load0 = time.perf_counter()
     if placement == 'gpu':
         _, world_size, rank = unwrap_dist_group(tp_group, prefer_cpu=False)
         target_device = torch.device(device) if device is not None else torch.device('cuda')
@@ -603,6 +803,14 @@ def load_engram_weights(
                                 workers)
         _stream_ranges_into_gpu(model_path, s_loc.shard_name, s_tasks, scale_u8.view(-1), chunk_sz, runai_uri, client,
                                 workers)
+        logger.info(
+            'Loaded Engram layer %d (gpu shard %d/%d, %.2f GiB) in %.2fs.',
+            layer_id,
+            rank,
+            world_size,
+            (valid_rows * (head_dim + scale_cols)) / (1024**3),
+            time.perf_counter() - t_load0,
+        )
         return weight_u8, scale_u8, vocab_start, vocab_end, None
 
     # CPU placement: single shared /dev/shm mapping populated in parallel across ranks.
@@ -624,6 +832,9 @@ def load_engram_weights(
     handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
     assert handle._mm is not None
 
+    uva_ok = False
+    uva_reg_s = 0.0
+    uva_total_s = 0.0
     try:
         if hasattr(mmap, 'MADV_SEQUENTIAL'):
             try:
@@ -648,8 +859,36 @@ def load_engram_weights(
                 handle._mm.madvise(mmap.MADV_RANDOM)
             except OSError:
                 pass
+
+        # Rank-serialized cudaHostRegister after all rows are faulted and file is unlinked
+        # avoids kernel mmap_lock contention across concurrent ranks on the same shm inode.
+        if _cpu_uva_enabled():
+            t_uva0 = time.perf_counter()
+            for r in range(world_size):
+                if rank == r:
+                    uva_ok, uva_reg_s = handle.register_uva(
+                        (num_embeddings, head_dim),
+                        (num_embeddings, scale_cols),
+                        scale_offset,
+                        total_bytes,
+                        device=device,
+                    )
+                if pg is not None and world_size > 1:
+                    dist.barrier(group=pg)
+            uva_total_s = time.perf_counter() - t_uva0
     except BaseException:
         handle.close()
         raise
 
+    if rank == 0:
+        logger.info(
+            'Loaded Engram layer %d (cpu shm, %.2f GiB, %d rank(s)) in %.2fs (UVA=%s, rank0_reg=%.2fs, all_reg=%.2fs).',
+            layer_id,
+            (weight_bytes + scale_bytes) / (1024**3),
+            world_size,
+            time.perf_counter() - t_load0,
+            uva_ok,
+            uva_reg_s,
+            uva_total_s,
+        )
     return weight_u8, scale_u8, 0, num_embeddings, handle
