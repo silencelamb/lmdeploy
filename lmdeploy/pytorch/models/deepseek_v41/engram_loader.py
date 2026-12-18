@@ -646,15 +646,17 @@ def _stream_ranges_into_gpu(
     opened_lock = threading.Lock()
     bucket_key = _parse_s3_uri(runai_uri, shard_name) if runai_uri is not None else None
     shard_path = osp.join(model_path, shard_name) if runai_uri is None else ''
+    # Both torch.inference_mode and CUDA current device are thread-local; propagate both into workers.
+    copy_ctx = torch.inference_mode if dst_flat_u8.is_inference() else torch.no_grad
 
     def _get_staging() -> torch.Tensor:
         buf = getattr(tls, 'buf', None)
         if buf is None:
-            torch.cuda.set_device(device)
-            try:
-                buf = torch.empty(buf_size, dtype=torch.uint8, pin_memory=True)
-            except RuntimeError:
-                buf = torch.empty(buf_size, dtype=torch.uint8)
+            with torch.cuda.device(device):
+                try:
+                    buf = torch.empty(buf_size, dtype=torch.uint8, pin_memory=True)
+                except RuntimeError:
+                    buf = torch.empty(buf_size, dtype=torch.uint8)
             tls.buf = buf
         return buf
 
@@ -675,7 +677,8 @@ def _stream_ranges_into_gpu(
             _read_s3_into(s3_client, bucket_key[0], bucket_key[1], file_off, mv)
         else:
             _read_local_into(_get_file(), file_off, mv, shard_path)
-        dst_flat_u8[rel_off:rel_off + length].copy_(buf[:length], non_blocking=False)
+        with torch.cuda.device(device), copy_ctx():
+            dst_flat_u8[rel_off:rel_off + length].copy_(buf[:length], non_blocking=False)
 
     try:
         if n_workers == 1:
