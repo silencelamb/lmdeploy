@@ -1296,6 +1296,7 @@ def fill_compressed_kv(
     max_seqlen_q: int,
     fp8_cache: torch.Tensor | None = None,
     kv_scale_cache: torch.Tensor | None = None,
+    is_decoding: bool | None = None,
     ):
     """Write compressed KV entries from compressed_kv into paged caches.
 
@@ -1343,11 +1344,14 @@ def fill_compressed_kv(
         fp8_cache: optional [num_blocks, entries_per_block, packed_dim] FP8 cache.
         kv_scale_cache: optional [num_blocks, entries_per_block, 1] FP32 scale cache.
             Required when kv_cache is provided.
+        is_decoding: optional explicit decode flag. When ``None`` (default),
+            preserves the legacy ``compressed_kv.size(0) == B`` heuristic.
     """
     B = kv_seqlens.size(0)
     head_dim = compressed_kv.size(-1)
 
-    is_decoding = compressed_kv.size(0) == B
+    if is_decoding is None:
+        is_decoding = compressed_kv.size(0) == B
 
     GROUP_SIZE = 128
 
