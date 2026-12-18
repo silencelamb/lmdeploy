@@ -11,6 +11,22 @@ from lmdeploy.pytorch.models.patch import get_build_model_context
 from .base import moe_reduce
 from .base import split_size as _split_size
 
+_RAW_FP4_DTYPES = (torch.int8, torch.uint8)
+if hasattr(torch, 'float4_e2m1fn_x2'):
+    _RAW_FP4_DTYPES = (*_RAW_FP4_DTYPES, torch.float4_e2m1fn_x2)
+_RAW_E8M0_DTYPES = (torch.float8_e8m0fnu, torch.uint8)
+
+
+def _copy_raw_or_cast(dst: torch.Tensor, src: torch.Tensor, raw_dtypes: tuple[torch.dtype, ...]):
+    """Copy packed 1-byte tensors via uint8 views so raw bit patterns stay exact."""
+    assert dst.shape == src.shape, f'Shape mismatch: target {dst.shape}, loaded {src.shape}'
+    if dst.dtype in raw_dtypes and src.dtype in raw_dtypes:
+        if src.ndim > 0 and src.stride(-1) != 1:
+            src = src.contiguous()
+        dst.view(torch.uint8).copy_(src.view(torch.uint8))
+    else:
+        dst.copy_(src.to(dst.device, dtype=dst.dtype))
+
 
 class V4ExpertWeights(nn.Module):
     """Local expert-sharded V4 expert weights.
@@ -60,13 +76,13 @@ class V4ExpertWeights(nn.Module):
         param_data = self._get_local_param(param, expert_id, shard_id)
         if param_data is None:
             return
-        param_data.copy_(loaded_weight.to(param_data.device, dtype=param_data.dtype))
+        _copy_raw_or_cast(param_data, loaded_weight, _RAW_FP4_DTYPES)
 
     def scale_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
         param_data = self._get_local_param(param, expert_id, shard_id)
         if param_data is None:
             return
-        param_data.copy_(loaded_weight.to(param_data.device, dtype=param_data.dtype))
+        _copy_raw_or_cast(param_data, loaded_weight, _RAW_E8M0_DTYPES)
 
     def update(self, weight: torch.Tensor, scale: torch.Tensor):
         weight_loader = self.weight.weight_loader
@@ -154,12 +170,22 @@ class V4ExpertTPWeights(nn.Module):
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
         loaded_weight = self._chunk_loaded_weight(loaded_weight, shard_id, is_scale=False)
         target = self._get_target_slice(param, expert_id, shard_id)
-        target.copy_(loaded_weight.to(target.device, dtype=target.dtype))
+        _copy_raw_or_cast(target, loaded_weight, _RAW_FP4_DTYPES)
 
     def scale_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
         loaded_weight = self._chunk_loaded_weight(loaded_weight, shard_id, is_scale=True)
         target = self._get_target_slice(param, expert_id, shard_id)
-        target.copy_(loaded_weight.to(target.device, dtype=target.dtype))
+        _copy_raw_or_cast(target, loaded_weight, _RAW_E8M0_DTYPES)
+
+    def update(self, weight: torch.Tensor, scale: torch.Tensor):
+        weight_loader = self.weight.weight_loader
+        scale_loader = self.scale.weight_loader
+        weight = nn.Parameter(weight, requires_grad=False)
+        scale = nn.Parameter(scale, requires_grad=False)
+        weight.weight_loader = weight_loader
+        scale.weight_loader = scale_loader
+        self.register_parameter('weight', weight)
+        self.register_parameter('scale', scale)
 
 
 class FusedMoEV4FP4(nn.Module):
@@ -182,8 +208,11 @@ class FusedMoEV4FP4(nn.Module):
                  num_experts: int,
                  top_k: int,
                  swiglu_limit: float = 0.0,
-                 device: torch.device | None = None):
+                 device: torch.device | None = None,
+                 act_group_size: int = 128):
         super().__init__()
+        if act_group_size not in (32, 128):
+            raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
         device = device or torch.device('cpu')
 
         dist_ctx = get_dist_manager().current_context()
@@ -275,17 +304,15 @@ class FusedMoEV4FP4(nn.Module):
                 enable_deterministic=build_ctx.enable_deterministic,
             )
 
+        self.act_group_size = act_group_size
+        if hasattr(self.impl, 'set_act_group_size'):
+            self.impl.set_act_group_size(act_group_size)
+
     def update_weights(self):
-        if self.ep_size > 1:
-            gate_up_weight, gate_up_scale, down_weight, down_scale = self.impl.update_weights(
-                self.gate_up.weight, self.gate_up.scale, self.down.weight, self.down.scale)
-            self.gate_up.update(gate_up_weight, gate_up_scale)
-            self.down.update(down_weight, down_scale)
-        else:
-            self.impl.update_weights(self.gate_up.weight,
-                                     self.gate_up.scale,
-                                     self.down.weight,
-                                     self.down.scale)
+        gate_up_weight, gate_up_scale, down_weight, down_scale = self.impl.update_weights(
+            self.gate_up.weight, self.gate_up.scale, self.down.weight, self.down.scale)
+        self.gate_up.update(gate_up_weight, gate_up_scale)
+        self.down.update(down_weight, down_scale)
 
     def forward(self, hidden_states: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.LongTensor):
         out = self.impl.forward(hidden_states,
