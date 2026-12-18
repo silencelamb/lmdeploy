@@ -1196,6 +1196,7 @@ class QuantizationConfig:
     ignored_layers: list[str] = field(default_factory=list)
     fp8_quant_scope: str | None = None
     hf_quant_config: dict[str, Any] = field(default_factory=dict)
+    expert_dtype: str | None = None
 
     def __post_init__(self):
         """Validate quantization scope."""
@@ -1239,6 +1240,7 @@ class QuantizationConfig:
         weight_block_size = quant_config.get('weight_block_size', None)
         activation_scheme = quant_config.get('activation_scheme', None)
         fp8_quant_scope = quant_config.get('fp8_quant_scope', None)
+        expert_dtype = quant_config.get('expert_dtype', None)
 
         bits = None
         group_size = None
@@ -1289,6 +1291,7 @@ class QuantizationConfig:
             ignored_layers=ignored_layers,
             fp8_quant_scope=fp8_quant_scope,
             hf_quant_config=quant_config,
+            expert_dtype=expert_dtype,
         )
 
     def get_quant_method(self, prefix: str = '', module_kind: str = 'linear'):
