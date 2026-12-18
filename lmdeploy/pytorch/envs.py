@@ -292,6 +292,15 @@ with set_envs():
     opt_ttft_short_turns = max(1, env_to_int('LMDEPLOY_PT_TTFT_SHORT_TURNS', 3))
     opt_ttft_aging_sec = env_to_float('LMDEPLOY_PT_TTFT_AGING_SEC', 2.0)
 
+    # DeepSeek-V4.1 MXFP4 MoE
+    v41_moe_backend = env_to_choice(
+        'LMDEPLOY_V41_MOE_BACKEND',
+        'auto',
+        {'auto', 'flashinfer_humming', 'flashinfer_w4a16', 'humming', 'triton'},
+    )
+    v41_moe_autotune = env_to_bool('LMDEPLOY_V41_MOE_AUTOTUNE', False)
+    v41_moe_autotune_cache = os.getenv('LMDEPLOY_V41_MOE_AUTOTUNE_CACHE', None)
+
 
 def get_all_envs():
     """Get all environment variables."""
