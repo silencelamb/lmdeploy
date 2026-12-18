@@ -1513,13 +1513,22 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
             # M > 128 skips shifted_mhc_post_proj_norm while keeping l0_hc_mixes (allow tiny top-k tie drift).
             toks_129 = [i % 200 + 3 for i in range(129)]
             _compare_run(toks_129, is_decoding=False, expected_fused=0, min_cos=0.995, max_abs_tol=0.05)
-            # Without l0_hc_mixes, M > 128 fallback matches deterministic 7-kernel bitwise.
+            # Without l0_hc_mixes or hc_mixes_prefill splits, M > 128 mHC matches deterministic 7-kernel bitwise.
             saved_l0_sum = model._l0_hc_attn_fn_sum
+            saved_hc_splits = [(ly._hc_attn_fn_hi, ly._hc_ffn_fn_hi) for ly in model.layers]
             model._l0_hc_attn_fn_sum = None
+            for ly in model.layers:
+                ly._hc_attn_fn_hi = None
+                ly._hc_ffn_fn_hi = None
             try:
                 st_a, bc_a = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
                 st_b, bc_b = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
                 model.enable_deterministic = False
+                for ly in model.layers:
+                    ly.ffn.gate.enable_deterministic = True
+                    ly.ffn.shared_experts.enable_deterministic = True
+                    if ly.attn.compressor is not None:
+                        ly.attn.compressor.enable_deterministic = True
                 h_a, _ = self._run_step(model, ctx_mgr, st_a, bc_a, toks_129, 0, 0, [1, 2, 3], is_decoding=False)
                 model.enable_deterministic = True
                 h_b, _ = self._run_step(model, ctx_mgr, st_b, bc_b, toks_129, 0, 0, [1, 2, 3], is_decoding=False)
@@ -1527,6 +1536,9 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
                 assert torch.equal(h_a, h_b)
             finally:
                 model._l0_hc_attn_fn_sum = saved_l0_sum
+                for ly, (a_hi, f_hi) in zip(model.layers, saved_hc_splits):
+                    ly._hc_attn_fn_hi = a_hi
+                    ly._hc_ffn_fn_hi = f_hi
 
             # Verify L0 pre-sum refreshes after in-place RL weight update + process_weights_after_loading().
             old_sum = model._l0_hc_attn_fn_sum.clone()
@@ -2249,3 +2261,478 @@ class TestDeepseekV41C12aDecoderReplay:
         assert torch.isfinite(h5[:, 72:]).all()
         # T=200 > 128 on L0..L1 (0 fused); trimmed T_kept=128 on L2..L3 (L2 attn->ffn, L2->L3 attn, L3 attn->ffn = 3).
         assert fused_tokens == [128, 128, 128]
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+class TestDeepseekV41C8dPerf:
+    _init_deterministic_tiny_model = TestDeepseekV41TinyForward._init_deterministic_tiny_model
+    _allocate_caches = TestDeepseekV41TinyForward._allocate_caches
+    _run_step = TestDeepseekV41TinyForward._run_step
+
+    @staticmethod
+    def _make_fake_dist_ctx(*, dp: int, ep: int, attn_tp: int, moe_tp: int, rank: int = 0):
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch.config import TPMode
+        from lmdeploy.pytorch.distributed import DistContext, DistGroup
+
+        attn_ar_calls: list[torch.Tensor] = []
+
+        class _SpyDistGroup(DistGroup):
+
+            def all_reduce_(self, tensor, op=None):
+                attn_ar_calls.append(tensor.detach().clone())
+                return tensor
+
+        class _FakeDistConfig:
+            enable_eplb = False
+
+            def __init__(self):
+                self.dp = dp
+                self.ep = ep
+                self.tp = attn_tp * dp
+                self.attn_tp = attn_tp
+                self.mlp_tp = 1
+                self.moe_tp = moe_tp
+                self.dcp = 1
+
+            def get_tp_by_layer(self, layer_type: str | None = None):
+                if layer_type == 'moe':
+                    return self.moe_tp, TPMode.DEFAULT
+                if layer_type == 'mlp':
+                    return self.mlp_tp, TPMode.DEFAULT
+                return self.attn_tp, TPMode.DEFAULT
+
+        dist_cfg = _FakeDistConfig()
+        shared_pg = object() if (attn_tp > 1 and moe_tp == attn_tp) else None
+        attn_grp = _SpyDistGroup(rank=rank % attn_tp, gpu_group=(shared_pg or (object() if attn_tp > 1 else None)))
+        if moe_tp == attn_tp:
+            moe_grp = attn_grp
+        else:
+            moe_grp = DistGroup(rank=rank % moe_tp, gpu_group=(object() if moe_tp > 1 else None))
+        ctx = DistContext(
+            rank=rank,
+            dp_rank=rank // max(1, attn_tp),
+            ep_rank=rank % ep,
+            tp_group=attn_grp,
+            attn_tp_group=attn_grp,
+            mlp_tp_group=DistGroup(rank=0),
+            moe_tp_group=moe_grp,
+            dcp_group=DistGroup(rank=0),
+            ep_gpu_group=(object() if ep > 1 else None),
+            dist_config=dist_cfg,
+        )
+        return SimpleNamespace(ctx=ctx, attn_ar_calls=attn_ar_calls, attn_grp=attn_grp)
+
+    @pytest.mark.parametrize('quantized', [False, True])
+    def test_v41_shared_expert_tp_sharding_bf16_and_fp8(self, quantized: bool):
+        """Verify V41SharedExpert shards along attn_tp (not moe_tp) for TP=1, 4, 8 and matches unsharded sum."""
+        from lmdeploy.pytorch.distributed import get_dist_manager
+        from lmdeploy.pytorch.models.deepseek_v41.model import V41SharedExpert
+        from lmdeploy.pytorch.models.patch import build_model_context
+        from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+
+        torch.manual_seed(17)
+        device = torch.device('cuda:0')
+        dim, inter_dim = 128, 256
+        cfg = _make_tiny_v41_config(num_layers=1, quantized=quantized)
+        bm_ctx = _build_ctx_for_config(cfg)
+
+        if quantized:
+            w1 = (torch.randn(inter_dim, dim) * 0.5).to(torch.float8_e4m3fn)
+            w3 = (torch.randn(inter_dim, dim) * 0.5).to(torch.float8_e4m3fn)
+            w2 = (torch.randn(dim, inter_dim) * 0.5).to(torch.float8_e4m3fn)
+            s1 = torch.randint(118, 126, (inter_dim // 32, dim // 32), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            s3 = torch.randint(118, 126, (inter_dim // 32, dim // 32), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            s2 = torch.randint(118, 126, (dim // 32, inter_dim // 32), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        else:
+            w1 = (torch.randn(inter_dim, dim) * 0.05).bfloat16()
+            w3 = (torch.randn(inter_dim, dim) * 0.05).bfloat16()
+            w2 = (torch.randn(dim, inter_dim) * 0.05).bfloat16()
+            s1 = s2 = s3 = None
+
+        def _load(mod: V41SharedExpert):
+            load_weight(mod.w13.weight, w1, shard_id=0)
+            load_weight(mod.w13.weight, w3, shard_id=1)
+            load_weight(mod.w2.weight, w2)
+            if quantized:
+                load_weight(mod.w13.weight_scale_inv, s1, shard_id=0)
+                load_weight(mod.w13.weight_scale_inv, s3, shard_id=1)
+                load_weight(mod.w2.weight_scale_inv, s2)
+                mod.w13.update_weights()
+                mod.w2.update_weights()
+
+        x = torch.randn(16, dim, device=device, dtype=torch.bfloat16)
+        with build_model_context(bm_ctx):
+            ref_dist = self._make_fake_dist_ctx(dp=1, ep=1, attn_tp=1, moe_tp=1, rank=0)
+            with get_dist_manager().context(ref_dist.ctx):
+                ref_mod = V41SharedExpert(cfg, 0, dim, inter_dim, swiglu_limit=10.0, all_reduce=False,
+                                          dtype=torch.bfloat16, device=device)
+                assert not ref_mod.is_tp
+                _load(ref_mod)
+                with torch.inference_mode():
+                    ref_out = ref_mod(x).float()
+
+            for tp in (4, 8):
+                acc = torch.zeros_like(ref_out)
+                for rank in range(tp):
+                    # moe_tp=1, mlp_tp=1 (TP=EP mode): confirms sharding follows attn_tp.
+                    fake = self._make_fake_dist_ctx(dp=1, ep=tp, attn_tp=tp, moe_tp=1, rank=rank)
+                    with get_dist_manager().context(fake.ctx):
+                        mod = V41SharedExpert(cfg, 0, dim, inter_dim, swiglu_limit=10.0, all_reduce=False,
+                                              dtype=torch.bfloat16, device=device)
+                        assert mod.is_tp
+                        assert not mod.w2.all_reduce
+                        assert tuple(mod.w13.weight.shape) == (2 * inter_dim // tp, dim)
+                        assert tuple(mod.w2.weight.shape) == (dim, inter_dim // tp)
+                        _load(mod)
+                        with torch.inference_mode():
+                            acc = acc + mod(x).float()
+                torch.testing.assert_close(acc, ref_out, atol=2e-2, rtol=2e-2)
+
+            if quantized:
+                bad_dist = self._make_fake_dist_ctx(dp=1, ep=4, attn_tp=4, moe_tp=1, rank=0)
+                with get_dist_manager().context(bad_dist.ctx):
+                    with pytest.raises(ValueError, match='block_size'):
+                        V41SharedExpert(cfg, 0, dim, 96, swiglu_limit=10.0, all_reduce=False,
+                                        dtype=torch.bfloat16, device=device)
+
+    def test_v41_moe_fused_shared_all_reduce_matrix(self, monkeypatch):
+        """Verify exact shared_experts TP/all_reduce and single fused AR across all parallel layouts."""
+        from lmdeploy.pytorch.backends import get_backend
+        from lmdeploy.pytorch.distributed import get_dist_manager
+        from lmdeploy.pytorch.models.deepseek_v41.model import V41Args, V41MoE
+        from lmdeploy.pytorch.models.patch import build_model_context
+        from lmdeploy.pytorch.nn.moe import v4_fp4 as nn_v4
+
+        device = torch.device('cuda:0')
+        cfg = _make_tiny_v41_config(num_layers=1, quantized=False)
+        cfg.text_config.moe_intermediate_size = 256
+        cfg.moe_intermediate_size = 256
+        args = V41Args.from_config(cfg)
+        bm_ctx = _build_ctx_for_config(cfg)
+        backend = get_backend()
+        orig_build_op = backend.build_op
+
+        cases = (
+            # (dp, ep, attn_tp, moe_tp, req_ep_ar, exp_is_tp, exp_fuse, exp_shared_ar, exp_attn_ar, exp_moe_red)
+            (1, 4, 4, 1, True, True, True, False, 1, 0),   # TP4+EP4 FlashInfer
+            (1, 8, 8, 1, True, True, True, False, 1, 0),   # TP8+EP8 FlashInfer
+            (1, 4, 4, 1, False, True, False, True, 0, 0),  # TP4+EP4 Triton/DeepEP
+            (1, 1, 4, 4, False, True, True, False, 0, 1),  # TP4+EP1
+            (4, 4, 1, 1, False, False, False, False, 0, 0),  # DP4+EP4
+            (4, 8, 2, 1, False, True, False, True, 0, 0),  # TP2+DP4+EP8
+            (1, 1, 1, 1, False, False, False, False, 0, 0),  # TP1
+        )
+        for dp, ep, attn_tp, moe_tp, req_ep_ar, exp_is_tp, exp_fuse, exp_shared_ar, exp_attn_ar, exp_moe_red in cases:
+            fake = self._make_fake_dist_ctx(dp=dp, ep=ep, attn_tp=attn_tp, moe_tp=moe_tp, rank=0)
+            moe_red_calls: list[torch.Tensor] = []
+            shared_ar_calls: list[int] = []
+
+            class _FakeMoEImpl:
+                requires_ep_all_reduce = req_ep_ar
+
+                def forward(self, h, tw, ti, guw, gus, dw, ds):
+                    return torch.full_like(h, 2.0)
+
+            def _fake_build_op(spec, *a, _impl=_FakeMoEImpl(), **k):
+                if type(spec).__name__ == 'FusedMoEV4FP4BuildSpec':
+                    return _impl
+                return orig_build_op(spec, *a, **k)
+
+            monkeypatch.setattr(backend, 'build_op', _fake_build_op)
+            monkeypatch.setattr(
+                nn_v4,
+                'moe_reduce',
+                lambda ret, rank, tp_mode, group, _c=moe_red_calls, _mtp=moe_tp: (
+                    _c.append(ret.detach().clone()) if _mtp > 1 else None,
+                    ret,
+                )[1],
+            )
+            with build_model_context(bm_ctx), get_dist_manager().context(fake.ctx):
+                moe = V41MoE(cfg, 0, args, dtype=torch.bfloat16, device=device)
+                assert moe.shared_experts.is_tp is exp_is_tp
+                assert moe._fuse_shared_ar is exp_fuse
+                assert moe.shared_experts.w2.all_reduce is exp_shared_ar
+                if exp_is_tp:
+                    assert moe.shared_experts.w2.weight.shape == (args.dim, 256 // attn_tp)
+                else:
+                    assert moe.shared_experts.w2.weight.shape == (args.dim, 256)
+
+                orig_w2_fwd = moe.shared_experts.w2.impl.forward
+
+                def _spy_w2(x_in, w, b, all_reduce, group=None, _orig=orig_w2_fwd, _c=shared_ar_calls):
+                    if all_reduce:
+                        _c.append(1)
+                    return torch.full((x_in.size(0), args.dim), 3.0, device=x_in.device, dtype=x_in.dtype)
+
+                monkeypatch.setattr(moe.shared_experts.w2.impl, 'forward', _spy_w2)
+                x = torch.randn(1, 4, args.dim, device=device, dtype=torch.bfloat16)
+                with torch.inference_mode():
+                    moe.gate.weight.zero_()
+                    moe.gate.bias.zero_()
+                    out = moe(x)
+                assert (out == 5.0).all()
+                assert len(shared_ar_calls) == (1 if exp_shared_ar else 0)
+                assert len(fake.attn_ar_calls) == exp_attn_ar
+                assert len(moe_red_calls) == exp_moe_red
+                if exp_attn_ar:
+                    assert (fake.attn_ar_calls[0] == 5.0).all()
+                if exp_moe_red:
+                    assert (moe_red_calls[0] == 5.0).all()
+
+    def test_v41_gate_router_gemm_and_fused_router_parity(self, monkeypatch):
+        """Verify V41Gate RouterGemm + v41_fused_router parity, VL bias, ids_dtype, and direct R3 write."""
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.deepseek_v41.model import V41Args, V41Gate
+        from lmdeploy.pytorch.models.patch import build_model_context
+
+        torch.manual_seed(23)
+        device = torch.device('cuda:0')
+        fused_calls = {'n': 0}
+        orig_fused = v41_model_mod.v41_fused_router
+
+        def _spy_fused(*a, **k):
+            fused_calls['n'] += 1
+            return orig_fused(*a, **k)
+
+        monkeypatch.setattr(v41_model_mod, 'v41_fused_router', _spy_fused)
+
+        for num_experts, topk, dim in ((384, 6, 5120), (128, 3, 256)):
+            cfg = _make_tiny_v41_config(num_layers=1)
+            cfg.text_config.n_routed_experts = num_experts
+            cfg.n_routed_experts = num_experts
+            cfg.text_config.num_experts_per_tok = topk
+            cfg.num_experts_per_tok = topk
+            cfg.text_config.hidden_size = dim
+            cfg.hidden_size = dim
+            args = V41Args.from_config(cfg)
+            with build_model_context(_build_ctx_for_config(cfg, enable_deterministic=False)):
+                gate = V41Gate(args, dtype=torch.bfloat16, device=device)
+            with torch.no_grad():
+                gate.weight.copy_((torch.randn(num_experts, dim, device=device) * (dim**-0.5)).bfloat16())
+                gate.bias.copy_(torch.randn(num_experts, device=device) * 0.2)
+                gate.bias_vl.copy_(torch.randn(num_experts, device=device) * 0.2)
+            assert gate._weight_hi is None and gate._weight_lo is None
+
+            for t in (0, 1, 32, 256):
+                x = torch.randn(t, dim, device=device, dtype=torch.bfloat16)
+                img_mask = (torch.arange(t, device=device) % 3 == 1) if t > 0 else torch.empty(0, dtype=torch.bool,
+                                                                                              device=device)
+                re_buf = torch.full((t, 12, topk), torch.iinfo(torch.uint16).max, dtype=torch.uint16, device=device)
+                fused_calls['n'] = 0
+                ids_dt = torch.int32 if t == 32 else torch.int64
+                gate.enable_deterministic = False
+                w, idx = gate(x, image_mask=img_mask, out_routed_experts=re_buf, layer_id=7, ids_dtype=ids_dt)
+                assert fused_calls['n'] == 1
+                assert w.dtype == torch.float32 and idx.dtype == ids_dt
+                assert w.shape == (t, topk) and idx.shape == (t, topk)
+
+                gate.enable_deterministic = True
+                ref_w, ref_idx = gate(x, image_mask=img_mask)
+                assert fused_calls['n'] == 1
+                assert ref_idx.dtype == torch.int64
+                if t > 0:
+                    assert torch.equal(idx.to(torch.int64), ref_idx)
+                    assert torch.equal(re_buf[:, 7, :], ref_idx.to(torch.uint16))
+                    assert (re_buf[:, 6, :] == torch.iinfo(torch.uint16).max).all()
+                    torch.testing.assert_close(w, ref_w, atol=2e-5, rtol=2e-5)
+
+        # FP32 gate.weight path populates BF16x2 split on update_weights().
+        cfg_f32 = _make_tiny_v41_config(num_layers=1)
+        args_f32 = V41Args.from_config(cfg_f32)
+        with build_model_context(_build_ctx_for_config(cfg_f32, enable_deterministic=False)):
+            gate_f32 = V41Gate(args_f32, dtype=torch.float32, device=device)
+        with torch.no_grad():
+            gate_f32.weight.copy_(torch.randn_like(gate_f32.weight) * 0.1)
+            gate_f32.bias.copy_(torch.randn_like(gate_f32.bias) * 0.1)
+            gate_f32.bias_vl.zero_()
+        gate_f32.update_weights()
+        if gate_f32._can_use_router_gemm:
+            assert gate_f32._weight_hi is not None and gate_f32._weight_lo is not None
+        x_f32 = torch.randn(16, args_f32.dim, device=device, dtype=torch.bfloat16)
+        w_fast, i_fast = gate_f32(x_f32)
+        gate_f32.enable_deterministic = True
+        w_det, i_det = gate_f32(x_f32)
+        assert torch.equal(i_fast, i_det)
+        torch.testing.assert_close(w_fast, w_det, atol=1e-4, rtol=1e-4)
+
+    def test_v41_compressor_r2_router_gemm_bf16x2_parity(self):
+        """Verify ratio-2 V41Compressor BF16x2 RouterGemm matches exact FP32 for exact-BF16 and general FP32."""
+        from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+        from lmdeploy.pytorch.consts import V41_COMPRESS_STATE_R2_CACHE_NAME
+        from lmdeploy.pytorch.models.deepseek_v4 import V4Caches
+        from lmdeploy.pytorch.models.deepseek_v41.model import V41Args, V41Compressor
+        from lmdeploy.pytorch.models.patch import build_model_context
+
+        torch.manual_seed(31)
+        device = torch.device('cuda:0')
+        cfg = _make_tiny_v41_config(num_layers=2)
+        args = V41Args.from_config(cfg)
+        with build_model_context(_build_ctx_for_config(cfg, enable_deterministic=False)):
+            comp = V41Compressor(args, layer_id=1, compress_ratio=2, dtype=torch.bfloat16, device=device)
+        assert comp.wkv.weight.dtype == torch.float32
+        assert comp.wgate is not None and comp.wgate.weight.dtype == torch.float32
+
+        x = torch.randn(1, 16, args.dim, device=device, dtype=torch.bfloat16)
+        slot = torch.tensor([0], dtype=torch.long, device=device)
+        meta = V41AttentionMetadata(
+            cu_q_seqlens=torch.tensor([0, 16], dtype=torch.int32, device=device),
+            q_seqlens=torch.tensor([16], dtype=torch.int32, device=device),
+            kv_seqlens=torch.tensor([16], dtype=torch.int32, device=device),
+            start_pos=torch.tensor([0], dtype=torch.int32, device=device),
+            block_offsets=torch.tensor([[1]], dtype=torch.int32, device=device),
+            block_size=64,
+            max_q_seqlen=16,
+            is_decoding=False,
+        )
+        for exact_bf16 in (True, False):
+            with torch.no_grad():
+                wkv = torch.randn_like(comp.wkv.weight) * 0.05
+                wg = torch.randn_like(comp.wgate.weight) * 0.05
+                if exact_bf16:
+                    wkv = wkv.bfloat16().float()
+                    wg = wg.bfloat16().float()
+                comp.wkv.weight.copy_(wkv)
+                comp.wgate.weight.copy_(wg)
+                comp.norm.weight.fill_(1.0)
+            comp.enable_deterministic = False
+            comp.update_weights()
+            if comp._can_use_router_gemm:
+                assert comp._wkv_hi is not None and comp._wgate_hi is not None
+                assert (comp._wkv_lo is None) is exact_bf16
+                assert (comp._wgate_lo is None) is exact_bf16
+
+            st_f = {V41_COMPRESS_STATE_R2_CACHE_NAME: {1: torch.zeros(2, 2, 2, args.head_dim, device=device)}}
+            st_r = {V41_COMPRESS_STATE_R2_CACHE_NAME: {1: torch.zeros(2, 2, 2, args.head_dim, device=device)}}
+            with torch.inference_mode():
+                out_f = comp(x, slot, V4Caches(named_state_caches=st_f, block_caches={}), meta)
+                comp.enable_deterministic = True
+                out_r = comp(x, slot, V4Caches(named_state_caches=st_r, block_caches={}), meta)
+            torch.testing.assert_close(out_f.float(), out_r.float(), atol=2e-2, rtol=2e-2)
+
+    def test_hc_mixes_prefill_parity_and_refresh(self, tmp_path, monkeypatch):
+        """Verify hc_mixes_prefill runs on all 7 M=256 boundaries (incl. L1 post-Engram) and refreshes on update."""
+        if torch.cuda.get_device_capability()[0] < 9:
+            pytest.skip('SM90+ required for dim=5120 shifted mHC prefill test')
+
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        device = torch.device('cuda:0')
+        ckpt_dir = tmp_path / 'ckpt'
+        cfg = _make_engram_v41_config(hidden_size=5120, hc_sinkhorn_iters=20, engram_layer_ids=[1])
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+        cfg._model_path = str(ckpt_dir)
+
+        model, ctx_mgr = self._init_deterministic_tiny_model(
+            cfg, device, enable_return_routed_experts=False, enable_deterministic=False,
+            weight_std=0.01, expert_scale_exp=116,
+        )
+        try:
+            model.load_external_weights(str(ckpt_dir), device=device)
+            assert model.layers[0]._hc_attn_fn_hi is not None
+            assert model.layers[1]._hc_ffn_fn_lo is not None
+            counts = {'prefill': 0, 'decode_fused': 0}
+            orig_prefill = v41_model_mod.hc_mixes_prefill
+            orig_fused = v41_model_mod.shifted_mhc_post_proj_norm
+
+            def _spy_prefill(*a, **k):
+                counts['prefill'] += 1
+                return orig_prefill(*a, **k)
+
+            def _spy_fused(*a, **k):
+                counts['decode_fused'] += 1
+                return orig_fused(*a, **k)
+
+            monkeypatch.setattr(v41_model_mod, 'hc_mixes_prefill', _spy_prefill)
+            monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', _spy_fused)
+
+            toks = [i % 200 + 3 for i in range(256)]
+            st_f, bc_f = self._allocate_caches(model, cfg, device, num_blocks=8, num_slots=2)
+            st_r, bc_r = self._allocate_caches(model, cfg, device, num_blocks=8, num_slots=2)
+            model.enable_deterministic = False
+            h_f, _ = self._run_step(model, ctx_mgr, st_f, bc_f, toks, 0, 0, [1, 2, 3, 4], is_decoding=False)
+            # 4 layers: L0 attn uses l0_hc_mixes; L0 ffn + L1..L3 (attn, ffn) = 7 hc_mixes_prefill calls.
+            assert counts['prefill'] == 7
+            assert counts['decode_fused'] == 0
+
+            counts['prefill'] = 0
+            model.enable_deterministic = True
+            h_r, _ = self._run_step(model, ctx_mgr, st_r, bc_r, toks, 0, 0, [1, 2, 3, 4], is_decoding=False)
+            assert counts['prefill'] == 0
+            model.enable_deterministic = False
+
+            cos = F.cosine_similarity(h_f.reshape(-1, 5120).float(), h_r.reshape(-1, 5120).float(), dim=-1)
+            # Full 4-layer BF16 model: match C8c T=129 tolerance for rare single-token 1-ULP top-k tie flips.
+            assert float(cos.mean()) > 0.9995, f'M=256 hc_mixes_prefill mean cos={float(cos.mean())}'
+            assert float(cos.min()) > 0.995, f'M=256 hc_mixes_prefill min cos={float(cos.min())}'
+
+            # Isolated boundary parity on M=256, hc=4, D=5120 against exact FP32 hc_mixes.
+            x_iso = torch.randn(1, 256, 4, 5120, device=device, dtype=torch.bfloat16)
+            ly1 = model.layers[1]
+            with torch.inference_mode():
+                pre_f, post_f, comb_f = ly1.compute_hc_mixes(
+                    x_iso, ly1.hc_attn_fn, ly1._hc_attn_fn_hi, ly1._hc_attn_fn_lo,
+                    ly1.hc_attn_scale, ly1.hc_attn_base,
+                )
+                pre_r, post_r, comb_r = ly1.hc_prepost.hc_mixes(
+                    x_iso, ly1.hc_attn_fn, ly1.hc_attn_scale, ly1.hc_attn_base, ly1.norm_eps,
+                )
+            for name, a, b in (('pre', pre_f, pre_r), ('post', post_f, post_r), ('comb', comb_f, comb_r)):
+                torch.testing.assert_close(a, b, atol=5e-6, rtol=5e-6, msg=lambda m, _n=name: f'{_n}: {m}')
+                c_iso = F.cosine_similarity(a.reshape(256, -1), b.reshape(256, -1), dim=-1)
+                assert float(c_iso.min()) > 0.99999
+
+            # Refresh splits after in-place weight mutation + process_weights_after_loading().
+            old_hi = model.layers[1]._hc_attn_fn_hi.clone()
+            with torch.no_grad():
+                model.layers[1].hc_attn_fn.mul_(-0.5).add_(0.01)
+            model.process_weights_after_loading()
+            assert not torch.equal(model.layers[1]._hc_attn_fn_hi, old_hi)
+        finally:
+            _close_model_engram_tables(model)
+
+    def test_inplace_rotary_zero_copy_parity(self):
+        """Verify zero-copy in-place complex RoPE matches forward_single / inplace=False bitwise."""
+        from lmdeploy.pytorch.models.deepseek_v41.model import _apply_rotary_single_inplace
+        from lmdeploy.pytorch.nn import ApplyRotaryEmb
+
+        torch.manual_seed(41)
+        device = torch.device('cuda:0')
+        apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
+        rd, head_dim = 64, 512
+        for t in (0, 1, 17, 129):
+            cos = torch.randn(t, rd // 2, device=device, dtype=torch.float32)
+            sin = torch.randn(t, rd // 2, device=device, dtype=torch.float32)
+
+            q = torch.randn(1, t, 8, head_dim, device=device, dtype=torch.bfloat16)
+            kv = torch.randn(1, t, head_dim, device=device, dtype=torch.bfloat16)
+            q_ref, kv_ref = q.clone(), kv.clone()
+            q_ptr, kv_ptr = q.data_ptr(), kv.data_ptr()
+            if t > 0:
+                apply_rotary(q[0, :, :, -rd:], kv[0, :, None, -rd:], cos, sin, inplace=True, complex_mode=True)
+                qr, kvr = apply_rotary(
+                    q_ref[..., -rd:].reshape(t, 8, rd),
+                    kv_ref[..., -rd:].reshape(t, 1, rd),
+                    cos,
+                    sin,
+                    inplace=False,
+                    complex_mode=True,
+                )
+                q_ref[..., -rd:] = qr.reshape_as(q_ref[..., -rd:])
+                kv_ref[..., -rd:] = kvr.reshape_as(kv_ref[..., -rd:])
+            assert q.data_ptr() == q_ptr and kv.data_ptr() == kv_ptr
+            assert torch.equal(q, q_ref)
+            assert torch.equal(kv, kv_ref)
+
+            for shape in ((1, t, 8, head_dim), (t, 1, head_dim)):
+                x = torch.randn(*shape, device=device, dtype=torch.bfloat16)
+                x_ref = x.clone()
+                x_ptr = x.data_ptr()
+                _apply_rotary_single_inplace(apply_rotary, x[..., -rd:], cos, sin)
+                if t > 0:
+                    apply_rotary.forward_single(x_ref[..., -rd:], cos, sin, inplace=True, complex_mode=True)
+                assert x.data_ptr() == x_ptr
+                assert torch.equal(x, x_ref)
