@@ -39,6 +39,8 @@ class TritonFusedMoEV4FP4TPImpl(FusedMoEV4FP4Impl):
     in-kernel, casts the E2M1 values to FP8, then uses the same two-stage fused-MoE flow as the generic fused MoE path.
     """
 
+    act_group_size: int = 128
+
     def __init__(self,
                  top_k: int,
                  num_experts: int,
@@ -46,7 +48,8 @@ class TritonFusedMoEV4FP4TPImpl(FusedMoEV4FP4Impl):
                  ffn_dim: int,
                  expert_offset: int,
                  swiglu_limit: float = 0.0,
-                 scale_fmt: str | None = 'ue8m0'):
+                 scale_fmt: str | None = 'ue8m0',
+                 act_group_size: int = 128):
         self.top_k = top_k
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
@@ -54,6 +57,12 @@ class TritonFusedMoEV4FP4TPImpl(FusedMoEV4FP4Impl):
         self.expert_offset = expert_offset
         self.swiglu_limit = swiglu_limit
         self.scale_fmt = scale_fmt
+        self.set_act_group_size(act_group_size)
+
+    def set_act_group_size(self, act_group_size: int):
+        if act_group_size not in (32, 128):
+            raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
+        self.act_group_size = act_group_size
 
     def update_weights(self,
                        gate_up_weight: torch.Tensor,
@@ -75,7 +84,7 @@ class TritonFusedMoEV4FP4TPImpl(FusedMoEV4FP4Impl):
             return hidden_states.new_empty((0, self.hidden_dim))
 
         input_quant, input_scale = quant_fp8(hidden_states,
-                                             128,
+                                             self.act_group_size,
                                              dtype=torch.float8_e4m3fn,
                                              scale_fmt=self.scale_fmt)
         out = fused_moe_v4_fp4(input_quant,
@@ -231,7 +240,7 @@ class V4FP4FusedMoENormal:
 
     def __init__(self, ep_size, ep_group, num_experts, num_local_experts,
                  hidden_dim, ffn_dim, top_k, swiglu_limit, scale_fmt, out_dtype,
-                 num_max_dispatch_tokens_per_rank=128):
+                 num_max_dispatch_tokens_per_rank=128, act_group_size=128):
         from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcher
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
@@ -241,6 +250,7 @@ class V4FP4FusedMoENormal:
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
         self.out_dtype = out_dtype
+        self.act_group_size = act_group_size
         self.token_dispatcher = DeepEPTokenDispatcher(
             group=ep_group,
             num_experts=num_experts,
@@ -264,7 +274,7 @@ class V4FP4FusedMoENormal:
             num_local_experts=self.num_local_experts,
             expert_offset=expert_offset,
             swiglu_limit=self.swiglu_limit,
-            group_size=128,
+            group_size=self.act_group_size,
             out_dtype=self.out_dtype,
         )
 
@@ -277,7 +287,7 @@ class V4FP4FusedMoELowLatency:
 
     def __init__(self, ep_size, ep_group, num_experts, num_local_experts,
                  hidden_dim, ffn_dim, top_k, swiglu_limit, scale_fmt, out_dtype,
-                 num_max_dispatch_tokens_per_rank=128):
+                 num_max_dispatch_tokens_per_rank=128, act_group_size=128):
         from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcherLowLatency
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
@@ -287,6 +297,7 @@ class V4FP4FusedMoELowLatency:
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
         self.out_dtype = out_dtype
+        self.act_group_size = act_group_size
         self.token_dispatcher = DeepEPTokenDispatcherLowLatency(
             group=ep_group,
             num_experts=num_experts,
@@ -307,7 +318,7 @@ class V4FP4FusedMoELowLatency:
             recv_hidden_states, masked_m, expected_m,
             gate_up_weight, gate_up_scale, down_weight, down_scale,
             swiglu_limit=self.swiglu_limit,
-            group_size=128,
+            group_size=self.act_group_size,
             out_dtype=self.out_dtype,
         )
 
@@ -322,9 +333,13 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
     via DeepEP, GEMM via V4 FP4 Triton kernels.
     """
 
+    _moe_normal: V4FP4FusedMoENormal | None = None
+    _moe_low_latency: V4FP4FusedMoELowLatency | None = None
+    act_group_size: int = 128
+
     def __init__(self, ep_size, ep_group, top_k, num_experts, num_local_experts,
                  hidden_dim, ffn_dim, swiglu_limit=0.0, scale_fmt='ue8m0',
-                 num_max_dispatch_tokens_per_rank=128):
+                 num_max_dispatch_tokens_per_rank=128, act_group_size=128):
         self.ep_size = ep_size
         self.ep_group = ep_group
         self.top_k = top_k
@@ -335,6 +350,9 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
         self.swiglu_limit = swiglu_limit
         self.scale_fmt = scale_fmt
         self.num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
+        self._moe_normal = None
+        self._moe_low_latency = None
+        self.set_act_group_size(act_group_size)
 
         try:
             from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPBuffer, use_deepep
@@ -362,24 +380,39 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
         last_expert = min(first_expert + expert_per_rank, self.num_experts)
         return list(range(first_expert, last_expert))
 
+    def set_act_group_size(self, act_group_size: int):
+        if act_group_size not in (32, 128):
+            raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
+        self.act_group_size = act_group_size
+        if self._moe_normal is not None:
+            self._moe_normal.act_group_size = act_group_size
+        if self._moe_low_latency is not None:
+            self._moe_low_latency.act_group_size = act_group_size
+
     def fusedmoe_build(self, low_latency_mode=False):
         if low_latency_mode:
-            return V4FP4FusedMoELowLatency(
+            if self._moe_low_latency is None:
+                self._moe_low_latency = V4FP4FusedMoELowLatency(
+                    ep_size=self.ep_size, ep_group=self.ep_group,
+                    num_experts=self.num_experts, num_local_experts=self.num_local_experts,
+                    hidden_dim=self.hidden_dim, ffn_dim=self.ffn_dim,
+                    top_k=self.top_k, swiglu_limit=self.swiglu_limit,
+                    scale_fmt=self.scale_fmt,
+                    out_dtype=torch.bfloat16,
+                    num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank,
+                    act_group_size=self.act_group_size)
+            return self._moe_low_latency
+        if self._moe_normal is None:
+            self._moe_normal = V4FP4FusedMoENormal(
                 ep_size=self.ep_size, ep_group=self.ep_group,
                 num_experts=self.num_experts, num_local_experts=self.num_local_experts,
                 hidden_dim=self.hidden_dim, ffn_dim=self.ffn_dim,
                 top_k=self.top_k, swiglu_limit=self.swiglu_limit,
                 scale_fmt=self.scale_fmt,
                 out_dtype=torch.bfloat16,
-                num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank)
-        return V4FP4FusedMoENormal(
-            ep_size=self.ep_size, ep_group=self.ep_group,
-            num_experts=self.num_experts, num_local_experts=self.num_local_experts,
-            hidden_dim=self.hidden_dim, ffn_dim=self.ffn_dim,
-            top_k=self.top_k, swiglu_limit=self.swiglu_limit,
-            scale_fmt=self.scale_fmt,
-            out_dtype=torch.bfloat16,
-            num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank)
+                num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank,
+                act_group_size=self.act_group_size)
+        return self._moe_normal
 
     def forward(self, hidden_states, topk_weights, topk_ids,
                 gate_up_weight, gate_up_scale, down_weight, down_scale,
@@ -400,7 +433,6 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
 
         out_states = gather_outputs_by_attn_tp(out_states, split_size)
         return out_states
-
 
 
 def _build_fused_moe_v4_fp4(spec: FusedMoEV4FP4BuildSpec) -> FusedMoEV4FP4Impl:

@@ -34,13 +34,15 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
     B, B_scale = b
     M = A.size(0)
     E = B.size(0)
+    if M == 0 or E == 0:
+        return
 
-    # Build exp_start / exp_end from grouped_layout.
+    # Build exp_start / exp_end from grouped_layout without host sync.
     # Input rows are already sorted by expert (after ep_scatter).
     expert_counts = torch.zeros(E, dtype=torch.int64, device=A.device)
-    valid = grouped_layout >= 0
-    valid_layout = grouped_layout[valid]
-    expert_counts.scatter_add_(0, valid_layout.long(), torch.ones_like(valid_layout, dtype=torch.int64))
+    valid = (grouped_layout >= 0).to(torch.int64)
+    safe_layout = grouped_layout.to(torch.int64).clamp_min(0)
+    expert_counts.scatter_add_(0, safe_layout, valid)
     exp_end = expert_counts.cumsum(0)
     exp_start = exp_end - expert_counts
 
@@ -93,6 +95,8 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
     B, B_scale = b
     E = B.size(0)
     max_m = A.size(1)
+    if E == 0 or max_m == 0:
+        return
 
     # Flatten 3D -> 2D for kernel.
     A = A.reshape(E * max_m, A.size(-1))
@@ -105,6 +109,8 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
 
     sorted_idx = torch.arange(E * max_m, device=A.device, dtype=torch.int64)
 
+    eff_m = max(1, min(int(expected_m), max_m))
+    routing_topk = max(1, (eff_m * E) // max_m)
     fused_moe_v4_fp4_kernel_launcher(
         A,
         A_scale,
@@ -115,10 +121,11 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
         exp_start=exp_start,
         exp_end=exp_end,
         top_k=1,
-        num_tokens=E * max_m,
+        num_tokens=max_m,
         expert_offset=0,
         reindex_a=False,
         reindex_c=False,
+        routing_topk=routing_topk,
         is_gate_up=is_gate_up,
     )
 
@@ -170,7 +177,7 @@ def fused_moe_v4_fp4_ep_normal(
     # Build grouped_layout from recv_tokens_per_expert.
     # Tokens are already contiguous per expert after dispatcher permute.
     expert_ids = torch.arange(num_local_experts, device=recv_x.device, dtype=torch.int32)
-    m_indices = torch.repeat_interleave(expert_ids, recv_tokens_per_expert.to(torch.int64))
+    m_indices = torch.repeat_interleave(expert_ids, recv_tokens_per_expert.to(torch.int64), output_size=M)
 
     # --- Quantize BF16 tokens to FP8 ---
     input_quant, input_scale = quant_fp8(recv_x, group_size, dtype=torch.float8_e4m3fn, scale_fmt='ue8m0')
