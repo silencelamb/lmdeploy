@@ -986,3 +986,370 @@ def test_v41_decode_zero_cuda_sync(ratio: int):
         _run_step()
     finally:
         torch.cuda.set_sync_debug_mode('default')
+
+
+# ---------------------------------------------------------------------------
+# 8. C12a: kv_floor & V41AttentionMetadata.build_replay (decoder SWA replay)
+# ---------------------------------------------------------------------------
+
+
+def _poison_fp8_window(win_cache: torch.Tensor, slot_idx: int, positions: list[int] | None = None) -> None:
+    """Fill window_state_fp8 bytes with 0x7F (FP8 e4m3fn NaN + BF16 NaN)."""
+    u8 = win_cache.view(torch.uint8)
+    if positions is None:
+        u8[slot_idx].fill_(0x7F)
+    else:
+        u8[slot_idx, positions] = 0x7F
+
+
+def _pack_window_slice(kv: torch.Tensor, win_cache: torch.Tensor, slot_idx: int, start_abs: int) -> None:
+    """Write ``kv [N, 512]`` into ``win_cache[slot_idx]`` at ``(start_abs + i) % W``."""
+    from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
+
+    n = kv.size(0)
+    slots = torch.full((n, ), slot_idx, dtype=torch.long, device=kv.device)
+    ring = (torch.arange(n, dtype=torch.long, device=kv.device) + start_abs) % win_cache.size(1)
+    pack_window_tokens_fp8(kv, win_cache, slots, ring)
+
+
+@pytest.mark.parametrize('ratio', [0, 1])
+@pytest.mark.parametrize('floor_dtype', [torch.int32, torch.int64])
+def test_flatten_v4_kv_and_sparse_indices_kv_floor_poisoned_window(ratio: int, floor_dtype: torch.dtype):
+    """Trimmed seq ignores NaN-poisoned window; untrimmed seq reads window; partial floor reads suffix."""
+    from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
+    from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import build_prefill_sparse_indices
+
+    torch.manual_seed(1200 + ratio)
+    W = WINDOW_SIZE
+    # seq 0 (slot 2): trimmed q=300->128, start=372, kv=500, floor=372 -> prev=0
+    # seq 1 (slot 0): untrimmed q=40, start=200, kv=240, floor=0 -> prev=128
+    # seq 2 (slot 1): partial floor q=20, start=200, kv=220, floor=160 -> prev=40
+    kept_q = [128, 40, 20]
+    kv_lens = [500, 240, 220]
+    starts = [372, 200, 200]
+    floors = [372, 0, 160]
+    prev_lens = [0, 128, 40]
+    slot = torch.tensor([2, 0, 1], dtype=torch.long, device='cuda')
+
+    win_cache = torch.zeros((3, W, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    _poison_fp8_window(win_cache, 2)  # entire slot 2 poisoned
+    prev1 = torch.randn((128, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+    _pack_window_slice(prev1, win_cache, 0, 200 - 128)
+    _poison_fp8_window(win_cache, 1)  # poison all of slot 1, then overwrite valid suffix [160..199]
+    prev2 = torch.randn((40, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+    _pack_window_slice(prev2, win_cache, 1, 160)
+
+    raw_list = [torch.randn((q, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5 for q in kept_q]
+    raw_kv = torch.cat(raw_list, dim=0)
+
+    max_blocks = math.ceil(max(kv_lens) / BLOCK_SIZE)
+    bo = torch.zeros((3, max_blocks), dtype=torch.int32, device='cuda')
+    comp_cache = None
+    comp_deq: list[torch.Tensor] = []
+    if ratio == 1:
+        total_blks = 3 * max_blocks + 2
+        comp_cache = torch.zeros((total_blks, BLOCK_SIZE, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+        next_b = 0
+        for s_i, kvl in enumerate(kv_lens):
+            nb = math.ceil(kvl / BLOCK_SIZE)
+            bo[s_i, :nb] = torch.arange(next_b, next_b + nb, dtype=torch.int32, device='cuda')
+            ckv = torch.randn((kvl, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+            cu_one = torch.tensor([0, kvl], dtype=torch.int32, device='cuda')
+            kv_one = torch.tensor([kvl], dtype=torch.int32, device='cuda')
+            fill_compressed_kv(ckv, None, cu_one, kv_one, bo[s_i:s_i + 1], 1, BLOCK_SIZE, kvl,
+                               fp8_cache=comp_cache, is_decoding=False)
+            comp_deq.append(_dequant_v4_fp8_584(comp_cache[next_b:next_b + nb]).reshape(-1, HEAD_DIM)[:kvl])
+            next_b += nb
+
+    kv_t = torch.tensor(kv_lens, dtype=torch.int32, device='cuda')
+    q_t = torch.tensor(kept_q, dtype=torch.int32, device='cuda')
+    sp_t = torch.tensor(starts, dtype=torch.int32, device='cuda')
+    fl_t = torch.tensor(floors, dtype=floor_dtype, device='cuda')
+    expected_uncomp = [p + q for p, q in zip(prev_lens, kept_q)]
+    expected_comp = [kvl if ratio == 1 else 0 for kvl in kv_lens]
+    expected_flat = [u + c for u, c in zip(expected_uncomp, expected_comp)]
+    total_toks = sum(expected_flat)
+    max_flat = max(expected_flat)
+
+    flat_kv, cu_k = flatten_v4_kv(
+        win_cache, bo, kv_t, W, ratio, total_toks, max_flat,
+        fp8_compressed_kv_cache=comp_cache, slot=slot, raw_kv=raw_kv, raw_kv_lens=q_t, start_pos=sp_t,
+        kv_floor=fl_t,
+    )
+    assert torch.isfinite(flat_kv[:total_toks]).all(), 'poisoned window leaked into flat_kv'
+    expected_cu = [0]
+    for f in expected_flat:
+        expected_cu.append(expected_cu[-1] + f)
+    assert cu_k.tolist() == expected_cu
+
+    flat_2d = flat_kv.squeeze(1)
+    # seq 0: raw only (no prev_window)
+    assert torch.equal(flat_2d[expected_cu[0]:expected_cu[0] + 128], raw_list[0])
+    # seq 1: prev_window[0..127] + raw[0..39]
+    s1 = expected_cu[1]
+    torch.testing.assert_close(flat_2d[s1:s1 + 128].float(), prev1.float(), atol=0.1, rtol=0.1)
+    assert torch.equal(flat_2d[s1 + 128:s1 + 168], raw_list[1])
+    # seq 2: prev_window[0..39] (from [160..199]) + raw[0..19]
+    s2 = expected_cu[2]
+    torch.testing.assert_close(flat_2d[s2:s2 + 40].float(), prev2.float(), atol=0.1, rtol=0.1)
+    assert torch.equal(flat_2d[s2 + 40:s2 + 60], raw_list[2])
+    if ratio == 1:
+        for s_i in range(3):
+            c_start = expected_cu[s_i] + expected_uncomp[s_i]
+            torch.testing.assert_close(
+                flat_2d[c_start:c_start + expected_comp[s_i]].float(), comp_deq[s_i], atol=1e-2, rtol=1e-2)
+
+    # Sparse indices check (prefix mode and topk mode).
+    tok_seq = torch.cat([torch.full((q, ), i, dtype=torch.long, device='cuda') for i, q in enumerate(kept_q)])
+    tok_pos = torch.cat([torch.arange(q, dtype=torch.long, device='cuda') for q in kept_q])
+    uncomp_t = torch.tensor(expected_uncomp, dtype=torch.int32, device='cuda')
+    comp_topk = None
+    comp_w = max(expected_comp)
+    if ratio == 1:
+        comp_topk = torch.full((sum(kept_q), 4), -1, dtype=torch.int32, device='cuda')
+        comp_topk[:, 0] = 0
+        comp_topk[:, 1] = 15
+        comp_w = 4
+    idx, tlen = build_prefill_sparse_indices(
+        sp_t, kv_t, tok_seq, tok_pos, cu_k, uncomp_t, W,
+        compress_ratio=ratio, compress_topk=comp_topk, compress_width=comp_w, kv_floor=fl_t,
+    )
+    # seq 0 pos 0: only 1 visible window entry (raw[0] at cu=0).
+    assert idx[0, 0, :2].tolist() == [0, -1]
+    # seq 0 pos 127: 128 visible window entries [0..127].
+    assert idx[127, 0, :W].tolist() == list(range(W))
+    # seq 1 pos 0: 128 visible window entries [1..127] (prev) + [128] (raw[0]).
+    r1 = 128
+    assert idx[r1, 0, :W].tolist() == [s1 + 1 + j for j in range(W)]
+    # seq 2 pos 0: 41 visible window entries [0..40] (40 prev + 1 raw).
+    r2 = 128 + 40
+    assert idx[r2, 0, :42].tolist() == [s2 + j for j in range(41)] + [-1]
+    # seq 2 pos 19: 60 visible window entries [0..59].
+    assert idx[r2 + 19, 0, :61].tolist() == [s2 + j for j in range(60)] + [-1]
+    if ratio == 1:
+        assert idx[0, 0, W:W + 3].tolist() == [128, 143, -1]
+        assert idx[r1, 0, W:W + 3].tolist() == [s1 + 168, s1 + 183, -1]
+        assert tlen[0].item() == min(W + 373, idx.size(-1))
+
+
+def test_kv_floor_zeros_matches_none():
+    """kv_floor=zeros matches kv_floor=None bitwise for both kernels."""
+    from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
+    from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import build_prefill_sparse_indices
+
+    torch.manual_seed(1210)
+    W = WINDOW_SIZE
+    win_cache = torch.zeros((2, W, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    _pack_window_slice(torch.randn((W, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5, win_cache, 0, 200)
+    _pack_window_slice(torch.randn((50, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5, win_cache, 1, 0)
+    slot = torch.tensor([0, 1], dtype=torch.long, device='cuda')
+    kv_t = torch.tensor([340, 66], dtype=torch.int32, device='cuda')
+    q_t = torch.tensor([12, 16], dtype=torch.int32, device='cuda')
+    sp_t = torch.tensor([328, 50], dtype=torch.int32, device='cuda')
+    raw_kv = torch.randn((28, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+    bo = torch.zeros((2, 1), dtype=torch.int32, device='cuda')
+    zeros = torch.zeros(2, dtype=torch.int64, device='cuda')
+
+    f_none, cu_none = flatten_v4_kv(win_cache, bo, kv_t, W, 0, 406, 200,
+                                    slot=slot, raw_kv=raw_kv, raw_kv_lens=q_t, start_pos=sp_t)
+    f_zero, cu_zero = flatten_v4_kv(win_cache, bo, kv_t, W, 0, 406, 200,
+                                    slot=slot, raw_kv=raw_kv, raw_kv_lens=q_t, start_pos=sp_t, kv_floor=zeros)
+    assert torch.equal(cu_none, cu_zero)
+    n = int(cu_none[-1].item())
+    assert torch.equal(f_none[:n], f_zero[:n])
+
+    tok_seq = torch.cat([torch.zeros(12, dtype=torch.long, device='cuda'),
+                         torch.ones(16, dtype=torch.long, device='cuda')])
+    tok_pos = torch.cat([torch.arange(12, dtype=torch.long, device='cuda'),
+                         torch.arange(16, dtype=torch.long, device='cuda')])
+    uncomp = torch.tensor([140, 66], dtype=torch.int32, device='cuda')
+    i_none, l_none = build_prefill_sparse_indices(sp_t, kv_t, tok_seq, tok_pos, cu_none, uncomp, W)
+    i_zero, l_zero = build_prefill_sparse_indices(sp_t, kv_t, tok_seq, tok_pos, cu_zero, uncomp, W, kv_floor=zeros)
+    assert torch.equal(i_none, i_zero) and torch.equal(l_none, l_zero)
+
+
+@pytest.mark.parametrize('ratio', [0, 1])
+def test_v41_build_replay_and_attention_ragged_poisoned_window(ratio: int):
+    """V41AttentionMetadata.build_replay sizes flat KV via sum_uncomp, ignores poisoned window, and updates ring."""
+    torch.manual_seed(1220 + ratio)
+    W = WINDOW_SIZE
+    orig_q = [256, 32, 16]
+    kv_lens = [320, 200, 16]
+    kept_q = [128, 32, 16]
+    floors = [192, 0, 0]
+    slot = torch.tensor([1, 0, 2], dtype=torch.long, device='cuda')
+
+    max_blocks = math.ceil(max(kv_lens) / BLOCK_SIZE)
+    bo = torch.arange(3 * max_blocks, dtype=torch.int32, device='cuda').view(3, max_blocks)
+    full_meta = _make_step_meta(orig_q, kv_lens, bo, slot, is_decoding=False)
+    orig_q_before = full_meta.q_seqlens.clone()
+
+    kept_q_t = torch.tensor(kept_q, dtype=torch.int32, device='cuda')
+    floor_t = torch.tensor(floors, dtype=torch.int64, device='cuda')
+    replay_meta = V41AttentionMetadata.build_replay(full_meta, kept_q_t, floor_t, slot, window_size=W)
+    replay_meta_host = V41AttentionMetadata.build_replay(
+        full_meta, kept_q_t, floor_t, slot, window_size=W, max_q_seqlen=128, sum_uncompressed_kv=304)
+    assert torch.equal(full_meta.q_seqlens, orig_q_before)
+    assert full_meta.kv_floor is None
+    assert replay_meta.max_q_seqlen == 128
+    # sum_uncomp = 128 + (128 + 32) + 16 = 304 (strictly smaller than sum_kv = 536).
+    assert replay_meta.get_ratio_meta(0).prefill.total_flat_kv_tokens == 304
+    assert replay_meta_host.get_ratio_meta(0).prefill.total_flat_kv_tokens == 304
+    assert replay_meta.get_ratio_meta(1).prefill.total_flat_kv_tokens == 304 + sum(kv_lens)
+
+    win_cache = torch.zeros((3, W, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    _poison_fp8_window(win_cache, 1)  # trimmed seq 0 poisoned
+    prev1 = torch.randn((128, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+    _pack_window_slice(prev1, win_cache, 0, 200 - 32 - 128)  # [40..167]
+    win0_deq = _dequant_v4_fp8_584(win_cache[0])
+    prev1_deq = win0_deq[(torch.arange(128, device='cuda') + 40) % W]
+
+    comp_cache = None
+    idx_out = None
+    comp_deq_per_seq: list[torch.Tensor] = []
+    total_kept = sum(kept_q)
+    if ratio == 1:
+        comp_cache = torch.zeros((3 * max_blocks, BLOCK_SIZE, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+        for s_i, kvl in enumerate(kv_lens):
+            ckv = torch.randn((kvl, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+            fill_compressed_kv(
+                ckv, None, torch.tensor([0, kvl], dtype=torch.int32, device='cuda'),
+                torch.tensor([kvl], dtype=torch.int32, device='cuda'),
+                bo[s_i:s_i + 1], 1, BLOCK_SIZE, kvl, fp8_cache=comp_cache, is_decoding=False,
+            )
+            comp_deq_per_seq.append(
+                _dequant_v4_fp8_584(comp_cache[bo[s_i].long()]).reshape(-1, HEAD_DIM)[:kvl])
+        idx_k = torch.randn((max(kv_lens), INDEX_HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+        idx_cache = torch.zeros((3 * max_blocks, BLOCK_SIZE, 1, INDEX_HEAD_DIM + 4), dtype=torch.uint8, device='cuda')
+        kv_v, ks_v = _get_v4_packed_index_cache_views(idx_cache, INDEX_HEAD_DIM)
+        for s_i, kvl in enumerate(kv_lens):
+            fill_compressed_kv(
+                idx_k[:kvl], kv_v, torch.tensor([0, kvl], dtype=torch.int32, device='cuda'),
+                torch.tensor([kvl], dtype=torch.int32, device='cuda'),
+                bo[s_i:s_i + 1], 1, BLOCK_SIZE, kvl, kv_scale_cache=ks_v, is_decoding=False,
+            )
+        src = V41IndexerRunner(index_topk=32, compress_ratio=1, is_candidate_source=True,
+                               candidate_topk_blocks=16, candidate_block_size=8)
+        dst = V41IndexerRunner(index_topk=32, compress_ratio=1, uses_candidates=True,
+                               candidate_topk_blocks=16, candidate_block_size=8)
+        qi = torch.randn((1, total_kept, 32, INDEX_HEAD_DIM), dtype=torch.bfloat16, device='cuda')
+        wi = torch.randn((1, total_kept, 32), dtype=torch.float32, device='cuda') * 0.1
+        _, cand = src(qi, wi, idx_cache, replay_meta)
+        idx_out, _ = dst(qi, wi, idx_cache, replay_meta, candidate_blocks=cand)
+        _assert_left_packed(idx_out.indices_in_kvcache, idx_out.topk_length)
+
+    q_kept = torch.randn((1, total_kept, 16, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+    kv_kept = torch.randn((1, total_kept, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+    sink = torch.randn((16, ), dtype=torch.float32, device='cuda') * 0.2
+    runner = V41AttentionRunner(head_dim=HEAD_DIM, scale=HEAD_DIM**-0.5, window_size=W, compress_ratio=ratio)
+
+    out = runner(q_kept, kv_kept, sink, replay_meta, win_cache, comp_cache, slot, index_out=idx_out)
+    assert out.shape == (1, total_kept, 16, HEAD_DIM)
+    assert torch.isfinite(out).all(), 'poisoned window leaked into attention output'
+
+    # Spot-check against exact FP32 reference (first & last kept row of each sequence).
+    offsets = [0, 128, 160]
+    for s_i, (off, kq, kvl) in enumerate(zip(offsets, kept_q, kv_lens)):
+        for pos in (0, kq - 1):
+            row = off + pos
+            if s_i == 0:
+                win_vis = kv_kept[0, off:off + pos + 1].float()
+            elif s_i == 1:
+                win_vis = torch.cat([prev1_deq[pos + 1:], kv_kept[0, off:off + pos + 1].float()], dim=0)
+            else:
+                win_vis = kv_kept[0, off:off + pos + 1].float()
+            if ratio == 1:
+                n_sel = int(idx_out.topk_length[row].item())
+                sel = idx_out.indices_in_kvcache[row, :n_sel].long()
+                assert (sel < (kvl - kq + pos + 1)).all()
+                kv_vis = torch.cat([win_vis, comp_deq_per_seq[s_i][sel]], dim=0)
+            else:
+                kv_vis = win_vis
+            ref = _ref_sparse_attn(q_kept[0, row], kv_vis, sink)
+            torch.testing.assert_close(out[0, row].float(), ref, atol=0.05, rtol=0.05)
+
+    # Ring buffer after replay: slot 1 fully overwritten with [192..319] (no NaN left), slot 0 has [72..199].
+    win_deq = _dequant_v4_fp8_584(win_cache)
+    slot1_deq = win_deq[1][(torch.arange(W, device='cuda') + 192) % W]
+    assert torch.isfinite(slot1_deq).all()
+    torch.testing.assert_close(slot1_deq, kv_kept[0, :128].float(), atol=0.1, rtol=0.1)
+    slot0_old = win_deq[0][(torch.arange(96, device='cuda') + 72) % W]
+    torch.testing.assert_close(slot0_old, prev1_deq[32:], atol=1e-4, rtol=1e-4)
+    slot0_new = win_deq[0][(torch.arange(32, device='cuda') + 168) % W]
+    torch.testing.assert_close(slot0_new, kv_kept[0, 128:160].float(), atol=0.1, rtol=0.1)
+
+    # Subsequent decode step works cleanly with the updated ring buffers.
+    dec_kv_lens = [321, 201, 17]
+    max_b_d = math.ceil(max(dec_kv_lens) / BLOCK_SIZE)
+    bo_d = torch.arange(3 * max_b_d, dtype=torch.int32, device='cuda').view(3, max_b_d)
+    if ratio == 1 and max_b_d > max_blocks:
+        comp_d = torch.zeros((3 * max_b_d, BLOCK_SIZE, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+        for s_i in range(3):
+            comp_d[bo_d[s_i, :max_blocks].long()] = comp_cache[bo[s_i].long()]
+    else:
+        comp_d = comp_cache
+    dec_meta = _make_step_meta([1, 1, 1], dec_kv_lens, bo_d, slot, is_decoding=True)
+    q_dec = torch.randn((3, 1, 16, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+    kv_dec = torch.randn((3, 1, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+    out_dec = runner(q_dec, kv_dec, sink, dec_meta, win_cache, comp_d, slot, index_out=None)
+    assert torch.isfinite(out_dec).all()
+
+
+def test_v41_build_replay_multi_chunk_and_validation():
+    """Multi-chunk 256+256+16 replay transitions cleanly to untrimmed tail chunk; invalid args raise ValueError."""
+    torch.manual_seed(1250)
+    W = WINDOW_SIZE
+    slot = torch.tensor([0], dtype=torch.long, device='cuda')
+    bo = torch.arange(9, dtype=torch.int32, device='cuda').view(1, 9)
+    win_cache = torch.zeros((1, W, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    _poison_fp8_window(win_cache, 0)
+
+    runner = V41AttentionRunner(head_dim=HEAD_DIM, scale=HEAD_DIM**-0.5, window_size=W, compress_ratio=0)
+    sink = torch.zeros((16, ), dtype=torch.float32, device='cuda')
+    kv_all = torch.randn((528, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+    q_all = torch.randn((528, 16, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.4
+
+    # Chunk 1: [0..255] trimmed to [128..255]
+    m1 = V41AttentionMetadata.build_replay(
+        _make_step_meta([256], [256], bo, slot, False),
+        torch.tensor([128], device='cuda'), torch.tensor([128], device='cuda'), slot, window_size=W)
+    assert torch.isfinite(runner(q_all[128:256].unsqueeze(0), kv_all[128:256].unsqueeze(0),
+                                 sink, m1, win_cache, None, slot)).all()
+
+    # Chunk 2: [256..511] trimmed to [384..511]
+    m2 = V41AttentionMetadata.build_replay(
+        _make_step_meta([256], [512], bo, slot, False),
+        torch.tensor([128], device='cuda'), torch.tensor([384], device='cuda'), slot, window_size=W)
+    assert torch.isfinite(runner(q_all[384:512].unsqueeze(0), kv_all[384:512].unsqueeze(0),
+                                 sink, m2, win_cache, None, slot)).all()
+    prev2_deq = _dequant_v4_fp8_584(win_cache[0])[(torch.arange(W, device='cuda') + 384) % W]
+
+    # Chunk 3 (untrimmed tail): [512..527], floor=0 -> reads [384..511] from win_cache!
+    m3 = V41AttentionMetadata.build_replay(
+        _make_step_meta([16], [528], bo, slot, False),
+        torch.tensor([16], device='cuda'), torch.tensor([0], device='cuda'), slot, window_size=W)
+    out3 = runner(q_all[512:528].unsqueeze(0), kv_all[512:528].unsqueeze(0), sink, m3, win_cache, None, slot)
+    ref_last = _ref_sparse_attn(q_all[527], torch.cat([prev2_deq[16:], kv_all[512:528].float()], dim=0), sink)
+    torch.testing.assert_close(out3[0, 15].float(), ref_last, atol=0.05, rtol=0.05)
+
+    # Defensive kv_floor > start_pos clamps prev_window_len to 0 without error.
+    m_over = V41AttentionMetadata.build_replay(
+        _make_step_meta([16], [528], bo, slot, False),
+        torch.tensor([16], device='cuda'), torch.tensor([999], device='cuda'), slot, window_size=W)
+    assert m_over.prefill_shared.uncompressed_kv_lens.tolist() == [16]
+
+    # Validation checks.
+    dec_meta = _make_step_meta([1], [10], bo, slot, is_decoding=True)
+    with pytest.raises(ValueError, match='prefill'):
+        V41AttentionMetadata.build_replay(dec_meta, torch.tensor([1], device='cuda'),
+                                          torch.tensor([0], device='cuda'), slot)
+    pre_meta = _make_step_meta([16], [16], bo, slot, is_decoding=False)
+    with pytest.raises(ValueError, match='window_size'):
+        V41AttentionMetadata.build_replay(pre_meta, torch.tensor([16], device='cuda'),
+                                          torch.tensor([0], device='cuda'), slot, window_size=0)
+    with pytest.raises(ValueError, match='kept_q_seqlens'):
+        V41AttentionMetadata.build_replay(pre_meta, torch.tensor([8, 8], device='cuda'),
+                                          torch.tensor([0], device='cuda'), slot)
+    with pytest.raises(ValueError, match='kv_floor'):
+        V41AttentionMetadata.build_replay(pre_meta, torch.tensor([16], device='cuda'),
+                                          torch.tensor([0, 0], device='cuda'), slot)

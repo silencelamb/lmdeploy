@@ -269,6 +269,7 @@ def model_forward(
     cache_inputs: CacheCheckpointInputs | None = None,
     *,
     decode_warmup_kwargs: dict | None = None,
+    require_all_logits: bool = False,
 ):
     """Perform model forward."""
     compact = inputs.ssm_state_meta
@@ -295,6 +296,7 @@ def model_forward(
             kv_caches=cache_engine.gpu_cache,
             state_caches=state_cache_engine.state_caches,
             kv_quant_policy=cache_engine.cache_config.quant_policy,
+            require_all_logits=require_all_logits,
         )
 
         # Attach operator-owned block caches and configured state caches.
@@ -731,7 +733,11 @@ class BaseModelAgent:
         if memdecode_agent is not None and return_logits:
             raise RuntimeError('MemDecode does not support returned prompt logits yet.')
 
-        ret = await self.async_forward(inputs, cache_inputs=cache_inputs)
+        ret = await self.async_forward(
+            inputs,
+            cache_inputs=cache_inputs,
+            require_all_logits=return_logits or memdecode_agent is not None,
+        )
         if self._is_prefill_input_logprobs(inputs):
             # This is the only lm-head projection for scoring: return before
             # the ordinary all/sampling-logits projection below.
@@ -1978,7 +1984,7 @@ class BaseModelAgent:
                 self.memdecode_agent.build_cache_engine(self.cache_stream)
 
     def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None,
-                      *, decode_warmup_kwargs: dict | None = None):
+                      *, decode_warmup_kwargs: dict | None = None, require_all_logits: bool = False):
         output = model_forward(
             self.patched_model,
             inputs,
@@ -1988,18 +1994,22 @@ class BaseModelAgent:
             stream=self.stream,
             cache_inputs=cache_inputs,
             decode_warmup_kwargs=decode_warmup_kwargs,
+            require_all_logits=require_all_logits,
         )
         return output
 
-    async def async_forward(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None):
+    async def async_forward(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None,
+                            *, require_all_logits: bool = False):
         """Model forward.
 
         Args:
             inputs (ModelInputs): Persistent model execution inputs.
             cache_inputs (CacheCheckpointInputs | None): One-forward cache
                 checkpoint operations.
+            require_all_logits (bool): Whether callers consume hidden states
+                beyond each sequence's final token.
         """
-        output = self._forward_impl(inputs, cache_inputs=cache_inputs)
+        output = self._forward_impl(inputs, cache_inputs=cache_inputs, require_all_logits=require_all_logits)
         await asyncio.sleep(0)
         return output
 

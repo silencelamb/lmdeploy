@@ -54,6 +54,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
     prefill_window: _V4PrefillWindowMeta | None = None
     prefill_shared: _V4PrefillSharedMeta | None = None
     ratio_meta: dict[int, _V4RatioMeta] = field(default_factory=dict)
+    kv_floor: torch.Tensor | None = None
 
     def get_ratio_meta(self, ratio: int) -> _V4RatioMeta:
         ratio_meta = self.ratio_meta.get(ratio)
@@ -136,6 +137,69 @@ class V41AttentionMetadata(V4AttentionMetadata):
             else:
                 cls._precompute_prefill(meta, window_size, slot.to(torch.long))
         return meta
+
+    @classmethod
+    def build_replay(
+        cls,
+        meta: V41AttentionMetadata,
+        kept_q_seqlens: torch.Tensor,
+        kv_floor: torch.Tensor,
+        slot: torch.Tensor,
+        window_size: int = 128,
+        *,
+        max_q_seqlen: int | None = None,
+        sum_uncompressed_kv: int | None = None,
+    ) -> V41AttentionMetadata:
+        """Build trimmed prefill metadata for decoder SWA bounded replay.
+
+        Retains full ``kv_seqlens`` and ``block_offsets`` for compressed KV and
+        indexer scoring while replacing ``q_seqlens`` with ``kept_q_seqlens``
+        and flooring sliding-window reads at ``kv_floor`` so trimmed sequences
+        do not read skipped ring-buffer slots in ``window_state_fp8``.
+        """
+        if meta.is_decoding:
+            raise ValueError('V41AttentionMetadata.build_replay is only supported for prefill.')
+        if window_size <= 0:
+            raise ValueError(f'window_size must be positive, got {window_size}.')
+
+        kv_seqlens = meta.kv_seqlens
+        device = kv_seqlens.device
+        bsz = kv_seqlens.numel()
+        kept_q = kept_q_seqlens.to(device=device, dtype=meta.q_seqlens.dtype).contiguous()
+        if kept_q.numel() != bsz:
+            raise ValueError(f'kept_q_seqlens length {kept_q.numel()} != batch size {bsz}.')
+        kv_floor_t = kv_floor.to(device=device, dtype=torch.long).clamp_min(0).contiguous()
+        if kv_floor_t.numel() != bsz:
+            raise ValueError(f'kv_floor length {kv_floor_t.numel()} != batch size {bsz}.')
+
+        cu_q = torch.zeros(bsz + 1, dtype=torch.int32, device=device)
+        if bsz > 0:
+            torch.cumsum(kept_q.to(torch.int32), dim=0, out=cu_q[1:])
+        if max_q_seqlen is None:
+            max_q_seqlen = int(kept_q.max().item()) if bsz > 0 else 0
+        start_pos = (kv_seqlens.to(torch.long) - kept_q.to(torch.long)).clamp_min(0)
+
+        replay = cls(
+            is_decoding=False,
+            block_offsets=meta.block_offsets,
+            cu_q_seqlens=cu_q,
+            kv_seqlens=kv_seqlens,
+            q_seqlens=kept_q,
+            max_kv_seqlen=meta.max_kv_seqlen,
+            max_q_seqlen=int(max_q_seqlen),
+            block_size=meta.block_size,
+            sum_kv_seqlen=meta.sum_kv_seqlen,
+            cu_seqlens_k=meta.cu_seqlens_k,
+            start_pos=start_pos,
+        )
+        cls._precompute_prefill(
+            replay,
+            window_size,
+            slot.to(device=device, dtype=torch.long),
+            kv_floor=kv_floor_t,
+            sum_uncompressed_kv=sum_uncompressed_kv,
+        )
+        return replay
 
     @staticmethod
     def _build_index_score_meta(
@@ -220,14 +284,26 @@ class V41AttentionMetadata(V4AttentionMetadata):
                 meta, ratio, num_compressed, block_offsets)
 
     @staticmethod
-    def _precompute_prefill(meta: V41AttentionMetadata, window_size: int, slot: torch.Tensor) -> None:
+    def _precompute_prefill(
+        meta: V41AttentionMetadata,
+        window_size: int,
+        slot: torch.Tensor,
+        kv_floor: torch.Tensor | None = None,
+        sum_uncompressed_kv: int | None = None,
+    ) -> None:
         kv_seqlens = meta.kv_seqlens
         q_seqlens = meta.q_seqlens
         start_pos = meta.start_pos
         bsz = kv_seqlens.numel()
         device = kv_seqlens.device
 
-        prev_window_lens = start_pos.clamp(max=window_size)
+        if kv_floor is not None:
+            kv_floor_l = kv_floor.to(device=device, dtype=torch.long).clamp_min(0).contiguous()
+            prev_window_lens = (start_pos - kv_floor_l).clamp(min=0, max=window_size)
+            meta.kv_floor = kv_floor_l
+        else:
+            prev_window_lens = start_pos.clamp(max=window_size)
+            meta.kv_floor = None
         raw_kv_lens = q_seqlens.to(torch.long)
         uncompressed_kv_lens = prev_window_lens + raw_kv_lens
 
@@ -235,6 +311,12 @@ class V41AttentionMetadata(V4AttentionMetadata):
         sum_kv = meta.sum_kv_seqlen or 0
         max_q = meta.max_q_seqlen or 0
         max_unkv = min(window_size, max_kv) + max_q
+        if sum_uncompressed_kv is not None:
+            sum_uncomp = min(sum_kv, max(int(sum_uncompressed_kv), 0))
+        elif kv_floor is not None:
+            sum_uncomp = int(uncompressed_kv_lens.sum().item()) if bsz > 0 else 0
+        else:
+            sum_uncomp = sum_kv
 
         if bsz > 0 and max_q > 0:
             token_meta = build_prefill_token_meta(q_seqlens, meta.cu_q_seqlens)
@@ -256,7 +338,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
             torch.cumsum(flat_kv_lens_r0, dim=0, out=cu_seqlens_k_r0[1:])
         meta.get_ratio_meta(0).prefill = _V4PrefillRatioMeta(
             max_flat_kv_len=max_unkv,
-            total_flat_kv_tokens=sum_kv,
+            total_flat_kv_tokens=sum_uncomp,
             flat_kv_lens=flat_kv_lens_r0,
             cu_seqlens_k=cu_seqlens_k_r0,
         )
@@ -277,7 +359,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
             ratio_meta = meta.get_ratio_meta(ratio)
             ratio_meta.prefill = _V4PrefillRatioMeta(
                 max_flat_kv_len=max_unkv + max_kv // ratio,
-                total_flat_kv_tokens=sum_kv + sum_kv // ratio,
+                total_flat_kv_tokens=sum_uncomp + sum_kv // ratio,
                 compress_width=max_kv // ratio,
                 flat_kv_lens=flat_kv_lens,
                 cu_seqlens_k=cu_seqlens_k,
@@ -497,6 +579,7 @@ class V41AttentionRunner:
             raw_kv=raw_kv,
             raw_kv_lens=meta.q_seqlens,
             start_pos=meta.start_pos,
+            kv_floor=meta.kv_floor,
         )
 
         prefill_window = meta.prefill_window
@@ -514,6 +597,7 @@ class V41AttentionRunner:
             compress_ratio=self.compress_ratio,
             compress_topk=compress_topk,
             compress_width=compress_width,
+            kv_floor=meta.kv_floor,
         )
 
         q_flat, padded_sink, orig_heads = _pad_query_heads(q_3d, attn_sink)

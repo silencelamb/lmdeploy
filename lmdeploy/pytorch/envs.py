@@ -305,6 +305,9 @@ with set_envs():
     )
     v41_moe_autotune = env_to_bool('LMDEPLOY_V41_MOE_AUTOTUNE', False)
     v41_moe_autotune_cache = os.getenv('LMDEPLOY_V41_MOE_AUTOTUNE_CACHE', None)
+    # Opt-in DeepSeek-V4.1 decoder SWA bounded replay at the last KV-source layer (cut=20).
+    v41_decoder_replay = env_to_bool('LMDEPLOY_V41_DECODER_REPLAY', False)
+    v41_decoder_replay_min_dropped = max(0, env_to_int('LMDEPLOY_V41_DECODER_REPLAY_MIN_DROPPED', 64))
 
 
 def get_all_envs():

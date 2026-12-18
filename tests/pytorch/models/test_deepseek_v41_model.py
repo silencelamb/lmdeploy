@@ -1915,3 +1915,337 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
             torch.cuda.synchronize()
         finally:
             _close_model_engram_tables(model)
+
+
+def _clone_state_and_block_caches(state_view, block_caches):
+    new_data = {}
+    for k, v in state_view._data.items():
+        if isinstance(v, dict):
+            new_data[k] = {lid: t.clone() for lid, t in v.items()}
+        else:
+            new_data[k] = v.clone()
+    new_bc = {k: t.clone() for k, t in block_caches.items()}
+    return type(state_view)(new_data), new_bc
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+class TestDeepseekV41C12aDecoderReplay:
+    _init_deterministic_tiny_model = TestDeepseekV41TinyForward._init_deterministic_tiny_model
+    _allocate_caches = TestDeepseekV41TinyForward._allocate_caches
+    _run_step = TestDeepseekV41TinyForward._run_step
+
+    def test_decoder_replay_guards_and_plumbing(self, monkeypatch):
+        """Verify all 11 C12a disable guards plus StepContext / BaseModelAgent return_logits plumbing."""
+        import asyncio
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch import envs
+        from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+        from lmdeploy.pytorch.config import CacheConfig
+        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+        from lmdeploy.pytorch.model_inputs import ModelInputs, StepContext
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+
+        device = torch.device('cuda:0')
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[])
+        model, ctx_mgr = self._init_deterministic_tiny_model(cfg, device, enable_return_routed_experts=False)
+        st, bc = self._allocate_caches(model, cfg, device, num_blocks=8, num_slots=2)
+
+        def _make_meta(q_len: int = 200, *, is_decoding: bool = False):
+            toks = [i % 250 + 3 for i in range(q_len)]
+            ctx, kw = _make_batch_step(
+                toks, [q_len], [q_len], [0], [[1, 2, 3, 4]], st, bc, device, is_decoding=is_decoding, num_gpu_blocks=8
+            )
+            meta = V41AttentionMetadata.from_step_context(
+                kw['attn_metadata'], ctx, window_size=128, slot=kw['state_ids']
+            )
+            return ctx, kw['state_ids'], meta
+
+        ctx, sids, meta = _make_meta(200)
+        # Stub build_replay so guard checks stay decoupled from kernel layout details.
+        sentinel_meta = object()
+        monkeypatch.setattr(V41AttentionMetadata, 'build_replay', classmethod(lambda cls, *a, **k: sentinel_meta))
+        monkeypatch.setattr(envs, 'v41_decoder_replay', False)
+        monkeypatch.setattr(envs, 'v41_decoder_replay_min_dropped', 64)
+
+        # 1. Default env flag off.
+        assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+        monkeypatch.setattr(envs, 'v41_decoder_replay', True)
+        # Baseline enabled succeeds.
+        plan = model._build_decoder_replay_plan(ctx, meta, sids, 1)
+        assert plan is not None and plan[0] == 2 and plan[1].numel() == 128 and plan[2] is sentinel_meta
+
+        # 2. Decoding and stream capture.
+        ctx_d, sids_d, meta_d = _make_meta(1, is_decoding=True)
+        assert model._build_decoder_replay_plan(ctx_d, meta_d, sids_d, 1) is None
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+            assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+
+        # 3 & 4. Routed experts / deterministic.
+        for attr in ('enable_return_routed_experts', 'enable_deterministic'):
+            setattr(model, attr, True)
+            assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+            setattr(model, attr, False)
+
+        # 5, 6, 7. require_all_logits, has_logits_indices, dp_meta.
+        for attr, val in (
+            ('require_all_logits', True),
+            ('has_logits_indices', True),
+            ('dp_meta', SimpleNamespace(dp_is_decoding=False)),
+            ('enable_microbatch', True),
+        ):
+            prev = getattr(ctx, attr)
+            setattr(ctx, attr, val)
+            assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+            setattr(ctx, attr, prev)
+
+        # 8. DCP > 1.
+        with monkeypatch.context() as mp:
+            mp.setattr(v41_model_mod, 'get_dcp_world_rank', lambda: (2, 0))
+            assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+
+        # 9. Static arch: n_layers <= cut + 1, non-r=1 >= cut, Engram >= cut.
+        model._decoder_replay_cut = 3
+        assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+        model._decoder_replay_cut = 2
+        model.layers[3].attn.compress_ratio = 2
+        assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+        model.layers[3].attn.compress_ratio = 1
+        model.engram_layout = SimpleNamespace(layer_ids=(1, 3))
+        assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+        model.engram_layout = None
+
+        # 10. max_q_seqlen <= window_size (zero-sync: must not call .tolist()) and total_dropped < min_dropped.
+        ctx_s, sids_s, meta_s = _make_meta(128)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, 'tolist', lambda _self: (_ for _ in ()).throw(AssertionError('host sync!')))
+            assert model._build_decoder_replay_plan(ctx_s, meta_s, sids_s, 1) is None
+        ctx_191, sids_191, meta_191 = _make_meta(191)  # dropped = 63 < 64
+        assert model._build_decoder_replay_plan(ctx_191, meta_191, sids_191, 1) is None
+        ctx_192, sids_192, meta_192 = _make_meta(192)  # dropped = 64 == 64
+        assert model._build_decoder_replay_plan(ctx_192, meta_192, sids_192, 1) is not None
+
+        # 11. target_aux_hidden_state_layers.
+        model._has_target_aux_hidden_states = True
+        assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+        model._has_target_aux_hidden_states = False
+        model.target_aux_hidden_state_layers = (2, 3)
+        assert model._build_decoder_replay_plan(ctx, meta, sids, 1) is None
+        delattr(model, 'target_aux_hidden_state_layers')
+
+        # StepContext.new / build_context plumbing for require_all_logits and has_logits_indices.
+        from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder
+        from lmdeploy.pytorch.model_inputs import step_ctx_manager
+
+        mcfg = DeepseekV41ModelConfigBuilder.build(cfg, tp=1)
+        ccfg = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=2, num_gpu_blocks=8, window_size=-1)
+        ccfg.kernel_block_size = 64
+        mi = ModelInputs(
+            input_ids=torch.tensor([[1, 2, 3]], dtype=torch.long, device=device),
+            seq_length=torch.tensor([3], dtype=torch.long, device=device),
+            history_lengths=torch.tensor([0], dtype=torch.long, device=device),
+            block_offsets=torch.tensor([[1]], dtype=torch.long, device=device),
+            is_decoding=False,
+            num_ignored_history=torch.tensor([0], dtype=torch.long, device=device),
+            max_q_seqlen=3,
+            max_kv_seqlen=3,
+            sum_kv_seqlen=3,
+            logits_indices=None,
+        )
+        with step_ctx_manager(ctx_mgr):
+            sc0 = StepContext.new(mi, mcfg, ccfg, kv_caches=[])
+            assert sc0.require_all_logits is False and sc0.has_logits_indices is False
+            mi_lp = mi.clone(logits_indices=torch.tensor([0, 1], dtype=torch.long, device=device))
+            sc1 = ctx_mgr.build_context(mi_lp, mcfg, ccfg, kv_caches=[], require_all_logits=True)
+            assert sc1.require_all_logits is True and sc1.has_logits_indices is True
+
+        # BaseModelAgent._async_model_forward plumbing (return_logits and memdecode_agent).
+        seen_flags: list[bool] = []
+        fake_agent = object.__new__(BaseModelAgent)
+        fake_agent.memdecode_agent = None
+        fake_agent._postprocess_forward_output = lambda ret, _inp: ret
+        fake_agent.spec_agent = SimpleNamespace(update_main_model_outputs=lambda ret, _inp: (ret['hidden_states'], ret))
+        fake_agent.get_logits = lambda h: h
+
+        async def _fake_async_forward(_inputs, cache_inputs=None, *, require_all_logits=False):
+            seen_flags.append(require_all_logits)
+            return {'hidden_states': torch.zeros(1, 3, 4, device=device)}
+
+        async def _fake_fuse(**kwargs):
+            return kwargs['base_output']
+
+        fake_agent.async_forward = _fake_async_forward
+        asyncio.run(fake_agent._async_model_forward(mi, return_logits=False))
+        asyncio.run(fake_agent._async_model_forward(mi, return_logits=True))
+        fake_agent.memdecode_agent = SimpleNamespace(fuse_with_base=_fake_fuse)
+        asyncio.run(fake_agent._async_model_forward(mi, return_logits=False))
+        assert seen_flags == [False, True, True]
+
+    def test_decoder_replay_ragged_kv_parity_and_poisoned_window(self, tmp_path, monkeypatch):
+        """Verify ragged batch (q=200 trimmed + q=50 untrimmed), poisoned window skip, and exact KV/index writes."""
+        from lmdeploy.pytorch import envs
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        device = torch.device('cuda:0')
+        ckpt_dir = tmp_path / 'ckpt_rep'
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+        cfg._model_path = str(ckpt_dir)
+
+        model, ctx_mgr = self._init_deterministic_tiny_model(
+            cfg, device, enable_return_routed_experts=False, weight_std=0.02, expert_scale_exp=118
+        )
+        try:
+            _load_model_engram_tables(model, ckpt_dir, tmp_path / 'shm_rep', device)
+            st_ref, bc_ref = self._allocate_caches(model, cfg, device, num_blocks=16, num_slots=4)
+
+            # Seed history for both sequences (seq 0: 40 tokens, seq 1: 20 tokens).
+            monkeypatch.setattr(envs, 'v41_decoder_replay', False)
+            seed_toks = [i % 200 + 5 for i in range(60)]
+            ctx_seed, kw_seed = _make_batch_step(
+                seed_toks, [40, 20], [40, 20], [1, 2], [[1, 2, 3, 4], [5, 6, 0, 0]],
+                st_ref, bc_ref, device, is_decoding=False, num_gpu_blocks=16
+            )
+            with ctx_mgr.context(ctx_seed), torch.inference_mode():
+                _ = model(**kw_seed)
+
+            st_rep, bc_rep = _clone_state_and_block_caches(st_ref, bc_ref)
+            # Poison seq 0's (slot 1) window_state_fp8 on L2 & L3 (at/after cut=2) with NaN.
+            nan_fp8 = torch.full_like(st_rep._data['v41_window_kv_fp8'][2, 1], float('nan'))
+            st_rep._data['v41_window_kv_fp8'][2, 1].copy_(nan_fp8)
+            st_rep._data['v41_window_kv_fp8'][3, 1].copy_(nan_fp8)
+
+            # Ragged chunk: seq 0 q=200 (start=40, kv=240 -> keep 128), seq 1 q=50 (start=20, kv=70 -> keep 50).
+            toks = [(i * 7) % 240 + 3 for i in range(250)]
+            ctx_r, kw_r = _make_batch_step(
+                toks, [200, 50], [240, 70], [1, 2], [[1, 2, 3, 4], [5, 6, 0, 0]],
+                st_ref, bc_ref, device, is_decoding=False, num_gpu_blocks=16
+            )
+            with ctx_mgr.context(ctx_r), torch.inference_mode():
+                h_ref = model(**kw_r)
+
+            recorded: dict[str, list] = {'fwd_kv': [], 'l2_fwd': [], 'l3_fwd': []}
+            orig_fwd_kv = model.layers[2].attn.forward_kv
+            orig_l2_fwd = model.layers[2].attn.forward
+            orig_l3_fwd = model.layers[3].attn.forward
+
+            def _spy_fwd_kv(x, *a, **k):
+                recorded['fwd_kv'].append(x.shape[1])
+                return orig_fwd_kv(x, *a, **k)
+
+            def _spy_l2_fwd(x, *a, **k):
+                recorded['l2_fwd'].append((x.shape[1], k.get('skip_kv_write', False)))
+                return orig_l2_fwd(x, *a, **k)
+
+            def _spy_l3_fwd(x, *a, **k):
+                recorded['l3_fwd'].append(x.shape[1])
+                return orig_l3_fwd(x, *a, **k)
+
+            monkeypatch.setattr(model.layers[2].attn, 'forward_kv', _spy_fwd_kv)
+            monkeypatch.setattr(model.layers[2].attn, 'forward', _spy_l2_fwd)
+            monkeypatch.setattr(model.layers[3].attn, 'forward', _spy_l3_fwd)
+            monkeypatch.setattr(envs, 'v41_decoder_replay', True)
+            monkeypatch.setattr(envs, 'v41_decoder_replay_min_dropped', 64)
+
+            ctx_p, kw_p = _make_batch_step(
+                toks, [200, 50], [240, 70], [1, 2], [[1, 2, 3, 4], [5, 6, 0, 0]],
+                st_rep, bc_rep, device, is_decoding=False, num_gpu_blocks=16
+            )
+            with ctx_mgr.context(ctx_p), torch.inference_mode():
+                h_rep = model(**kw_p)
+
+            assert recorded['fwd_kv'] == [250]
+            assert recorded['l2_fwd'] == [(178, True)]
+            assert recorded['l3_fwd'] == [178]
+            assert h_rep.shape == (1, 250, 256)
+            assert (h_rep[:, :72] == 0).all()
+            assert torch.isfinite(h_rep[:, 72:]).all()
+
+            # L1 (r=2) and L2 (r=1) compressed KV + index K caches (including dropped rows) match bitwise!
+            for cache_name in ('v41_compressed_kv_r2_fp8', 'v41_index_kv_r2',
+                               'v41_compressed_kv_r1_fp8', 'v41_index_kv_r1'):
+                assert torch.equal(bc_rep[cache_name].view(torch.uint8), bc_ref[cache_name].view(torch.uint8)), (
+                    f'Cache mismatch in {cache_name}'
+                )
+
+            # Untrimmed seq 1 in the same ragged batch matches full prefill tightly.
+            cos_s1 = F.cosine_similarity(h_rep[0, 200:].float(), h_ref[0, 200:].float(), dim=-1)
+            assert float(cos_s1.min()) > 0.9999, f'Untrimmed seq1 cos={float(cos_s1.min())}'
+            torch.testing.assert_close(h_rep[0, 200:], h_ref[0, 200:], atol=1e-2, rtol=1e-2)
+            assert torch.equal(
+                st_rep._data['v41_window_kv_fp8'][2:, 2].view(torch.uint8),
+                st_ref._data['v41_window_kv_fp8'][2:, 2].view(torch.uint8),
+            )
+
+            # Subsequent 1-token decode step skips replay and produces finite outputs (seq 1 matches ref).
+            monkeypatch.setattr(model.layers[2].attn, 'forward_kv', orig_fwd_kv)
+            monkeypatch.setattr(model.layers[2].attn, 'forward', orig_l2_fwd)
+            monkeypatch.setattr(model.layers[3].attn, 'forward', orig_l3_fwd)
+            ctx_dr, kw_dr = _make_batch_step(
+                [99, 101], [1, 1], [241, 71], [1, 2], [[1, 2, 3, 4], [5, 6, 0, 0]],
+                st_ref, bc_ref, device, is_decoding=True, num_gpu_blocks=16
+            )
+            ctx_dp, kw_dp = _make_batch_step(
+                [99, 101], [1, 1], [241, 71], [1, 2], [[1, 2, 3, 4], [5, 6, 0, 0]],
+                st_rep, bc_rep, device, is_decoding=True, num_gpu_blocks=16
+            )
+            with torch.inference_mode():
+                with ctx_mgr.context(ctx_dr):
+                    hd_ref = model(**kw_dr)
+                with ctx_mgr.context(ctx_dp):
+                    hd_rep = model(**kw_dp)
+            assert torch.isfinite(hd_rep).all()
+            torch.testing.assert_close(hd_rep[0, 1], hd_ref[0, 1], atol=1e-2, rtol=1e-2)
+        finally:
+            _close_model_engram_tables(model)
+
+    def test_decoder_replay_multi_chunk_and_dim5120_mhc(self, monkeypatch):
+        """Verify multi-chunk prefill (200+200+16) KV parity and dim=5120 fused mHC activation on trimmed L2..L3."""
+        from lmdeploy.pytorch import envs
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+
+        device = torch.device('cuda:0')
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[])
+        model, ctx_mgr = self._init_deterministic_tiny_model(
+            cfg, device, enable_return_routed_experts=False, weight_std=0.02, expert_scale_exp=118
+        )
+        st_ref, bc_ref = self._allocate_caches(model, cfg, device, num_blocks=12, num_slots=2)
+        st_rep, bc_rep = self._allocate_caches(model, cfg, device, num_blocks=12, num_slots=2)
+        all_toks = [(i * 13) % 240 + 3 for i in range(416)]
+        blocks = list(range(1, 9))
+        for flag, (st, bc) in ((False, (st_ref, bc_ref)), (True, (st_rep, bc_rep))):
+            monkeypatch.setattr(envs, 'v41_decoder_replay', flag)
+            pos = 0
+            for q_len in (200, 200, 16):
+                h, _ = self._run_step(
+                    model, ctx_mgr, st, bc, all_toks[pos:pos + q_len], pos, 0, blocks, is_decoding=False
+                )
+                assert torch.isfinite(h).all()
+                pos += q_len
+        for cache_name in ('v41_compressed_kv_r2_fp8', 'v41_index_kv_r2',
+                           'v41_compressed_kv_r1_fp8', 'v41_index_kv_r1'):
+            assert torch.equal(bc_rep[cache_name].view(torch.uint8), bc_ref[cache_name].view(torch.uint8))
+
+        if torch.cuda.get_device_capability()[0] < 9:
+            return
+        cfg_5120 = _make_engram_v41_config(hidden_size=5120, hc_sinkhorn_iters=20, engram_layer_ids=[])
+        m5120, cm5120 = self._init_deterministic_tiny_model(
+            cfg_5120, device, enable_return_routed_experts=False, weight_std=0.01, expert_scale_exp=116
+        )
+        st5, bc5 = self._allocate_caches(m5120, cfg_5120, device, num_blocks=8, num_slots=2)
+        orig_fused = v41_model_mod.shifted_mhc_post_proj_norm
+        fused_tokens: list[int] = []
+
+        def _spy_fused(out, *a, **k):
+            fused_tokens.append(out.shape[1])
+            return orig_fused(out, *a, **k)
+
+        monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', _spy_fused)
+        monkeypatch.setattr(envs, 'v41_decoder_replay', True)
+        h5, _ = self._run_step(m5120, cm5120, st5, bc5, all_toks[:200], 0, 0, [1, 2, 3, 4], is_decoding=False)
+        assert (h5[:, :72] == 0).all()
+        assert torch.isfinite(h5[:, 72:]).all()
+        # T=200 > 128 on L0..L1 (0 fused); trimmed T_kept=128 on L2..L3 (L2 attn->ffn, L2->L3 attn, L3 attn->ffn = 3).
+        assert fused_tokens == [128, 128, 128]
