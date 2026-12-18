@@ -1232,6 +1232,8 @@ class V41Block(nn.Module):
 class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     """DeepSeek-V4.1-Flash causal language model."""
 
+    prefer_pageable_cpu_offload: bool = True
+
     def __init__(
         self,
         config: Any,
@@ -1341,6 +1343,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._load_buffers: dict[str, torch.Tensor] = {}
         self._loaded_checkpoint_keys: set[str] = set()
         self._loaded_external_keys: set[str] = set()
+        self._has_completed_initial_load: bool = False
         self.register_buffer('_l0_hc_attn_fn_sum', None, persistent=False)
         self._shifted_mhc_warmed = False
         self._engram_stream: torch.cuda.Stream | None = None
@@ -1701,12 +1704,29 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         assert cut is not None
         return cut, rows, replay_meta
 
+    def _refresh_derived_weights(self) -> None:
+        """Refresh all cached derived buffers after initial load or online RL updates."""
+        self._refresh_l0_hc_presum()
+        for layer in self.layers:
+            layer.update_weights()
+            layer.ffn.gate.update_weights()
+            for proj in (layer.ffn.shared_experts.w13, layer.ffn.shared_experts.w2):
+                updater = getattr(proj, 'update_weights', None)
+                if updater is not None:
+                    updater()
+            if layer.ffn.experts.gate_up.weight.device.type != 'meta':
+                layer.ffn.experts.update_weights()
+            if layer.attn.compressor is not None:
+                layer.attn.compressor.update_weights()
+
     def update_weights(self):
         if getattr(self.config, 'tie_word_embeddings', False):
             self.head.weight = self.embed.weight
-        self._refresh_l0_hc_presum()
+        self._refresh_derived_weights()
 
     def on_sleep(self, level: int = 1) -> None:
+        if level >= 2:
+            self._load_buffers.clear()
         for layer in self.layers:
             if layer.engram is not None:
                 layer.engram.on_sleep(level)
@@ -2208,19 +2228,15 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """Verify weight pairing/completeness and prepare shifted mHC + Engram stream."""
         if self._load_buffers:
             raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
-        if self._loaded_checkpoint_keys:
+        if self._loaded_checkpoint_keys and not self._has_completed_initial_load:
             missing = self.get_missing_checkpoint_weights(include_external=False)
             if missing:
                 sample = sorted(missing)[:10]
                 raise RuntimeError(
                     f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
                 )
-        self._refresh_l0_hc_presum()
-        for layer in self.layers:
-            layer.update_weights()
-            layer.ffn.gate.update_weights()
-            if layer.attn.compressor is not None:
-                layer.attn.compressor.update_weights()
+            self._has_completed_initial_load = True
+        self._refresh_derived_weights()
         if len(self.layers) == 0:
             return
         dev = self.layers[0].hc_attn_fn.device
@@ -2258,11 +2274,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if weight_name not in params_dict:
             raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
 
-        self._load_buffers[name] = weight
-        if weight_name not in self._load_buffers or scale_name not in self._load_buffers:
+        partner_name = scale_name if name == weight_name else weight_name
+        if partner_name not in self._load_buffers:
+            # Clone so a cross-bucket slice never pins an entire FlattenedTensorBucket.
+            self._load_buffers[name] = weight.clone()
             return
-        w_tensor = self._load_buffers.pop(weight_name)
-        s_tensor = self._load_buffers.pop(scale_name)
+        partner = self._load_buffers.pop(partner_name)
+        w_tensor, s_tensor = (weight, partner) if name == weight_name else (partner, weight)
         dequantized = _dequantize_wo_a_shard(w_tensor, s_tensor, world_size=1, rank=0)
         grouped = dequantized.view(o_groups, -1, dequantized.size(-1)).transpose(-1, -2)
         load_weight(params_dict[weight_name], grouped)

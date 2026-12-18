@@ -58,7 +58,13 @@ from lmdeploy.serve.openai.protocol import (
     UpdateWeightsFromIPCRequest,
 )
 from lmdeploy.tokenizer import Tokenizer
-from lmdeploy.utils import FlattenedTensorBucket, FlattenedTensorMetadata, get_logger, init_custom_process_group
+from lmdeploy.utils import (
+    FlattenedTensorBucket,
+    FlattenedTensorMetadata,
+    get_logger,
+    get_runai_model_uri,
+    init_custom_process_group,
+)
 
 from .dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
 from .inputs_maker import build_inputs_maker
@@ -98,6 +104,11 @@ class _CheckpointReplyMonitor:
                 return super().send(data, *args, **kwargs)
 
         return self.context.socket(socket_type, socket_class=ReplySocket)
+
+
+def _should_reload_engram_on_wakeup() -> bool:
+    """Return whether level-2 wakeup should reload external weights (e.g. Engram tables)."""
+    return getenv('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', '1').strip().lower() not in ('0', 'false', 'no', 'off')
 
 
 @dataclass
@@ -541,6 +552,8 @@ class BaseModelAgent:
         )
         # sleep wakeup state
         self.state: SleepWakeupState = SleepWakeupState(is_sleeping=misc_config.empty_init)
+        self._initial_empty_init: bool = bool(misc_config.empty_init)
+        self._external_weights_ctx: dict[str, Any] | None = None
 
         self._init_runtime_state()
 
@@ -1698,8 +1711,13 @@ class BaseModelAgent:
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
-            load_model_weights(patched_model, model_path, device=device,
-                               runai_config=self.backend_config.model_loader_extra_config)
+            runai_config = self.backend_config.model_loader_extra_config
+            load_model_weights(patched_model, model_path, device=device, runai_config=runai_config)
+            self._external_weights_ctx = dict(
+                model_path=model_path,
+                runai_uri=get_runai_model_uri(model_path) if model_path else None,
+                runai_config=runai_config,
+            )
         if adapters is not None:
             logger.debug(msg_with_rank(rank, 'loading adapters.'))
             add_adapters(patched_model, adapters, dtype=self.model_config.dtype, device=device)
@@ -2106,6 +2124,8 @@ class BaseModelAgent:
                                             (spec_model, draft_weights, 'draft')]:
             if target is None or not target_weights:
                 continue
+            if hasattr(target, '_has_completed_initial_load'):
+                target._has_completed_initial_load = True
             renamed = list(ModelWeightLoader._rename_weights_iterator(target_weights, target))
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
             target.load_weights(iter(renamed))
@@ -2517,16 +2537,24 @@ class BaseModelAgent:
         model = self.patched_model.get_model()
         spec_model = self.spec_agent.get_model()
         # Nonblocking D2H uses pinned host allocations. Their power-of-two
-        # rounding can exceed host capacity for the full GLM DFlash2 pair even
-        # when exact parameter bytes fit. This delivery uses pageable offload;
-        # the existing path for other models and level-2 meta moves is unchanged.
-        non_blocking = not (level == 1 and getattr(spec_model, 'prefer_pageable_cpu_offload', False))
+        # rounding can exceed host capacity for large models (e.g. GLM DFlash2,
+        # DeepSeek-V4.1) even when exact parameter bytes fit. Use pageable CPU
+        # offload whenever either model or spec_model opts in; other models and
+        # level-2 meta moves stay unchanged.
+        prefer_pageable = getattr(model, 'prefer_pageable_cpu_offload', False) or getattr(
+            spec_model, 'prefer_pageable_cpu_offload', False
+        )
+        non_blocking = not (level == 1 and prefer_pageable)
         model.to(device=device, non_blocking=non_blocking)
         if spec_model is not None:
             self.spec_agent.cache_engine = None
             spec_model.to(device=device, non_blocking=non_blocking)
 
         torch.cuda.synchronize()
+        for target in (model, spec_model):
+            on_sleep = getattr(target, 'on_sleep', None)
+            if on_sleep is not None:
+                on_sleep(level)
         mega_moe = getattr(model, 'mega_moe', None)
         if mega_moe is not None:
             mega_moe.release_workspaces()
@@ -2553,6 +2581,29 @@ class BaseModelAgent:
                 raise RuntimeError(
                     'Level-2 wakeup rebuilt cache plans with different logical-block sizes: '
                     f'expected target/draft {expected_block_nbytes}, got {actual_block_nbytes}.')
+            rebuilt_model = (
+                self.patched_model.get_model() if hasattr(self.patched_model, 'get_model') else self.patched_model
+            )
+            load_ext = getattr(rebuilt_model, 'load_external_weights', None)
+            initial_empty_init = getattr(self, '_initial_empty_init', old_empty_init)
+            if load_ext is not None and not initial_empty_init and _should_reload_engram_on_wakeup():
+                ext_ctx = getattr(self, '_external_weights_ctx', None)
+                if ext_ctx is None:
+                    model_path = getattr(self, 'model_path', None)
+                    backend_cfg = getattr(self, 'backend_config', None)
+                    ext_ctx = dict(
+                        model_path=model_path,
+                        runai_uri=get_runai_model_uri(model_path) if model_path else None,
+                        runai_config=getattr(backend_cfg, 'model_loader_extra_config', None),
+                    )
+                if ext_ctx.get('model_path'):
+                    with self.all_context():
+                        load_ext(
+                            ext_ctx['model_path'],
+                            runai_uri=ext_ctx.get('runai_uri'),
+                            device=getattr(self, 'device', None),
+                            runai_config=ext_ctx.get('runai_config'),
+                        )
             self.build_graph_runner()
         finally:
             self.misc_config.empty_init = old_empty_init
@@ -2574,9 +2625,14 @@ class BaseModelAgent:
             spec_model =  self.spec_agent.get_model()
 
             if device.type == 'cpu':
-                self.patched_model.get_model().to(torch.cuda.current_device())
+                model = self.patched_model.get_model()
+                model.to(torch.cuda.current_device())
                 if spec_model is not None:
                     spec_model.to(torch.cuda.current_device())
+                for target in (model, spec_model):
+                    on_wakeup = getattr(target, 'on_wakeup', None)
+                    if on_wakeup is not None:
+                        on_wakeup()
             else:
                 # user should update weights after wakeup
                 self._rebuild_models_after_level2_sleep()
@@ -2602,6 +2658,19 @@ class BaseModelAgent:
             self._checkpoint_engine_zmq_ctx = None
         if self.memdecode_agent is not None:
             self.memdecode_agent.release()
+        model = (
+            self.patched_model.get_model()
+            if self.patched_model is not None and hasattr(self.patched_model, 'get_model')
+            else self.patched_model
+        )
+        spec_agent = getattr(self, 'spec_agent', None)
+        spec_model = spec_agent.get_model() if spec_agent is not None and hasattr(spec_agent, 'get_model') else None
+        if any(getattr(t, 'on_sleep', None) is not None for t in (model, spec_model)) and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        for target in (model, spec_model):
+            on_sleep = getattr(target, 'on_sleep', None)
+            if on_sleep is not None:
+                on_sleep(2)
         self.patched_model = None
         self.cache_engine = None
         self.pd_runtime = None

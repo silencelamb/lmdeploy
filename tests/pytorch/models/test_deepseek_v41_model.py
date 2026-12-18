@@ -407,8 +407,11 @@ class TestDeepseekV41CacheCollectionAndManifest:
         with pytest.raises(ValueError, match='Unexpected DeepSeek-V4.1'):
             model.load_weights([('layers.0.attn.nonexistent_weight', dummy)])
 
-        # Negative test: missing key raises on process_weights_after_loading.
+        # Negative test: missing key raises during initial load (and is skipped after initial load succeeds).
+        assert model._has_completed_initial_load is True
         model._loaded_checkpoint_keys.remove('layers.39.ffn.gate.bias_vl')
+        model.process_weights_after_loading()
+        model._has_completed_initial_load = False
         with pytest.raises(RuntimeError, match='Missing 1 DeepSeek-V4.1'):
             model.process_weights_after_loading()
 
@@ -2736,3 +2739,351 @@ class TestDeepseekV41C8dPerf:
                     apply_rotary.forward_single(x_ref[..., -rd:], cos, sin, inplace=True, complex_mode=True)
                 assert x.data_ptr() == x_ptr
                 assert torch.equal(x, x_ref)
+
+
+class TestDeepseekV41C9SleepAndOnlineUpdate:
+
+    @pytest.mark.parametrize('model_pageable', [True, False])
+    def test_prefer_pageable_cpu_offload_and_sleep_wakeup_release_hooks(self, monkeypatch, model_pageable: bool):
+        """Verify sleep/wakeup/release honor model.prefer_pageable_cpu_offload and call on_sleep/on_wakeup in order."""
+        import asyncio
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
+        from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
+
+        assert DeepseekV41ForCausalLM.prefer_pageable_cpu_offload is True
+
+        events: list[tuple] = []
+
+        class _HookModel(torch.nn.Module):
+
+            def __init__(self, name: str, pageable: bool):
+                super().__init__()
+                self._name = name
+                self.prefer_pageable_cpu_offload = pageable
+                self.weight = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32), requires_grad=False)
+
+            def to(self, *args, **kwargs):
+                events.append((self._name, 'to', kwargs.get('device', args[0] if args else None),
+                               kwargs.get('non_blocking')))
+                return self
+
+            def on_sleep(self, level: int):
+                events.append((self._name, 'on_sleep', level))
+
+            def on_wakeup(self):
+                events.append((self._name, 'on_wakeup'))
+
+        model = _HookModel('model', model_pageable)
+        spec_model = _HookModel('spec', False)
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.memdecode_agent = None
+        agent.state = SleepWakeupState(is_sleeping=False)
+        agent.dist_config = SimpleNamespace(dp=1)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: spec_model, cache_engine='ce')
+        agent._checkpoint_engine_zmq_ctx = None
+        agent.shutdown_kv_connector = lambda: None
+        agent._shutdown_kv_connector = lambda: None
+        agent._close_pd_runtime = lambda: None
+        agent._advance_rl_store_weight_version = lambda reason=None: None
+        agent.reset_graph_runner = lambda: None
+        agent.reset_runtime_state = lambda: None
+
+        monkeypatch.setattr(agent_mod.torch.cuda, 'synchronize', lambda: events.append(('cuda', 'sync')))
+        monkeypatch.setattr(agent_mod.torch.cuda, 'empty_cache', lambda: events.append(('cuda', 'empty_cache')))
+        monkeypatch.setattr(agent_mod.torch.cuda, 'current_device', lambda: 'cuda:0')
+        monkeypatch.setattr(agent_mod.torch.cuda, 'is_available', lambda: True)
+
+        # Level-1 sleep: pageable offload whenever model opts in; sync -> on_sleep(1) -> empty_cache.
+        asyncio.run(agent.sleep(level=1))
+        assert ('model', 'to', 'cpu', not model_pageable) in events
+        assert ('spec', 'to', 'cpu', not model_pageable) in events
+        assert events.index(('cuda', 'sync')) < events.index(('model', 'on_sleep', 1))
+        assert events.index(('model', 'on_sleep', 1)) < events.index(('spec', 'on_sleep', 1))
+        assert events.index(('spec', 'on_sleep', 1)) < events.index(('cuda', 'empty_cache'))
+
+        # Wakeup from CPU: to(cuda) -> on_wakeup().
+        events.clear()
+        agent.wakeup(['weights'])
+        assert events == [
+            ('model', 'to', 'cuda:0', None),
+            ('spec', 'to', 'cuda:0', None),
+            ('model', 'on_wakeup'),
+            ('spec', 'on_wakeup'),
+        ]
+
+        # Level-2 sleep: always non_blocking=True for meta move; sync -> on_sleep(2) -> empty_cache.
+        events.clear()
+        asyncio.run(agent.sleep(level=2))
+        assert ('model', 'to', 'meta', True) in events
+        assert events.index(('cuda', 'sync')) < events.index(('model', 'on_sleep', 2))
+        assert events.index(('spec', 'on_sleep', 2)) < events.index(('cuda', 'empty_cache'))
+
+        # release(): calls on_sleep(2) on both before clearing patched_model.
+        events.clear()
+        agent.release()
+        assert agent.patched_model is None
+        assert ('model', 'on_sleep', 2) in events
+        assert ('spec', 'on_sleep', 2) in events
+
+    @pytest.mark.parametrize(
+        'initial_empty,env_val,use_saved_ctx,expect_reload',
+        [
+            (False, None, True, True),
+            (False, '1', False, True),
+            (False, '0', True, False),
+            (True, '1', True, False),
+        ],
+    )
+    def test_level2_wakeup_reloads_external_weights_and_partial_bucket_flag(
+        self, monkeypatch, initial_empty: bool, env_val: str | None, use_saved_ctx: bool, expect_reload: bool
+    ):
+        """Verify level-2 wakeup reloads external weights with saved context and respects gating flags."""
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+        if env_val is None:
+            monkeypatch.delenv('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', raising=False)
+        else:
+            monkeypatch.setenv('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', env_val)
+        monkeypatch.setattr(agent_mod, 'get_runai_model_uri', lambda p: 's3://bucket/fallback')
+
+        events: list = []
+        in_ctx = {'active': False}
+
+        class _RebuiltModel(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.empty(0, device='meta'))
+                self._has_completed_initial_load = False
+                self.loaded_names: list[str] = []
+
+            def load_external_weights(self, model_path, runai_uri=None, device=None, runai_config=None):
+                events.append(('load_ext', in_ctx['active'], model_path, runai_uri, device, runai_config))
+
+            def load_weights(self, weights):
+                for name, _ in weights:
+                    self.loaded_names.append(name)
+
+        @contextmanager
+        def _fake_all_ctx():
+            in_ctx['active'] = True
+            try:
+                yield
+            finally:
+                in_ctx['active'] = False
+
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.memdecode_agent = None
+        agent.patched_model = SimpleNamespace(get_model=lambda: _RebuiltModel())
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None, cache_config=object())
+        agent.cache_config = object()
+        agent.misc_config = SimpleNamespace(empty_init=initial_empty)
+        agent._initial_empty_init = initial_empty
+        agent._cache_plan_block_nbytes = (64, 0)
+        agent.model_path = '/fallback/ckpt'
+        agent.backend_config = SimpleNamespace(model_loader_extra_config={'concurrency': 4})
+        agent.device = 'cuda:0'
+        agent._external_weights_ctx = (
+            dict(model_path='/saved/ckpt', runai_uri='s3://bucket/saved', runai_config={'concurrency': 8})
+            if use_saved_ctx
+            else None
+        )
+        agent.all_context = _fake_all_ctx
+
+        rebuilt = _RebuiltModel()
+
+        def _build_model():
+            assert agent.misc_config.empty_init is True
+            events.append('build_model')
+            agent.patched_model = SimpleNamespace(get_model=lambda: rebuilt)
+
+        def _build_cache_plans(*_a):
+            events.append('build_cache_plans')
+            return (64, 0, 0)
+
+        agent.build_model = _build_model
+        agent.build_cache_plans = _build_cache_plans
+        agent.build_graph_runner = lambda: events.append('build_graph_runner')
+
+        agent.wakeup(['weights'])
+        assert agent.misc_config.empty_init is initial_empty
+
+        if expect_reload:
+            expected_call = (
+                ('load_ext', True, '/saved/ckpt', 's3://bucket/saved', 'cuda:0', {'concurrency': 8})
+                if use_saved_ctx
+                else ('load_ext', True, '/fallback/ckpt', 's3://bucket/fallback', 'cuda:0', {'concurrency': 4})
+            )
+            assert events == ['build_model', 'build_cache_plans', expected_call, 'build_graph_runner']
+        else:
+            assert events == ['build_model', 'build_cache_plans', 'build_graph_runner']
+
+        # _load_updated_weight_bucket disables strict initial missing-key check for partial RL updates.
+        assert rebuilt._has_completed_initial_load is False
+        agent._check_rl_store_weights_update = lambda: None
+        agent._split_updated_weights = lambda w: (w, [])
+        agent._load_updated_weight_bucket([('layers.0.ffn.gate.weight', torch.empty(1))], 'update_weights_from_ipc')
+        assert rebuilt._has_completed_initial_load is True
+        assert rebuilt.loaded_names == ['layers.0.ffn.gate.weight']
+
+    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    def test_partial_online_update_wo_a_clone_and_on_sleep_clear(self):
+        """Verify strict initial load, partial RL updates, cloned cross-bucket wo_a buffer, and on_sleep(2) clear."""
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
+        from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+        torch.manual_seed(53)
+        device = torch.device('cuda:0')
+        cfg = _make_tiny_v41_config(num_layers=2, quantized=True)
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=False)
+        ctx_mgr = StepContextManager(bm_ctx)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, ctx_mgr, dtype=torch.bfloat16, device=device)
+
+        assert model._has_completed_initial_load is False
+        # Incomplete initial load must still raise and keep _has_completed_initial_load False.
+        model.load_weights([('layers.0.ffn.gate.weight', torch.randn_like(model.layers[0].ffn.gate.weight) * 0.05)])
+        with pytest.raises(RuntimeError, match='Missing'):
+            model.process_weights_after_loading()
+        assert model._has_completed_initial_load is False
+
+        params = dict(model.named_parameters())
+        expected = model.expected_checkpoint_weight_names(include_external=False)
+        tensors: dict[str, torch.Tensor] = {}
+
+        def _make_fp8_pair(out_f: int, in_f: int, seed_val: float = 0.5):
+            w = (torch.randn(out_f, in_f, device=device) * seed_val).to(torch.float8_e4m3fn)
+            s = torch.full((out_f // 32, in_f // 32), 122, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+            return w, s
+
+        wo_out = cfg.o_groups * cfg.o_lora_rank
+        wo_in = cfg.num_attention_heads * cfg.head_dim // cfg.o_groups
+        for name in sorted(expected):
+            if name.endswith('.wo_a.weight'):
+                w, s = _make_fp8_pair(wo_out, wo_in)
+                tensors[name] = w
+                tensors[name[:-7] + '.scale'] = s
+            elif name.endswith('.wo_a.scale'):
+                continue
+            elif '.shared_experts.' in name and name.endswith('.weight'):
+                w, s = _make_fp8_pair(
+                    cfg.hidden_size if '.w2.' in name else cfg.moe_intermediate_size,
+                    cfg.moe_intermediate_size if '.w2.' in name else cfg.hidden_size,
+                )
+                tensors[name] = w
+                tensors[name[:-7] + '.scale'] = s
+            elif '.shared_experts.' in name and name.endswith('.scale'):
+                continue
+            elif '.ffn.experts.' in name and name.endswith('.weight'):
+                in_f, out_f = (
+                    (cfg.moe_intermediate_size, cfg.hidden_size)
+                    if '.w2.' in name
+                    else (cfg.hidden_size, cfg.moe_intermediate_size)
+                )
+                tensors[name] = torch.full((out_f, in_f // 2), 0x11, dtype=torch.int8, device=device)
+            elif '.ffn.experts.' in name and name.endswith('.scale'):
+                in_f, out_f = (
+                    (cfg.moe_intermediate_size, cfg.hidden_size)
+                    if '.w2.' in name
+                    else (cfg.hidden_size, cfg.moe_intermediate_size)
+                )
+                tensors[name] = torch.full((out_f, in_f // 32), 122, dtype=torch.uint8, device=device).view(
+                    torch.float8_e8m0fnu
+                )
+            elif name.endswith('.scale'):
+                wp = params[name[:-6] + '.weight']
+                tensors[name] = torch.full(
+                    (wp.size(0) // 32, wp.size(1) // 32), 122, dtype=torch.uint8, device=device
+                ).view(torch.float8_e8m0fnu)
+            else:
+                p = params[name]
+                if p.dtype == torch.float8_e4m3fn:
+                    tensors[name] = (torch.randn(p.shape, device=device) * 0.5).to(torch.float8_e4m3fn)
+                elif name.endswith('norm.weight'):
+                    tensors[name] = torch.ones(p.shape, dtype=torch.bfloat16, device=device)
+                elif 'compressor.' in name and name.endswith(('.wkv.weight', '.wgate.weight')):
+                    tensors[name] = torch.randn(p.shape, dtype=torch.bfloat16, device=device) * 0.05
+                else:
+                    tensors[name] = torch.randn(p.shape, dtype=p.dtype, device=device) * 0.05
+
+        model.load_weights(tensors.items())
+        process_weights_after_loading(model)
+        assert model._has_completed_initial_load is True
+
+        old_l0_sum = model._l0_hc_attn_fn_sum.clone()
+        old_hc_hi = model.layers[0]._hc_attn_fn_hi.clone()
+        old_wo_a = model.layers[0].attn.wo_a.weight.clone()
+        old_gate = model.layers[0].ffn.gate.weight.clone()
+        old_shared_bf16 = model.layers[0].ffn.shared_experts.w13.impl._bf16_weight.clone()
+        old_comp_hi = (
+            model.layers[1].attn.compressor._wkv_hi.clone()
+            if model.layers[1].attn.compressor._wkv_hi is not None
+            else None
+        )
+
+        # Simulate cross-bucket wo_a slice from a larger FlattenedTensorBucket backing allocation.
+        bucket = torch.zeros(wo_out * wo_in * 4, dtype=torch.uint8, device=device)
+        new_wo_w, new_wo_s = _make_fp8_pair(wo_out, wo_in, seed_val=0.8)
+        wo_slice = bucket[1024:1024 + wo_out * wo_in].view(torch.float8_e4m3fn).view(wo_out, wo_in)
+        wo_slice.copy_(new_wo_w)
+        assert wo_slice.untyped_storage().data_ptr() == bucket.untyped_storage().data_ptr()
+
+        model.load_weights([
+            ('layers.0.attn.wo_a.weight', wo_slice),
+            ('layers.0.ffn.gate.weight', old_gate.neg() + 0.01),
+            ('layers.0.hc_attn_fn', model.layers[0].hc_attn_fn.neg() + 0.02),
+            ('layers.0.ffn.shared_experts.w1.weight', _make_fp8_pair(cfg.moe_intermediate_size, cfg.hidden_size)[0]),
+            ('layers.1.attn.compressor.wkv.weight',
+             torch.randn_like(model.layers[1].attn.compressor.wkv.weight, dtype=torch.bfloat16) * 0.1),
+        ])
+        buf = model._load_buffers['layers.0.attn.wo_a.weight']
+        assert buf.untyped_storage().data_ptr() != bucket.untyped_storage().data_ptr()
+        assert buf.untyped_storage().nbytes() < bucket.untyped_storage().nbytes()
+
+        # Unpaired wo_a check remains strict even after initial load completed.
+        with pytest.raises(RuntimeError, match='Unpaired wo_a'):
+            model.process_weights_after_loading()
+
+        # Deliver matching scale in bucket 2; partial online update succeeds and refreshes all derived buffers.
+        model.load_weights([('layers.0.attn.wo_a.scale', new_wo_s)])
+        assert not model._load_buffers
+        model.process_weights_after_loading()
+        assert not torch.equal(model._l0_hc_attn_fn_sum, old_l0_sum)
+        assert not torch.equal(model.layers[0]._hc_attn_fn_hi, old_hc_hi)
+        assert not torch.equal(model.layers[0].attn.wo_a.weight, old_wo_a)
+        assert not torch.equal(model.layers[0].ffn.gate.weight, old_gate)
+        assert not torch.equal(model.layers[0].ffn.shared_experts.w13.impl._bf16_weight, old_shared_bf16)
+        if old_comp_hi is not None:
+            assert not torch.equal(model.layers[1].attn.compressor._wkv_hi, old_comp_hi)
+
+        # on_sleep(1) preserves _load_buffers and forwards to engram; on_sleep(2) clears _load_buffers.
+        engram_events: list = []
+
+        class _FakeEngram:
+
+            def on_sleep(self, level: int):
+                engram_events.append(('sleep', level))
+
+            def on_wakeup(self):
+                engram_events.append(('wakeup',))
+
+        model.layers[1].engram = _FakeEngram()
+        model.load_weights([('layers.0.attn.wo_a.weight', wo_slice)])
+        assert 'layers.0.attn.wo_a.weight' in model._load_buffers
+        model.on_sleep(1)
+        assert 'layers.0.attn.wo_a.weight' in model._load_buffers
+        model.on_wakeup()
+        model.on_sleep(2)
+        assert not model._load_buffers
+        assert engram_events == [('sleep', 1), ('wakeup',), ('sleep', 2)]

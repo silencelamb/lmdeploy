@@ -1633,7 +1633,7 @@ def test_async_model_forward_preserves_cache_inputs_through_forward_impl():
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.memdecode_agent = None
     agent.spec_agent = _SpecAgent()
-    agent._forward_impl = lambda inputs, cache_inputs=None: (
+    agent._forward_impl = lambda inputs, cache_inputs=None, **_kwargs: (
         seen.append((inputs, cache_inputs)) or {
             'hidden_states': hidden_states
         })
@@ -2708,7 +2708,7 @@ class TestMemDecodeModelAgentLifecycle:
                 indices = seq_length.cumsum(0) - 1
                 return hidden_states[indices]
 
-        async def _base_forward(forward_inputs, cache_inputs=None):
+        async def _base_forward(forward_inputs, cache_inputs=None, **_kwargs):
             assert cache_inputs is None
             calls.append(('base_forward', forward_inputs))
             return {'hidden_states': base_hidden.clone(), 'seq_length': forward_inputs.seq_length}
