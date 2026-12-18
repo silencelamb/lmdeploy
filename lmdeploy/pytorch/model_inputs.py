@@ -409,6 +409,8 @@ class StepContext:
     is_chunk: bool = False
     is_first_chunk: bool = False
     is_last_chunk: bool = False
+    require_all_logits: bool = False
+    has_logits_indices: bool = False
 
     ssm_state_meta: SSMStateMetadata | None = None
     ssm_prefill_meta: SSMPrefillMetadata | None = None
@@ -426,6 +428,7 @@ class StepContext:
         kv_caches: list | None = None,
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
+        require_all_logits: bool = False,
     ):
         """Build step context.
 
@@ -491,6 +494,8 @@ class StepContext:
             is_chunk=inputs.is_chunk,
             is_first_chunk=inputs.is_first_chunk,
             is_last_chunk=inputs.is_last_chunk,
+            require_all_logits=require_all_logits,
+            has_logits_indices=inputs.logits_indices is not None,
         )
 
         ret = get_backend().update_step_context(ret)
@@ -623,6 +628,7 @@ class StepContextManager(CtxMgrBase[StepContext]):
         kv_caches: list | None = None,
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
+        require_all_logits: bool = False,
     ):
         """Build context."""
         return StepContext.new(
@@ -632,6 +638,7 @@ class StepContextManager(CtxMgrBase[StepContext]):
             kv_caches,
             state_caches,
             kv_quant_policy,
+            require_all_logits=require_all_logits,
         )
 
 

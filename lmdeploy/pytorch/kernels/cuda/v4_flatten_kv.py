@@ -104,6 +104,7 @@ def _flatten_v4_kv_kernel(
     win_scale_stride_slot,
     win_scale_stride_pos,
     win_scale_stride_d,
+    kv_floor_ptr,
     WINDOW_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -111,6 +112,7 @@ def _flatten_v4_kv_kernel(
     HAS_COMPRESS: tl.constexpr,
     HAS_SLOT: tl.constexpr,
     HAS_RAW_KV: tl.constexpr,
+    HAS_KV_FLOOR: tl.constexpr = False,
 ):
     batch_id = tl.program_id(0)
     token_id = tl.program_id(1)
@@ -125,14 +127,19 @@ def _flatten_v4_kv_kernel(
     # For first-time prefill (start_pos=0), prev_window_len=0 and all tokens
     # come from raw_kv. For chunked prefill, prev_window_len=min(start_pos, WINDOW_SIZE).
     start_pos_val = tl.load(start_pos_ptr + batch_id).to(tl.int32)
-    prev_window_len = tl.minimum(start_pos_val, WINDOW_SIZE)
+    if HAS_KV_FLOOR:
+        floor_val = tl.maximum(tl.load(kv_floor_ptr + batch_id).to(tl.int32), 0)
+        window_start = tl.maximum(start_pos_val - WINDOW_SIZE, floor_val)
+        prev_window_len = tl.maximum(start_pos_val - window_start, 0)
+    else:
+        prev_window_len = tl.minimum(start_pos_val, WINDOW_SIZE)
+        window_start = tl.maximum(start_pos_val - WINDOW_SIZE, 0)
     offs_d = tl.arange(0, HEAD_DIM)
 
     out_row = start_loc + token_id
 
     if token_id < prev_window_len:
         # ---- Previous window region (FP8 dequantize) ----
-        window_start = start_pos_val - WINDOW_SIZE if start_pos_val > WINDOW_SIZE else 0
         actual_pos = window_start + token_id
         ring_pos = actual_pos % WINDOW_SIZE
 
@@ -214,6 +221,7 @@ def flatten_v4_kv(
     raw_kv: torch.Tensor | None = None,
     raw_kv_lens: torch.Tensor | None = None,
     start_pos: torch.Tensor | None = None,
+    kv_floor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Flatten V4 window + compressed KV caches into a contiguous BF16 tensor.
 
@@ -262,6 +270,10 @@ def flatten_v4_kv(
         start_pos: optional [bsz] start positions per sequence. Required
             when raw_kv is provided. Used to compute prev_window_len =
             min(start_pos, window_size).
+        kv_floor: optional [bsz] int32/int64 minimum absolute position allowed
+            when reading the previous window ring buffer (default None -> 0).
+            Sets prev_window_len = min(max(0, start_pos - kv_floor), window_size)
+            so trimmed decoder-replay sequences skip stale ring-buffer rows.
 
     Returns:
         flat_kv: [total_kv_tokens, 1, head_dim] BF16 flat tensor.
@@ -272,13 +284,19 @@ def flatten_v4_kv(
     head_dim = 512  # V4 FlashMLA head_dim
 
     has_raw_kv = raw_kv is not None
+    has_kv_floor = kv_floor is not None
+    if has_kv_floor and (kv_floor.device != device or not kv_floor.is_contiguous()):
+        kv_floor = kv_floor.to(device=device).contiguous()
     raw_kv_lens_t = raw_kv_lens if has_raw_kv else kv_seqlens.new_zeros(bsz, dtype=kv_seqlens.dtype)
 
     if flat_kv_lens is None:
-        if has_raw_kv:
-            prev_window_lens = start_pos.clamp(max=window_size)
+        base_pos = start_pos if has_raw_kv else kv_seqlens
+        if has_kv_floor:
+            prev_window_lens = (
+                base_pos.to(torch.long) - kv_floor.to(torch.long).clamp_min(0)
+            ).clamp(min=0, max=window_size).to(kv_seqlens.dtype)
         else:
-            prev_window_lens = kv_seqlens.clamp(max=window_size)
+            prev_window_lens = base_pos.clamp(max=window_size)
 
         if compress_ratio > 0:
             num_compressed = torch.div(kv_seqlens, compress_ratio, rounding_mode='floor')
@@ -296,7 +314,7 @@ def flatten_v4_kv(
     block_size = fp8_compressed_kv_cache.size(1) if fp8_compressed_kv_cache is not None else 1
     has_slot = slot is not None
 
-    if max_flat_kv_len == 0:
+    if bsz == 0 or max_flat_kv_len == 0:
         return flat_kv, cu_seqlens_k
 
     grid = (bsz, max_flat_kv_len)
@@ -390,6 +408,7 @@ def flatten_v4_kv(
         win_scale_view.stride(0),
         win_scale_view.stride(1),
         win_scale_view.stride(2),
+        kv_floor if has_kv_floor else kv_seqlens,  # never loaded when HAS_KV_FLOOR=False
         WINDOW_SIZE=window_size,
         COMPRESS_RATIO=compress_ratio,
         HEAD_DIM=head_dim,
@@ -397,6 +416,7 @@ def flatten_v4_kv(
         HAS_COMPRESS=has_compress,
         HAS_SLOT=has_slot,
         HAS_RAW_KV=has_raw_kv,
+        HAS_KV_FLOOR=has_kv_floor,
     )
 
     return flat_kv, cu_seqlens_k

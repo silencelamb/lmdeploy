@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
@@ -31,7 +32,7 @@ from lmdeploy.pytorch.consts import (
     V41_WINDOW_KV_CACHE_NAME,
     v4_packed_index_cache_shape,
 )
-from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
     can_use_shifted_mhc_5120,
@@ -425,6 +426,34 @@ class V41Indexer(nn.Module):
         )
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
+    def write_k(
+        self,
+        latent: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        """Project, rotate, and scatter pre-RoPE latent keys into ``index_k_cache``."""
+        assert self.wk is not None and self.k_norm is not None
+        rd = self.rope_head_dim
+        cos_c, sin_c = compress_pos_emb
+        k = self.k_norm(self.wk(latent))
+        k_rope = k[..., -rd:].unsqueeze(1)
+        self.apply_rotary.forward_single(k_rope, cos_c, sin_c, inplace=True, complex_mode=True)
+        k_values, k_scales = _get_v4_packed_index_cache_views(index_k_cache, self.head_dim)
+        fill_compressed_kv(
+            k,
+            k_values,
+            v41_meta.cu_q_seqlens,
+            v41_meta.kv_seqlens,
+            v41_meta.block_offsets,
+            self.compress_ratio,
+            v41_meta.block_size,
+            v41_meta.max_q_seqlen,
+            kv_scale_cache=k_scales,
+            is_decoding=v41_meta.is_decoding,
+        )
+
     def forward(
         self,
         x: torch.Tensor,
@@ -435,27 +464,12 @@ class V41Indexer(nn.Module):
         rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
         shared_state: V41SharedStepState,
+        skip_k_write: bool = False,
     ):
         rd = self.rope_head_dim
-        if self.owns_k:
-            assert latent is not None and self.wk is not None and self.k_norm is not None
-            cos_c, sin_c = compress_pos_emb
-            k = self.k_norm(self.wk(latent))
-            k_rope = k[..., -rd:].unsqueeze(1)
-            self.apply_rotary.forward_single(k_rope, cos_c, sin_c, inplace=True, complex_mode=True)
-            k_values, k_scales = _get_v4_packed_index_cache_views(index_k_cache, self.head_dim)
-            fill_compressed_kv(
-                k,
-                k_values,
-                v41_meta.cu_q_seqlens,
-                v41_meta.kv_seqlens,
-                v41_meta.block_offsets,
-                self.compress_ratio,
-                v41_meta.block_size,
-                v41_meta.max_q_seqlen,
-                kv_scale_cache=k_scales,
-                is_decoding=v41_meta.is_decoding,
-            )
+        if self.owns_k and not skip_k_write:
+            assert latent is not None
+            self.write_k(latent, index_k_cache, v41_meta, compress_pos_emb)
 
         cos, sin, _ = rotary_pos_emb
         q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
@@ -577,6 +591,45 @@ class V41Attention(nn.Module):
         )
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
+    def forward_kv(
+        self,
+        x: torch.Tensor,
+        caches: V4Caches,
+        v41_meta: V41AttentionMetadata,
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
+        shared_state: V41SharedStepState,
+        slot: torch.Tensor | None = None,
+    ) -> None:
+        """Write full-sequence ratio-1 compressed KV and index K prior to decoder replay trim."""
+        if not self.is_kv_source or self.compress_ratio != 1:
+            raise ValueError(
+                f'forward_kv requires a ratio-1 KV source layer, got layer {self.layer_id} '
+                f'(is_kv_source={self.is_kv_source}, compress_ratio={self.compress_ratio}).'
+            )
+        assert self.cache_owner is not None and self.compressor is not None
+        main_kv_cache, index_k_cache = self.cache_owner.resolve(caches.block_caches)
+        shared_state.main_kv = main_kv_cache
+        shared_state.index_k = index_k_cache
+        latent = self.compressor(x, slot, caches, v41_meta)
+        if self.is_index_source and self.indexer is not None and self.indexer.owns_k:
+            self.indexer.write_k(latent, index_k_cache, v41_meta, compress_pos_emb)
+        rd = self.rope_head_dim
+        cos_c, sin_c = compress_pos_emb
+        latent_rope = latent[..., -rd:].unsqueeze(1)
+        self.apply_rotary.forward_single(latent_rope, cos_c, sin_c, inplace=True, complex_mode=True)
+        fill_compressed_kv(
+            latent,
+            None,
+            v41_meta.cu_q_seqlens,
+            v41_meta.kv_seqlens,
+            v41_meta.block_offsets,
+            self.compress_ratio,
+            v41_meta.block_size,
+            v41_meta.max_q_seqlen,
+            fp8_cache=main_kv_cache,
+            is_decoding=v41_meta.is_decoding,
+        )
+
     def forward(
         self,
         x: torch.Tensor,
@@ -586,6 +639,7 @@ class V41Attention(nn.Module):
         shared_state: V41SharedStepState,
         rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        skip_kv_write: bool = False,
     ) -> torch.Tensor:
         rd = self.rope_head_dim
         cos, sin, neg_sin = rotary_pos_emb
@@ -613,7 +667,7 @@ class V41Attention(nn.Module):
         if self.compress_ratio > 0:
             assert compress_pos_emb is not None
             latent = None
-            if self.is_kv_source:
+            if self.is_kv_source and not skip_kv_write:
                 assert self.cache_owner is not None and self.compressor is not None
                 main_kv_cache, index_k_cache = self.cache_owner.resolve(caches.block_caches)
                 shared_state.main_kv = main_kv_cache
@@ -627,13 +681,21 @@ class V41Attention(nn.Module):
             if self.is_index_source:
                 assert self.indexer is not None and index_k_cache is not None
                 index_out = self.indexer(
-                    x, qr, latent, index_k_cache, v41_meta, rotary_pos_emb, compress_pos_emb, shared_state
+                    x,
+                    qr,
+                    latent,
+                    index_k_cache,
+                    v41_meta,
+                    rotary_pos_emb,
+                    compress_pos_emb,
+                    shared_state,
+                    skip_k_write=skip_kv_write,
                 )
                 shared_state.index_out = index_out
             else:
                 index_out = shared_state.index_out
 
-            if self.is_kv_source and latent is not None:
+            if self.is_kv_source and not skip_kv_write and latent is not None:
                 cos_c, sin_c = compress_pos_emb
                 latent_rope = latent[..., -rd:].unsqueeze(1)
                 self.apply_rotary.forward_single(latent_rope, cos_c, sin_c, inplace=True, complex_mode=True)
@@ -819,15 +881,25 @@ class V41Block(nn.Module):
         compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         image_mask: torch.Tensor | None = None,
         all_routed_experts: torch.Tensor | None = None,
+        skip_kv_write: bool = False,
+        pre_attn_in: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         residual = x
         attn_pre, attn_post, attn_comb = self.hc_prepost.hc_mixes(
             x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.norm_eps
         )
-        x = self.hc_prepost.pre_reduce(x, pre_mix, x.dtype)
-        x = self.attn_norm(x)
+        attn_in = pre_attn_in if pre_attn_in is not None else self.attn_norm(
+            self.hc_prepost.pre_reduce(x, pre_mix, x.dtype)
+        )
         x = self.attn(
-            x, v41_meta, slot, caches, shared_state, rotary_pos_emb=rotary_pos_emb, compress_pos_emb=compress_pos_emb
+            attn_in,
+            v41_meta,
+            slot,
+            caches,
+            shared_state,
+            rotary_pos_emb=rotary_pos_emb,
+            compress_pos_emb=compress_pos_emb,
+            skip_kv_write=skip_kv_write,
         )
         x = self.hc_prepost.post_expand(x, residual, attn_post, attn_comb)
 
@@ -866,6 +938,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self.routed_experts_shape = (args.n_layers, args.n_activated_experts)
         self.enable_return_routed_experts = build_ctx.enable_return_routed_experts
         self.enable_deterministic = build_ctx.enable_deterministic
+        self._has_target_aux_hidden_states = bool(build_ctx.spec_model_ctx.target_aux_hidden_state_layers)
+        self._decoder_replay_cut: int | None = max(args.kv_source_layer_ids) if args.kv_source_layer_ids else None
 
         text_cfg = getattr(config, 'text_config', config)
         engram_layout = EngramLayout.from_config(text_cfg)
@@ -1216,6 +1290,84 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds, **kwargs
         )
 
+    def _can_use_decoder_replay(self) -> bool:
+        """Return whether the model's static architecture allows SWA bounded replay at ``cut``."""
+        cut = self._decoder_replay_cut
+        if cut is None or cut <= 0 or self.args.n_layers <= cut + 1 or len(self.layers) != self.args.n_layers:
+            return False
+        if self.args.window_size <= 0:
+            return False
+        if self.engram_layout is not None and any(lid >= cut for lid in self.engram_layout.layer_ids):
+            return False
+        return all(
+            self.layers[lid].attn.compress_ratio == 1 and self.layers[lid].engram is None
+            for lid in range(cut, self.args.n_layers)
+        )
+
+    def _build_decoder_replay_plan(
+        self,
+        context: StepContext,
+        v41_meta: V41AttentionMetadata,
+        safe_state_ids: torch.Tensor,
+        batch_dim: int,
+    ) -> tuple[int, torch.Tensor, V41AttentionMetadata] | None:
+        """Build ``(cut, kept_rows, replay_meta)`` for opt-in prefill decoder replay, or ``None``."""
+        if not envs.v41_decoder_replay:
+            return None
+        if v41_meta.is_decoding or batch_dim != 1:
+            return None
+        if v41_meta.q_seqlens.is_cuda and torch.cuda.is_current_stream_capturing():
+            return None
+        if self.enable_return_routed_experts or self.enable_deterministic:
+            return None
+        if self._has_target_aux_hidden_states or bool(getattr(self, 'target_aux_hidden_state_layers', ())):
+            return None
+        if getattr(context, 'require_all_logits', False) or getattr(context, 'has_logits_indices', False):
+            return None
+        if getattr(context, 'dp_meta', None) is not None or getattr(context, 'enable_microbatch', False):
+            return None
+        if get_dcp_world_rank()[0] > 1:
+            return None
+        if not self._can_use_decoder_replay():
+            return None
+
+        window_size = self.args.window_size
+        if (v41_meta.max_q_seqlen or 0) <= window_size:
+            return None
+
+        q_lens_host = [int(x) for x in v41_meta.q_seqlens.tolist()]
+        kept_lens_host = [min(q, window_size) for q in q_lens_host]
+        total_dropped = sum(q - k for q, k in zip(q_lens_host, kept_lens_host))
+        total_kept = sum(kept_lens_host)
+        if total_dropped <= 0 or total_dropped < envs.v41_decoder_replay_min_dropped or total_kept == 0:
+            return None
+
+        device = v41_meta.q_seqlens.device
+        row_chunks: list[torch.Tensor] = []
+        offset = 0
+        for q, k in zip(q_lens_host, kept_lens_host):
+            if k > 0:
+                row_chunks.append(torch.arange(offset + (q - k), offset + q, dtype=torch.long, device=device))
+            offset += q
+        rows = torch.cat(row_chunks, dim=0)
+        kept_q_seqlens = torch.tensor(kept_lens_host, dtype=v41_meta.q_seqlens.dtype, device=device)
+        kept_q_l = kept_q_seqlens.to(torch.long)
+        kept_start = v41_meta.kv_seqlens.to(torch.long) - kept_q_l
+        kv_floor = torch.where(kept_q_l < v41_meta.q_seqlens.to(torch.long), kept_start, torch.zeros_like(kept_start))
+        untrimmed_seqs = sum(1 for q, k in zip(q_lens_host, kept_lens_host) if q == k and k > 0)
+        replay_meta = V41AttentionMetadata.build_replay(
+            v41_meta,
+            kept_q_seqlens,
+            kv_floor,
+            safe_state_ids,
+            window_size=window_size,
+            max_q_seqlen=max(kept_lens_host),
+            sum_uncompressed_kv=total_kept + untrimmed_seqs * window_size,
+        )
+        cut = self._decoder_replay_cut
+        assert cut is not None
+        return cut, rows, replay_meta
+
     def update_weights(self):
         if getattr(self.config, 'tie_word_embeddings', False):
             self.head.weight = self.embed.weight
@@ -1385,6 +1537,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             pre_mix = h.new_zeros(h.size(0), h.size(1), args.hc_mult, dtype=torch.float32)
             pre_mix[..., 0] = 1.0
 
+        replay_plan = self._build_decoder_replay_plan(context, v41_meta, safe_state_ids, h_emb.size(0))
+        replay_cut: int | None = None
+        replay_rows: torch.Tensor | None = None
+        replay_meta: V41AttentionMetadata | None = None
+        if replay_plan is not None:
+            replay_cut, replay_rows, replay_meta = replay_plan
+
         # Deferred (sublayer_out, residual, prev_pre, prev_post, prev_comb) fused into
         # the next interior boundary when shifted_mhc_post_proj_norm is active.
         pending_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -1409,6 +1568,44 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     prefetched=pf_tensor,
                 )
 
+            skip_kv_write = False
+            pre_attn_in: torch.Tensor | None = None
+            if replay_cut is not None and lid == replay_cut:
+                assert replay_rows is not None and replay_meta is not None
+                if pending_post is not None:
+                    sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                    h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+                    pre_mix = prev_pre
+                    pending_post = None
+                assert pre_mix is not None
+                attn_in_full = layer.attn_norm(layer.hc_prepost.pre_reduce(h, pre_mix, h.dtype))
+                layer.attn.forward_kv(attn_in_full, caches, v41_meta, compress_pos_emb[1], shared_state, safe_state_ids)
+                pre_attn_in = attn_in_full.index_select(1, replay_rows).contiguous()
+                h = h.index_select(1, replay_rows).contiguous()
+                pre_mix = pre_mix.index_select(1, replay_rows).contiguous()
+                cos_p, sin_p, neg_sin_p = rotary_pos_emb_plain
+                rotary_pos_emb_plain = (
+                    cos_p.index_select(0, replay_rows).contiguous(),
+                    sin_p.index_select(0, replay_rows).contiguous(),
+                    neg_sin_p.index_select(0, replay_rows).contiguous(),
+                )
+                cos_c, sin_c, neg_sin_c = rotary_pos_emb_compress
+                cos_c = cos_c.index_select(0, replay_rows).contiguous()
+                sin_c = sin_c.index_select(0, replay_rows).contiguous()
+                neg_sin_c = neg_sin_c.index_select(0, replay_rows).contiguous()
+                rotary_pos_emb_compress = (cos_c, sin_c, neg_sin_c)
+                compress_pos_emb[1] = (cos_c, sin_c)
+                v41_meta = replay_meta
+                skip_kv_write = True
+                kept_tokens = replay_rows.numel()
+                use_fused_mhc = (
+                    not self.enable_deterministic
+                    and self.dtype == torch.bfloat16
+                    and can_use_shifted_mhc_5120(
+                        kept_tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h.dtype, h.device
+                    )
+                )
+
             ratio = layer.attn.compress_ratio
             if ratio > 0:
                 rot_emb = rotary_pos_emb_compress
@@ -1430,6 +1627,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     compress_pos_emb=comp_emb,
                     image_mask=None,
                     all_routed_experts=all_routed_experts,
+                    skip_kv_write=skip_kv_write,
+                    pre_attn_in=pre_attn_in,
                 )
                 continue
 
@@ -1458,7 +1657,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 attn_pre, attn_post, attn_comb = layer.hc_prepost.hc_mixes(
                     h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, args.norm_eps
                 )
-                attn_in = layer.attn_norm(layer.hc_prepost.pre_reduce(h, pre_mix, h.dtype))
+                attn_in = (
+                    pre_attn_in
+                    if pre_attn_in is not None
+                    else layer.attn_norm(layer.hc_prepost.pre_reduce(h, pre_mix, h.dtype))
+                )
 
             attn_out = layer.attn(
                 attn_in,
@@ -1468,6 +1671,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 shared_state,
                 rotary_pos_emb=rot_emb,
                 compress_pos_emb=comp_emb,
+                skip_kv_write=skip_kv_write,
             )
 
             if use_fused_mhc:
@@ -1502,6 +1706,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             pre_mix = prev_pre
         assert pre_mix is not None
         h = self.layers[-1].hc_prepost.pre_reduce(h, pre_mix, h.dtype)
+        if replay_rows is not None:
+            h_full = h.new_zeros((1, num_tokens, args.dim))
+            h_full[0].index_copy_(0, replay_rows, h[0])
+            h = h_full
         if all_routed_experts is not None:
             return dict(hidden_states=h, all_routed_experts=all_routed_experts)
         return h

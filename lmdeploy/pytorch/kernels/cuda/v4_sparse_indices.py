@@ -287,11 +287,13 @@ def _build_prefill_sparse_indices_kernel(
     stride_c_k,
     stride_o_t,
     stride_o_k,
+    kv_floor,
     WINDOW_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     HAS_COMPRESS: tl.constexpr,
     HAS_COMPRESS_TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
+    HAS_KV_FLOOR: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     tile = tl.program_id(1)
@@ -303,10 +305,17 @@ def _build_prefill_sparse_indices_kernel(
     abs_pos = seq_start + pos
     cu = tl.load(cu_seqlens_k + seq).to(tl.int32)
 
-    num_vis = tl.minimum(abs_pos + 1, WINDOW_SIZE)
-    window_start_abs = tl.maximum(seq_start - WINDOW_SIZE, 0)
-    first_vis_abs = tl.maximum(abs_pos - WINDOW_SIZE + 1, 0)
-    first_flat_pos = first_vis_abs - window_start_abs
+    if HAS_KV_FLOOR:
+        floor = tl.maximum(tl.load(kv_floor + seq).to(tl.int64), 0)
+        window_start_abs = tl.minimum(tl.maximum(seq_start - WINDOW_SIZE, floor), seq_start)
+        first_vis_abs = tl.maximum(abs_pos - WINDOW_SIZE + 1, floor)
+        num_vis = tl.maximum(abs_pos - first_vis_abs + 1, 0)
+        first_flat_pos = first_vis_abs - window_start_abs
+    else:
+        num_vis = tl.minimum(abs_pos + 1, WINDOW_SIZE)
+        window_start_abs = tl.maximum(seq_start - WINDOW_SIZE, 0)
+        first_vis_abs = tl.maximum(abs_pos - WINDOW_SIZE + 1, 0)
+        first_flat_pos = first_vis_abs - window_start_abs
 
     in_window = offs < WINDOW_SIZE
     window_valid = offs < num_vis
@@ -352,11 +361,14 @@ def build_prefill_sparse_indices(
     compress_topk: torch.Tensor | None = None,
     compress_width: int = 0,
     block: int = 128,
+    kv_floor: torch.Tensor | None = None,
 ):
     """Build padded prefill sparse indices and lengths for FlashMLA.
 
     This fuses the previous window-topk construction, compressed-prefix construction, global flat-KV offset application,
-    head-dimension unsqueeze, padding, and topk-length construction into one Triton launch.
+    head-dimension unsqueeze, padding, and topk-length construction into one Triton launch. When ``kv_floor``
+    (``[bsz]``, int32/int64) is supplied, sliding-window visibility and flat-KV base offsets are clamped at
+    ``kv_floor[seq]`` so trimmed decoder-replay sequences never index skipped ring-buffer slots.
     """
     assert token_seq.dim() == 1
     assert token_pos.dim() == 1
@@ -391,6 +403,13 @@ def build_prefill_sparse_indices(
     if num_tokens == 0:
         return out, topk_length
 
+    has_kv_floor = kv_floor is not None
+    if has_kv_floor:
+        kv_floor_t = (kv_floor if (kv_floor.device == token_seq.device and kv_floor.is_contiguous())
+                      else kv_floor.to(device=token_seq.device).contiguous())
+    else:
+        kv_floor_t = start_pos  # Pointer is never loaded when HAS_KV_FLOOR is false.
+
     grid = (num_tokens, triton.cdiv(padded_topk, block))
     _build_prefill_sparse_indices_kernel[grid](
         start_pos,
@@ -408,10 +427,12 @@ def build_prefill_sparse_indices(
         stride_c_k=stride_c_k,
         stride_o_t=out.stride(0),
         stride_o_k=out.stride(2),
+        kv_floor=kv_floor_t,
         WINDOW_SIZE=window_size,
         COMPRESS_RATIO=compress_ratio,
         HAS_COMPRESS=has_compress,
         HAS_COMPRESS_TOPK=has_compress_topk,
         BLOCK=block,
+        HAS_KV_FLOOR=has_kv_floor,
     )
     return out, topk_length
