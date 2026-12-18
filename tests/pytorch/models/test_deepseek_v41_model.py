@@ -933,10 +933,11 @@ class TestDeepseekV41TinyForward:
                 for attr in ('hc_attn_fn', 'hc_ffn_fn', 'hc_attn_base', 'hc_ffn_base', 'hc_attn_scale', 'hc_ffn_scale'):
                     getattr(rblk, attr).copy_(getattr(blk, attr))
                 rblk.attn.attn_sink.copy_(blk.attn.attn_sink)
-                rblk.attn.wq_a.weight.copy_(blk.attn.wq_a.weight)
+                q_rank = cfg.q_lora_rank
+                rblk.attn.wq_a.weight.copy_(blk.attn.wq_a_wkv.weight[:q_rank])
                 rblk.attn.q_norm.weight.copy_(blk.attn.q_norm.weight)
                 rblk.attn.wq_b.weight.copy_(blk.attn.wq_b.weight)
-                rblk.attn.wkv.weight.copy_(blk.attn.wkv.weight)
+                rblk.attn.wkv.weight.copy_(blk.attn.wq_a_wkv.weight[q_rank:])
                 rblk.attn.kv_norm.weight.copy_(blk.attn.kv_norm.weight)
                 # DeepseekV4BMM stores [G, group_in, o_lora_rank]; ref stores [G * o_lora_rank, group_in].
                 rblk.attn.wo_a.weight.copy_(blk.attn.wo_a.weight.transpose(-1, -2).reshape_as(rblk.attn.wo_a.weight))
@@ -1001,7 +1002,7 @@ class TestDeepseekV41TinyForward:
         with build_model_context(bm_ctx):
             model = DeepseekV41ForCausalLM(cfg, ctx_mgr, dtype=torch.bfloat16, device=device)
 
-        assert model.layers[0].attn.wq_a.block_size == 32
+        assert model.layers[0].attn.wq_a_wkv.block_size == 32
         assert model.layers[0].ffn.shared_experts.w13.block_size == 32
         assert model.layers[1].attn.indexer.wq_b.block_size == 32
 
@@ -1022,6 +1023,16 @@ class TestDeepseekV41TinyForward:
                 tensors[name] = w
                 tensors[name[:-7] + '.scale'] = s
             elif name.endswith('.wo_a.scale'):
+                continue
+            elif name.endswith('.attn.wq_a.weight'):
+                w, s = _make_fp8_pair(cfg.q_lora_rank, cfg.hidden_size)
+                tensors[name] = w
+                tensors[name[:-7] + '.scale'] = s
+            elif name.endswith('.attn.wkv.weight'):
+                w, s = _make_fp8_pair(cfg.head_dim, cfg.hidden_size)
+                tensors[name] = w
+                tensors[name[:-7] + '.scale'] = s
+            elif name.endswith(('.attn.wq_a.scale', '.attn.wkv.scale')):
                 continue
             elif '.shared_experts.' in name and name.endswith('.weight'):
                 if '.w2.' in name:
@@ -1664,21 +1675,39 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
             assert torch.equal(lg_pf, lg_in)
             assert torch.equal(out_pf['all_routed_experts'], out_in['all_routed_experts'])
 
-            # Long eager CPU prefill (> _ENGRAM_UVA_MAX_TOKENS) stays on pinned-staging inline path.
+            # Long eager CPU prefill (> _ENGRAM_UVA_MAX_TOKENS) prefetches asynchronously via UVA
+            # and matches the inline pinned-staging path bitwise.
             if placement == 'cpu':
                 monkeypatch.setattr(V41Engram, 'prefetch_local', _spy_pf)
                 pf_layers.clear()
                 fwd_had_pf.clear()
                 st_long, bc_long = self._allocate_caches(model, cfg, device, num_blocks=20, num_slots=2)
+                st_long_in, bc_long_in = self._allocate_caches(model, cfg, device, num_blocks=20, num_slots=2)
                 long_tokens = [i % 250 + 3 for i in range(1025)]
                 ctx_l, kw_l = _make_batch_step(
                     long_tokens, [1025], [1025], [0], [list(range(17))],
                     st_long, bc_long, device, is_decoding=False, num_gpu_blocks=20
                 )
                 with ctx_mgr.context(ctx_l), torch.inference_mode():
-                    _ = model(**kw_l)
-                assert pf_layers == []
+                    out_l_pf = model(**kw_l)
+                assert pf_layers == [1, 3]
+                assert fwd_had_pf == [1, 3]
+
+                monkeypatch.setattr(V41Engram, 'prefetch_local', lambda self_eng, *a, **k: None)
+                fwd_had_pf.clear()
+                ctx_li, kw_li = _make_batch_step(
+                    long_tokens, [1025], [1025], [0], [list(range(17))],
+                    st_long_in, bc_long_in, device, is_decoding=False, num_gpu_blocks=20
+                )
+                with ctx_mgr.context(ctx_li), torch.inference_mode():
+                    out_l_in = model(**kw_li)
                 assert fwd_had_pf == []
+                assert torch.equal(out_l_pf['hidden_states'], out_l_in['hidden_states'])
+                assert torch.equal(out_l_pf['all_routed_experts'], out_l_in['all_routed_experts'])
+
+                # has_uva=False (LMDEPLOY_ENGRAM_CPU_UVA=0) still disables prefetch cleanly.
+                monkeypatch.setattr(type(model.layers[1].engram.store), 'has_uva', property(lambda _self: False))
+                assert model._can_prefetch_engram(model.layers[1], 1025, False, False) is False
         finally:
             _close_model_engram_tables(model)
 
@@ -2978,6 +3007,16 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
                 tensors[name[:-7] + '.scale'] = s
             elif name.endswith('.wo_a.scale'):
                 continue
+            elif name.endswith('.attn.wq_a.weight'):
+                w, s = _make_fp8_pair(cfg.q_lora_rank, cfg.hidden_size)
+                tensors[name] = w
+                tensors[name[:-7] + '.scale'] = s
+            elif name.endswith('.attn.wkv.weight'):
+                w, s = _make_fp8_pair(cfg.head_dim, cfg.hidden_size)
+                tensors[name] = w
+                tensors[name[:-7] + '.scale'] = s
+            elif name.endswith(('.attn.wq_a.scale', '.attn.wkv.scale')):
+                continue
             elif '.shared_experts.' in name and name.endswith('.weight'):
                 w, s = _make_fp8_pair(
                     cfg.hidden_size if '.w2.' in name else cfg.moe_intermediate_size,
@@ -3028,6 +3067,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         old_wo_a = model.layers[0].attn.wo_a.weight.clone()
         old_gate = model.layers[0].ffn.gate.weight.clone()
         old_shared_bf16 = model.layers[0].ffn.shared_experts.w13.impl._bf16_weight.clone()
+        old_wq_a_wkv_bf16 = model.layers[0].attn.wq_a_wkv.impl._bf16_weight.clone()
         old_comp_hi = (
             model.layers[1].attn.compressor._wkv_hi.clone()
             if model.layers[1].attn.compressor._wkv_hi is not None
@@ -3045,6 +3085,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             ('layers.0.attn.wo_a.weight', wo_slice),
             ('layers.0.ffn.gate.weight', old_gate.neg() + 0.01),
             ('layers.0.hc_attn_fn', model.layers[0].hc_attn_fn.neg() + 0.02),
+            ('layers.0.attn.wq_a.weight', _make_fp8_pair(cfg.q_lora_rank, cfg.hidden_size, seed_val=0.7)[0]),
             ('layers.0.ffn.shared_experts.w1.weight', _make_fp8_pair(cfg.moe_intermediate_size, cfg.hidden_size)[0]),
             ('layers.1.attn.compressor.wkv.weight',
              torch.randn_like(model.layers[1].attn.compressor.wkv.weight, dtype=torch.bfloat16) * 0.1),
@@ -3066,6 +3107,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         assert not torch.equal(model.layers[0].attn.wo_a.weight, old_wo_a)
         assert not torch.equal(model.layers[0].ffn.gate.weight, old_gate)
         assert not torch.equal(model.layers[0].ffn.shared_experts.w13.impl._bf16_weight, old_shared_bf16)
+        new_wq_a_wkv_bf16 = model.layers[0].attn.wq_a_wkv.impl._bf16_weight
+        assert not torch.equal(new_wq_a_wkv_bf16[:cfg.q_lora_rank], old_wq_a_wkv_bf16[:cfg.q_lora_rank])
+        assert torch.equal(new_wq_a_wkv_bf16[cfg.q_lora_rank:], old_wq_a_wkv_bf16[cfg.q_lora_rank:])
         if old_comp_hi is not None:
             assert not torch.equal(model.layers[1].attn.compressor._wkv_hi, old_comp_hi)
 
@@ -3089,3 +3133,95 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         model.on_sleep(2)
         assert not model._load_buffers
         assert engram_events == [('sleep', 1), ('wakeup',), ('sleep', 2)]
+
+    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.parametrize('quantized', [False, True])
+    def test_fused_wq_a_wkv_parity_and_partial_update(self, quantized: bool):
+        """Verify fused wq_a_wkv matches separate wq_a/wkv (BF16 & block-32 FP8) and supports partial update."""
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
+        from lmdeploy.pytorch.nn.linear import build_colwise_linear
+        from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight, process_weights_after_loading
+
+        device = torch.device('cuda:0')
+        cfg = _make_tiny_v41_config(num_layers=2, quantized=quantized)
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False)
+        qcfg = getattr(cfg, 'quantization_config', None)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device=device)
+            sep_qa = build_colwise_linear(
+                cfg.hidden_size, cfg.q_lora_rank, False, dtype=torch.bfloat16, device=device, is_tp=False,
+                quant_config=qcfg, prefix='layers.0.attn.wq_a',
+            )
+            sep_kv = build_colwise_linear(
+                cfg.hidden_size, cfg.head_dim, False, dtype=torch.bfloat16, device=device, is_tp=False,
+                quant_config=qcfg, prefix='layers.0.attn.wkv',
+            )
+
+        torch.manual_seed(123)
+        if quantized:
+            w_qa = (torch.randn(cfg.q_lora_rank, cfg.hidden_size, device=device) * 0.5).to(torch.float8_e4m3fn)
+            s_qa = torch.full((cfg.q_lora_rank // 32, cfg.hidden_size // 32), 123, dtype=torch.uint8,
+                              device=device).view(torch.float8_e8m0fnu)
+            w_kv = (torch.randn(cfg.head_dim, cfg.hidden_size, device=device) * 0.5).to(torch.float8_e4m3fn)
+            s_kv = torch.full((cfg.head_dim // 32, cfg.hidden_size // 32), 125, dtype=torch.uint8,
+                              device=device).view(torch.float8_e8m0fnu)
+            # Load scale-before-weight for wkv and weight-before-scale for wq_a.
+            model.load_weights([
+                ('layers.0.attn.wkv.scale', s_kv),
+                ('layers.0.attn.wq_a.weight', w_qa),
+                ('layers.0.attn.wq_a.scale', s_qa),
+                ('layers.0.attn.wkv.weight', w_kv),
+            ])
+            load_weight(sep_qa.weight, w_qa)
+            load_weight(sep_qa.weight_scale_inv, s_qa)
+            load_weight(sep_kv.weight, w_kv)
+            load_weight(sep_kv.weight_scale_inv, s_kv)
+        else:
+            w_qa = torch.randn(cfg.q_lora_rank, cfg.hidden_size, dtype=torch.bfloat16, device=device) * 0.1
+            w_kv = torch.randn(cfg.head_dim, cfg.hidden_size, dtype=torch.bfloat16, device=device) * 0.1
+            model.load_weights([('layers.0.attn.wq_a.weight', w_qa), ('layers.0.attn.wkv.weight', w_kv)])
+            load_weight(sep_qa.weight, w_qa)
+            load_weight(sep_kv.weight, w_kv)
+
+        # Mark initial load done so process_weights_after_loading skips missing-key check for unrelated params.
+        model._has_completed_initial_load = True
+        process_weights_after_loading(model)
+        process_weights_after_loading(sep_qa)
+        process_weights_after_loading(sep_kv)
+
+        attn = model.layers[0].attn
+        with torch.no_grad():
+            attn.q_norm.weight.fill_(1.0)
+            attn.kv_norm.weight.fill_(1.0)
+
+        with torch.inference_mode():
+            for n_tok in (0, 1, 2, 4, 17):
+                x = torch.randn(1, n_tok, cfg.hidden_size, dtype=torch.bfloat16, device=device)
+                q_a, kv_in = attn.wq_a_wkv(x).split((attn.q_lora_rank, attn.head_dim), dim=-1)
+                qr_fused = attn.q_norm(q_a)
+                kv_fused = attn.kv_norm(kv_in)
+                assert qr_fused.is_contiguous() and kv_fused.is_contiguous()
+                qr_ref = attn.q_norm(sep_qa(x))
+                kv_ref = attn.kv_norm(sep_kv(x))
+                torch.testing.assert_close(qr_fused.float(), qr_ref.float(), atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(kv_fused.float(), kv_ref.float(), atol=2e-2, rtol=2e-2)
+
+            # Partial update of wq_a updates q_a and leaves wkv shard and output unchanged.
+            x_chk = torch.randn(1, 3, cfg.hidden_size, dtype=torch.bfloat16, device=device)
+            qa_before, kv_before = (
+                t.clone() for t in attn.wq_a_wkv(x_chk).split((attn.q_lora_rank, attn.head_dim), dim=-1)
+            )
+            old_wkv_param = attn.wq_a_wkv.weight[cfg.q_lora_rank:].clone()
+            new_w_qa = (
+                (torch.randn_like(w_qa, dtype=torch.float32) * 0.6).to(torch.float8_e4m3fn)
+                if quantized
+                else -w_qa
+            )
+            model.load_weights([('layers.0.attn.wq_a.weight', new_w_qa)])
+            model.process_weights_after_loading()
+            qa_after, kv_after = attn.wq_a_wkv(x_chk).split((attn.q_lora_rank, attn.head_dim), dim=-1)
+            assert torch.equal(attn.wq_a_wkv.weight[cfg.q_lora_rank:], old_wkv_param)
+            assert not torch.equal(qa_after, qa_before)
+            torch.testing.assert_close(kv_after.float(), kv_before.float(), atol=1e-2, rtol=1e-2)

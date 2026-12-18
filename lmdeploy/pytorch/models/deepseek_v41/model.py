@@ -75,7 +75,7 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 
-from .engram import _ENGRAM_UVA_MAX_TOKENS, EngramHasher, EngramLayout, V41Engram
+from .engram import EngramHasher, EngramLayout, V41Engram
 from .image_processor import image_token_types, llm_grid
 from .vision import (
     VL_DELIMITER_KEYS,
@@ -93,6 +93,10 @@ _EXPERT_PARAM_RE = re.compile(r'\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)$
 _IMAGE_EXACT_KEYS = frozenset(VL_DELIMITER_KEYS)
 _VISION_PREFIXES = ('vision.', 'aligner.')
 _UNUSED_PREFIXES = ('mtp.',)
+_STACKED_ATTN_MAPPING = (
+    ('.attn.wq_a_wkv.', '.attn.wq_a.', 0),
+    ('.attn.wq_a_wkv.', '.attn.wkv.', 1),
+)
 _STACKED_SHARED_EXPERT_MAPPING = (
     ('.w13', '.w1', 0),
     ('.w13', '.w3', 1),
@@ -617,6 +621,7 @@ class V41Attention(nn.Module):
         self.n_heads = args.n_heads
         self.n_local_heads = args.n_heads // world_size
         self.head_dim = args.head_dim
+        self.q_lora_rank = args.q_lora_rank
         self.rope_head_dim = args.rope_head_dim
         self.n_groups = args.o_groups
         self.n_local_groups = args.o_groups // world_size
@@ -632,16 +637,23 @@ class V41Attention(nn.Module):
         )
         self.attn_sink.weight_loader = _load_vector_shard
 
-        self.wq_a = build_colwise_linear(
+        self.wq_a_wkv = build_merged_colwise_linear(
             args.dim,
-            args.q_lora_rank,
+            [args.q_lora_rank, args.head_dim],
             bias=args.attention_bias,
             dtype=dtype,
             device=device,
             is_tp=False,
+            check_dist=False,
             quant_config=quant_config,
-            prefix=f'layers.{layer_id}.attn.wq_a',
+            layer_type='attn',
+            prefix=f'layers.{layer_id}.attn.wq_a_wkv',
         )
+        block_size = getattr(self.wq_a_wkv, 'block_size', 1)
+        if block_size > 1 and args.q_lora_rank % block_size != 0:
+            raise ValueError(
+                f'q_lora_rank={args.q_lora_rank} must be divisible by block_size={block_size} for fused wq_a_wkv.'
+            )
         self.q_norm = RMSNorm(args.q_lora_rank, args.norm_eps, dtype=dtype, device=device)
         self.wq_b = build_colwise_linear(
             args.q_lora_rank,
@@ -653,16 +665,6 @@ class V41Attention(nn.Module):
             quant_config=quant_config,
             dp_disable_tp=True,
             prefix=f'layers.{layer_id}.attn.wq_b',
-        )
-        self.wkv = build_colwise_linear(
-            args.dim,
-            args.head_dim,
-            bias=args.attention_bias,
-            dtype=dtype,
-            device=device,
-            is_tp=False,
-            quant_config=quant_config,
-            prefix=f'layers.{layer_id}.attn.wkv',
         )
         self.kv_norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
         self.wo_a = DeepseekV4BMM(
@@ -755,9 +757,10 @@ class V41Attention(nn.Module):
         rd = self.rope_head_dim
         cos, sin, neg_sin = rotary_pos_emb
 
-        qr = self.q_norm(self.wq_a(x))
+        q_a, kv_in = self.wq_a_wkv(x).split((self.q_lora_rank, self.head_dim), dim=-1)
+        qr = self.q_norm(q_a)
         q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
-        kv = self.kv_norm(self.wkv(x))
+        kv = self.kv_norm(kv_in)
 
         if q.numel() > 0:
             if q.is_cuda and q.size(0) == 1:
@@ -1630,15 +1633,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     @staticmethod
     def _can_prefetch_engram(layer: V41Block, num_tokens: int, is_decoding: bool, is_capturing: bool) -> bool:
+        del num_tokens, is_decoding, is_capturing
         engram = layer.engram
         if engram is None or not engram.store.is_loaded:
             return False
-        if engram.store.placement == 'gpu':
-            return True
-        if not engram.store.has_uva:
-            return False
-        # Preserve the pinned-staging bulk copy path for long eager prefills (> _ENGRAM_UVA_MAX_TOKENS).
-        return is_decoding or is_capturing or num_tokens <= _ENGRAM_UVA_MAX_TOKENS
+        # Prefetch on the side stream for all T whenever GPU placement or CPU UVA is active,
+        # avoiding synchronous D2H + CPU index_select + main-stream queue drain on long prefills.
+        return engram.store.placement == 'gpu' or bool(engram.store.has_uva)
 
     def _launch_engram_prefetch(
         self,
@@ -1912,7 +1913,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         for layer in self.layers:
             layer.update_weights()
             layer.ffn.gate.update_weights()
-            for proj in (layer.ffn.shared_experts.w13, layer.ffn.shared_experts.w2):
+            for proj in (layer.attn.wq_a_wkv, layer.ffn.shared_experts.w13, layer.ffn.shared_experts.w2):
                 updater = getattr(proj, 'update_weights', None)
                 if updater is not None:
                     updater()
@@ -2675,6 +2676,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             self._load_wo_a(name, weight, params_dict)
             return
         target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+        for param_name, shard_name, shard_id in _STACKED_ATTN_MAPPING:
+            if shard_name in target_name:
+                mapped = target_name.replace(shard_name, param_name)
+                if mapped not in params_dict:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                load_weight(params_dict[mapped], weight, shard_id=shard_id)
+                return
         if target_name not in params_dict:
             raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
         load_weight(params_dict[target_name], weight)
