@@ -245,11 +245,12 @@ def c2_compress_and_update_state(
     state: torch.Tensor,
     state_ids: torch.Tensor,
     meta: V41AttentionMetadata,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     """Pool consecutive token pairs in FP32 and update per-sequence state.
 
-    Writes each completed pair ``(2j, 2j + 1)`` (cast to ``bfloat16`` prior to
-    ``RMSNorm``) into the odd-position slot ``pos = 2j + 1`` of the output
+    Writes each completed pair ``(2j, 2j + 1)`` (cast to ``out_dtype`` prior
+    to ``RMSNorm``) into the odd-position slot ``pos = 2j + 1`` of the output
     tensor. Even/incomplete slots are zero-initialized and ignored by
     ``fill_compressed_kv``.
 
@@ -261,18 +262,23 @@ def c2_compress_and_update_state(
         state_ids: ``[B]`` slot indices (negative entries are padded/skipped).
         meta: ``V41AttentionMetadata`` carrying ``is_decoding``,
             ``cu_q_seqlens``, ``kv_seqlens``, and ``max_q_seqlen``.
+        out_dtype: Output tensor dtype (default ``torch.bfloat16``).
 
     Returns:
-        ``[T, D]`` ``bfloat16`` tensor with completed pairs at odd positions.
+        ``[T, D]`` tensor of ``out_dtype`` with completed pairs at odd positions.
     """
     if kv.dim() != 2 or score.shape != kv.shape:
         raise ValueError(f'kv and score must be matching 2D tensors [T, D], got {tuple(kv.shape)} and '
                          f'{tuple(score.shape)}.')
     if state.dim() != 4 or state.size(1) != 2 or state.size(2) != 2 or state.size(3) != kv.size(1):
         raise ValueError(f'state must have shape [S, 2, 2, {kv.size(1)}], got {tuple(state.shape)}.')
+    if out_dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f'c2_compress_and_update_state supports bfloat16/float16/float32 out_dtype, got {out_dtype}.')
+    if score.device != kv.device or state.device != kv.device or state_ids.device != kv.device:
+        raise ValueError(f'All inputs to c2_compress_and_update_state must be on device {kv.device}.')
 
     total_tokens, dim = kv.shape
-    out = torch.zeros((total_tokens, dim), dtype=torch.bfloat16, device=kv.device)
+    out = torch.zeros((total_tokens, dim), dtype=out_dtype, device=kv.device)
     batch_size = state_ids.numel()
     if total_tokens == 0 or batch_size == 0:
         return out

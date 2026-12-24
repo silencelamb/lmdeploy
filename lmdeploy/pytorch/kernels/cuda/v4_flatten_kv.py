@@ -27,9 +27,10 @@ def _dequant_fp8_token(nope_ptr, rope_bf16_ptr, scale_ptr, out_ptr,
     """
     slot64 = slot_val.to(tl.int64)
     pos64 = pos_val.to(tl.int64)
+    out_row64 = out_row.to(tl.int64)
 
     # NoPE tiles: FP8 dequantize
-    offs_tile = tl.arange(0, TILE_SIZE)
+    offs_tile = tl.arange(0, TILE_SIZE).to(tl.int64)
     for tile_idx in range(NUM_TILES):
         d_base = tile_idx * TILE_SIZE
         nope_ptrs = (nope_ptr
@@ -47,18 +48,18 @@ def _dequant_fp8_token(nope_ptr, rope_bf16_ptr, scale_ptr, out_ptr,
         scale_f32 = tl.cast(scale_bits, tl.float32, bitcast=True)
 
         dequant = (nope_fp8.to(tl.float32) * scale_f32).to(tl.bfloat16)
-        out_off_tile = (out_row * stride_out_s
+        out_off_tile = (out_row64 * stride_out_s
                         + (d_base + offs_tile) * stride_out_d)
         tl.store(out_ptr + out_off_tile, dequant)
 
     # RoPE: direct bf16 copy
-    rope_offs = tl.arange(0, D_ROPE)
+    rope_offs = tl.arange(0, D_ROPE).to(tl.int64)
     rope_ptrs = (rope_bf16_ptr
                  + slot64 * stride_rope_slot
                  + pos64 * stride_rope_pos
                  + rope_offs * stride_rope_d)
     rope_val = tl.load(rope_ptrs)
-    out_off_rope = (out_row * stride_out_s
+    out_off_rope = (out_row64 * stride_out_s
                     + (D_NOPE + rope_offs) * stride_out_d)
     tl.store(out_ptr + out_off_rope, rope_val)
 
@@ -114,11 +115,11 @@ def _flatten_v4_kv_kernel(
     HAS_RAW_KV: tl.constexpr,
     HAS_KV_FLOOR: tl.constexpr = False,
 ):
-    batch_id = tl.program_id(0)
-    token_id = tl.program_id(1)
+    token_id = tl.program_id(0).to(tl.int64)
+    batch_id = tl.program_id(1).to(tl.int64)
 
-    flat_kv_len = tl.load(flat_kv_lens_ptr + batch_id)
-    start_loc = tl.load(start_loc_ptr + batch_id)
+    flat_kv_len = tl.load(flat_kv_lens_ptr + batch_id).to(tl.int64)
+    start_loc = tl.load(start_loc_ptr + batch_id).to(tl.int64)
 
     if token_id >= flat_kv_len:
         return
@@ -126,15 +127,15 @@ def _flatten_v4_kv_kernel(
     # Ring buffer covers only the previous window (before current chunk).
     # For first-time prefill (start_pos=0), prev_window_len=0 and all tokens
     # come from raw_kv. For chunked prefill, prev_window_len=min(start_pos, WINDOW_SIZE).
-    start_pos_val = tl.load(start_pos_ptr + batch_id).to(tl.int32)
+    start_pos_val = tl.load(start_pos_ptr + batch_id).to(tl.int64)
     if HAS_KV_FLOOR:
-        floor_val = tl.maximum(tl.load(kv_floor_ptr + batch_id).to(tl.int32), 0)
+        floor_val = tl.maximum(tl.load(kv_floor_ptr + batch_id).to(tl.int64), 0)
         window_start = tl.maximum(start_pos_val - WINDOW_SIZE, floor_val)
         prev_window_len = tl.maximum(start_pos_val - window_start, 0)
     else:
         prev_window_len = tl.minimum(start_pos_val, WINDOW_SIZE)
         window_start = tl.maximum(start_pos_val - WINDOW_SIZE, 0)
-    offs_d = tl.arange(0, HEAD_DIM)
+    offs_d = tl.arange(0, HEAD_DIM).to(tl.int64)
 
     out_row = start_loc + token_id
 
@@ -144,7 +145,7 @@ def _flatten_v4_kv_kernel(
         ring_pos = actual_pos % WINDOW_SIZE
 
         if HAS_SLOT:
-            slot_val = tl.load(slot_ptr + batch_id)
+            slot_val = tl.load(slot_ptr + batch_id).to(tl.int64)
             if slot_val < 0:
                 # Padded slot: write zeros
                 val = tl.zeros((HEAD_DIM,), dtype=out_ptr.dtype.element_ty)
@@ -169,11 +170,10 @@ def _flatten_v4_kv_kernel(
                 out_row, stride_out_s, stride_out_d,
                 D_NOPE=448, D_ROPE=64, TILE_SIZE=64, NUM_TILES=7)
 
-    elif HAS_RAW_KV and token_id < prev_window_len + tl.load(raw_kv_lens_ptr + batch_id):
+    elif HAS_RAW_KV and token_id < prev_window_len + tl.load(raw_kv_lens_ptr + batch_id).to(tl.int64):
         # ---- Current chunk region (from raw KV input) ----
-        raw_kv_len = tl.load(raw_kv_lens_ptr + batch_id)
         local_pos = token_id - prev_window_len
-        cu_raw_kv_val = tl.load(cu_raw_kv_ptr + batch_id)
+        cu_raw_kv_val = tl.load(cu_raw_kv_ptr + batch_id).to(tl.int64)
         src_ptr = (raw_kv_ptr + (cu_raw_kv_val + local_pos) * stride_rkv_s
                    + offs_d * stride_rkv_d)
         val = tl.load(src_ptr)
@@ -183,11 +183,11 @@ def _flatten_v4_kv_kernel(
 
     elif HAS_COMPRESS:
         # ---- Compressed region: FP8 dequantize path ----
-        raw_kv_len = tl.load(raw_kv_lens_ptr + batch_id) if HAS_RAW_KV else 0
+        raw_kv_len = tl.load(raw_kv_lens_ptr + batch_id).to(tl.int64) if HAS_RAW_KV else tl.full((), 0, tl.int64)
         comp_pos = token_id - prev_window_len - raw_kv_len
         page_id = comp_pos // BLOCK_SIZE
         page_off = comp_pos % BLOCK_SIZE
-        phys_block = tl.load(block_offsets_ptr + batch_id * stride_boff + page_id)
+        phys_block = tl.load(block_offsets_ptr + batch_id * stride_boff + page_id).to(tl.int64)
 
         _dequant_fp8_token(
             fp8_nope_rope_ptr, fp8_rope_bf16_ptr, fp8_scales_u8_ptr, out_ptr,
@@ -316,8 +316,11 @@ def flatten_v4_kv(
 
     if bsz == 0 or max_flat_kv_len == 0:
         return flat_kv, cu_seqlens_k
+    if bsz > 65535:
+        raise ValueError(f'flatten_v4_kv batch size {bsz} exceeds CUDA grid-Y limit 65535.')
 
-    grid = (bsz, max_flat_kv_len)
+    # Place token index along grid X (limit 2^31 - 1) so 64K+ prefills never hit the 65535 grid-Y cap.
+    grid = (max_flat_kv_len, bsz)
 
     # Build FP8 compressed KV views
     if has_compress:

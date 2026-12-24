@@ -28,6 +28,26 @@ from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_ca
 from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
 
 
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
+    """Return half-open ``[start, end)`` byte span touched by a tensor."""
+    start = t.data_ptr()
+    if t.numel() == 0:
+        return start, start
+    max_off = sum((s - 1) * st for s, st in zip(t.shape, t.stride()) if s > 1 and st > 0)
+    min_off = sum((s - 1) * st for s, st in zip(t.shape, t.stride()) if s > 1 and st < 0)
+    esize = t.element_size()
+    return start + min_off * esize, start + (max_off + 1) * esize
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return whether two tensors overlap in memory (pure Python, zero sync)."""
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+    a_lo, a_hi = _tensor_byte_span(a)
+    b_lo, b_hi = _tensor_byte_span(b)
+    return a_lo < b_hi and b_lo < a_hi
+
+
 def sm90_wgmma_mqa_supported(device: torch.device | int,
                              head_dim: int = 128,
                              num_heads: int = 32) -> bool:
@@ -49,7 +69,8 @@ def sm90_wgmma_mqa_supported(device: torch.device | int,
     'effective_max_k',
     'stride_pt_t',
     'stride_cb_t',
-    'stride_o_t',
+    'stride_os_t',
+    'stride_op_t',
 ])
 def _candidate_fp8_paged_mqa_logits_kernel(
     q_ptr,          # [T, H, 128] float8_e4m3fn
@@ -69,7 +90,8 @@ def _candidate_fp8_paged_mqa_logits_kernel(
     stride_ks_p: tl.constexpr,
     stride_pt_t,
     stride_cb_t,
-    stride_o_t,
+    stride_os_t,
+    stride_op_t,
     num_cand_blocks,
     max_pages,
     effective_max_k,
@@ -117,9 +139,9 @@ def _candidate_fp8_paged_mqa_logits_kernel(
         out_mask = tl.reshape(tl.broadcast_to(cb_in[:, None], (CB_PER_TILE, CAND_B)), (BLOCK_N, ))
 
         if tl.sum(valid.to(tl.int32)) == 0:
-            tl.store(out_s_ptr + row * stride_o_t + out_col,
+            tl.store(out_s_ptr + row * stride_os_t + out_col,
                      tl.full((BLOCK_N, ), float('-inf'), tl.float32), mask=out_mask)
-            tl.store(out_p_ptr + row * stride_o_t + out_col,
+            tl.store(out_p_ptr + row * stride_op_t + out_col,
                      tl.full((BLOCK_N, ), -1, tl.int32), mask=out_mask)
         else:
             phys_n = tl.reshape(tl.broadcast_to(phys[:, None], (CB_PER_TILE, CAND_B)), (BLOCK_N, ))
@@ -133,8 +155,8 @@ def _candidate_fp8_paged_mqa_logits_kernel(
             logits = tl.dot(k_mat, q_t, out_dtype=tl.float32)
             logits = tl.maximum(logits, 0.0) * qw[None, :]
             s = tl.sum(logits, axis=1) * ks
-            tl.store(out_s_ptr + row * stride_o_t + out_col, tl.where(valid, s, float('-inf')), mask=out_mask)
-            tl.store(out_p_ptr + row * stride_o_t + out_col, tl.where(valid, pos, -1).to(tl.int32), mask=out_mask)
+            tl.store(out_s_ptr + row * stride_os_t + out_col, tl.where(valid, s, float('-inf')), mask=out_mask)
+            tl.store(out_p_ptr + row * stride_op_t + out_col, tl.where(valid, pos, -1).to(tl.int32), mask=out_mask)
 
 
 @triton.jit(do_not_specialize=['max_pages', 'effective_max_k', 'stride_pt_t', 'stride_o_t'])
@@ -288,6 +310,7 @@ def candidate_fp8_paged_mqa_logits(
     *,
     is_decoding: bool = False,
     max_k_seqlen: int | None = None,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score only ``candidate_blocks`` from packed 132 B FP8 index-K cache.
 
@@ -301,24 +324,89 @@ def candidate_fp8_paged_mqa_logits(
         candidate_block_size: Entries per candidate block (must divide ``epb`` and 128).
         is_decoding: Selects ``tiles_per_cta=1`` (decode) vs ``2`` (long prefill).
         max_k_seqlen: Optional upper bound clamped against ``compress_lens``.
+        out: Optional preallocated ``(out_scores, out_pos)`` tuple of shapes
+            ``[T, K_b * candidate_block_size]`` (``float32`` and ``int32``,
+            last-dim stride 1).
 
     Returns:
         ``(cand_scores, cand_pos)`` of shape ``[T, K_b * candidate_block_size]``,
         ``float32`` and ``int32`` (invalid / out-of-range entries set to ``-inf`` / ``-1``).
     """
+    if q_fp8.ndim != 3:
+        raise ValueError(f'candidate_fp8_paged_mqa_logits expects 3D q_fp8 [T, H, 128], got {tuple(q_fp8.shape)}.')
     total_tokens, num_heads, head_dim = q_fp8.shape
-    num_cand_blocks = candidate_blocks.size(1)
-    cand_width = num_cand_blocks * candidate_block_size
     device = q_fp8.device
 
     if head_dim != 128 or num_heads not in (32, 64):
         raise ValueError(f'candidate_fp8_paged_mqa_logits requires H in (32, 64) and D=128, got ({num_heads}, '
                          f'{head_dim}).')
+    if q_scale_w.ndim != 2 or q_scale_w.shape != (total_tokens, num_heads):
+        raise ValueError(f'q_scale_w shape {tuple(q_scale_w.shape)} != ({total_tokens}, {num_heads}).')
+    if index_k_cache.ndim != 4 or index_k_cache.dtype != torch.uint8 or index_k_cache.size(-1) != head_dim + 4:
+        raise ValueError(f'index_k_cache must be 4D uint8 [..., {head_dim + 4}], got {index_k_cache.dtype} '
+                         f'{tuple(index_k_cache.shape)}.')
+    if page_table.ndim != 2 or page_table.size(0) != total_tokens:
+        raise ValueError(f'page_table must be 2D with {total_tokens} rows, got {tuple(page_table.shape)}.')
+    if candidate_blocks.ndim != 2 or candidate_blocks.size(0) != total_tokens:
+        raise ValueError(f'candidate_blocks must be 2D with {total_tokens} rows, got {tuple(candidate_blocks.shape)}.')
+    if compress_lens.ndim != 1 or compress_lens.size(0) != total_tokens:
+        raise ValueError(f'compress_lens must be 1D with {total_tokens} elements, got {tuple(compress_lens.shape)}.')
+    if (q_scale_w.device != device or index_k_cache.device != device or page_table.device != device
+            or candidate_blocks.device != device or compress_lens.device != device):
+        raise ValueError(f'All inputs to candidate_fp8_paged_mqa_logits must be on device {device}.')
+
+    num_cand_blocks = candidate_blocks.size(1)
+    cand_width = num_cand_blocks * candidate_block_size
     epb = index_k_cache.size(1)
     if candidate_block_size <= 0 or epb % candidate_block_size != 0 or 128 % candidate_block_size != 0:
         raise ValueError(f'candidate_block_size={candidate_block_size} must divide epb={epb} and 128.')
 
+    if out is not None:
+        if not isinstance(out, tuple) or len(out) != 2:
+            raise ValueError('candidate_fp8_paged_mqa_logits expects out=(out_scores, out_pos) tuple.')
+        out_s, out_p = out
+        if out_s.ndim != 2 or out_s.shape != (total_tokens, cand_width):
+            raise ValueError(
+                f'out_scores shape {tuple(out_s.shape)} != ({total_tokens}, {cand_width}).'
+            )
+        if out_s.dtype != torch.float32:
+            raise ValueError(f'out_scores must be float32, got {out_s.dtype}.')
+        if out_s.device != device:
+            raise ValueError(f'out_scores device {out_s.device} != q_fp8 device {device}.')
+        if out_s.stride(-1) != 1:
+            raise ValueError(f'out_scores must have stride(-1) == 1, got {out_s.stride(-1)}.')
+        if total_tokens > 1 and out_s.stride(0) < cand_width:
+            raise ValueError(f'out_scores row stride {out_s.stride(0)} < width {cand_width} (overlapping rows).')
+        if out_p.ndim != 2 or out_p.shape != (total_tokens, cand_width):
+            raise ValueError(
+                f'out_pos shape {tuple(out_p.shape)} != ({total_tokens}, {cand_width}).'
+            )
+        if out_p.dtype != torch.int32:
+            raise ValueError(f'out_pos must be int32, got {out_p.dtype}.')
+        if out_p.device != device:
+            raise ValueError(f'out_pos device {out_p.device} != q_fp8 device {device}.')
+        if out_p.stride(-1) != 1:
+            raise ValueError(f'out_pos must have stride(-1) == 1, got {out_p.stride(-1)}.')
+        if total_tokens > 1 and out_p.stride(0) < cand_width:
+            raise ValueError(f'out_pos row stride {out_p.stride(0)} < width {cand_width} (overlapping rows).')
+        if _tensors_overlap(out_s, out_p):
+            raise ValueError('out_scores and out_pos must not overlap in memory.')
+        for inp_name, inp in (
+            ('q_fp8', q_fp8),
+            ('q_scale_w', q_scale_w),
+            ('index_k_cache', index_k_cache),
+            ('page_table', page_table),
+            ('candidate_blocks', candidate_blocks),
+            ('compress_lens', compress_lens),
+        ):
+            if _tensors_overlap(out_s, inp) or _tensors_overlap(out_p, inp):
+                raise ValueError(f'out buffers must not alias input {inp_name}.')
+    else:
+        out_s = out_p = None
+
     if total_tokens == 0 or num_cand_blocks == 0:
+        if out_s is not None and out_p is not None:
+            return out_s, out_p
         return (
             torch.empty((total_tokens, cand_width), dtype=torch.float32, device=device),
             torch.empty((total_tokens, cand_width), dtype=torch.int32, device=device),
@@ -329,6 +417,10 @@ def candidate_fp8_paged_mqa_logits(
     if max_k_seqlen is not None:
         effective_max_k = min(effective_max_k, max(max_k_seqlen, 0))
     if effective_max_k == 0:
+        if out_s is not None and out_p is not None:
+            out_s.fill_(float('-inf'))
+            out_p.fill_(-1)
+            return out_s, out_p
         return (
             torch.full((total_tokens, cand_width), float('-inf'), dtype=torch.float32, device=device),
             torch.full((total_tokens, cand_width), -1, dtype=torch.int32, device=device),
@@ -348,8 +440,9 @@ def candidate_fp8_paged_mqa_logits(
     k_vals, k_scales = _get_v4_packed_index_cache_views(index_k_cache, head_dim)
     k_scales_2d = k_scales.squeeze(-1)
 
-    out_s = torch.empty((total_tokens, cand_width), dtype=torch.float32, device=device)
-    out_p = torch.empty((total_tokens, cand_width), dtype=torch.int32, device=device)
+    if out_s is None or out_p is None:
+        out_s = torch.empty((total_tokens, cand_width), dtype=torch.float32, device=device)
+        out_p = torch.empty((total_tokens, cand_width), dtype=torch.int32, device=device)
 
     cb_per_tile = 128 // candidate_block_size  # 16 for candidate_block_size=8 -> BLOCK_N=128
     total_tiles = triton.cdiv(num_cand_blocks, cb_per_tile)
@@ -375,6 +468,7 @@ def candidate_fp8_paged_mqa_logits(
         page_table.stride(0),
         candidate_blocks.stride(0),
         out_s.stride(0),
+        out_p.stride(0),
         num_cand_blocks,
         max_pages,
         effective_max_k,
@@ -421,15 +515,56 @@ def r2_fp8_paged_mqa_logits(
     Returns:
         ``[T, max_k_seqlen]`` ``float32`` logits tensor.
     """
+    if q_fp8.ndim != 3:
+        raise ValueError(f'r2_fp8_paged_mqa_logits expects 3D q_fp8 [T, H, 128], got {tuple(q_fp8.shape)}.')
     total_tokens, num_heads, head_dim = q_fp8.shape
-    epb = index_k_cache.size(1)
+    device = q_fp8.device
     if head_dim != 128 or num_heads not in (32, 64):
         raise ValueError(f'r2_fp8_paged_mqa_logits requires H in (32, 64) and D=128, got ({num_heads}, {head_dim}).')
+    if index_k_cache.ndim != 4 or index_k_cache.dtype != torch.uint8 or index_k_cache.size(-1) != head_dim + 4:
+        raise ValueError(f'index_k_cache must be 4D uint8 [..., {head_dim + 4}], got {index_k_cache.dtype} '
+                         f'{tuple(index_k_cache.shape)}.')
+    epb = index_k_cache.size(1)
     if epb != 32:
         raise ValueError(f'r2_fp8_paged_mqa_logits requires entries_per_block=32, got {epb}.')
+    if q_scale_w.ndim != 2 or q_scale_w.shape != (total_tokens, num_heads):
+        raise ValueError(f'q_scale_w shape {tuple(q_scale_w.shape)} != ({total_tokens}, {num_heads}).')
+    if page_table.ndim != 2 or page_table.size(0) != total_tokens:
+        raise ValueError(f'page_table must be 2D with {total_tokens} rows, got {tuple(page_table.shape)}.')
+    if compress_lens.ndim != 1 or compress_lens.size(0) != total_tokens:
+        raise ValueError(f'compress_lens must be 1D with {total_tokens} elements, got {tuple(compress_lens.shape)}.')
+    if (q_scale_w.device != device or index_k_cache.device != device or page_table.device != device
+            or compress_lens.device != device):
+        raise ValueError(f'All inputs to r2_fp8_paged_mqa_logits must be on device {device}.')
 
+    expected_w = max(max_k_seqlen, 0)
     if out is None:
-        out = torch.empty((total_tokens, max(max_k_seqlen, 0)), dtype=torch.float32, device=q_fp8.device)
+        out = torch.empty((total_tokens, expected_w), dtype=torch.float32, device=device)
+    else:
+        if out.ndim != 2 or out.shape != (total_tokens, expected_w):
+            raise ValueError(
+                f'r2_fp8_paged_mqa_logits expected out shape ({total_tokens}, {expected_w}), '
+                f'got {tuple(out.shape)}.'
+            )
+        if out.dtype != torch.float32:
+            raise ValueError(f'r2_fp8_paged_mqa_logits requires float32 out, got {out.dtype}.')
+        if out.device != device:
+            raise ValueError(f'out device {out.device} != q_fp8 device {device}.')
+        if out.stride(-1) != 1:
+            raise ValueError(f'r2_fp8_paged_mqa_logits requires out.stride(-1) == 1, got {out.stride(-1)}.')
+        if total_tokens > 1 and out.stride(0) < expected_w:
+            raise ValueError(
+                f'r2_fp8_paged_mqa_logits out row stride {out.stride(0)} < width {expected_w} (overlapping rows).'
+            )
+        for inp_name, inp in (
+            ('q_fp8', q_fp8),
+            ('q_scale_w', q_scale_w),
+            ('index_k_cache', index_k_cache),
+            ('page_table', page_table),
+            ('compress_lens', compress_lens),
+        ):
+            if _tensors_overlap(out, inp):
+                raise ValueError(f'r2_fp8_paged_mqa_logits out must not alias input {inp_name}.')
     max_pages = page_table.size(1)
     effective_max_k = min(max(max_k_seqlen, 0), max_pages * epb)
     if total_tokens == 0 or effective_max_k == 0:

@@ -69,7 +69,12 @@ def deep_gemm_paged_mqa_supported(device: torch.device | int,
         return False
     if num_heads not in (32, 64) or entries_per_block not in (32, 64):
         return False
-    dev_idx = device if isinstance(device, int) else (device.index if device.index is not None else 0)
+    if isinstance(device, torch.device):
+        if device.type != 'cuda':
+            return False
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        dev_idx = device
     cc_major, _ = get_device_props(dev_idx)['compute_capability']
     if entries_per_block == 32:
         # deep_gemm 2.5.0 asserts: block_kv == 64 or (arch_major == 10 and block_kv == 32).
@@ -180,6 +185,8 @@ def select_candidate_blocks(
     compress_lens: torch.Tensor | int,
     topk_blocks: int = 2048,
     block_size: int = 8,
+    *,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Select level-1 candidate block indices with newest-block pinning.
 
@@ -247,7 +254,8 @@ def select_candidate_blocks(
     elif block_scores.is_cuda and is_sparse_index_topk_supported(k):
         ones_q = torch.ones((n_rows, ), dtype=torch.int32, device=logits.device)
         full_lens = torch.full((n_rows, ), num_blocks, dtype=torch.int32, device=logits.device)
-        top_idx = sparse_index_topk(block_scores, ones_q, full_lens, k=k, fill=-1, descending=True)
+        top_idx = sparse_index_topk(
+            block_scores, ones_q, full_lens, k=k, fill=-1, descending=True, deterministic=deterministic)
         top_vals = block_scores.gather(1, top_idx.clamp_min(0).to(torch.long))
         selected = torch.where((top_idx >= 0) & (top_vals > float('-inf')), top_idx, -1)
     else:
@@ -262,11 +270,13 @@ def _select_topk_left_packed(
     k: int,
     ones_q: torch.Tensor,
     prefer_torch: bool = False,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Select ``k`` highest-scoring column indices per row, left-packed."""
     n_rows, width = scores.shape
     if not prefer_torch and is_sparse_index_topk_supported(k) and scores.dtype == torch.float32:
-        return sparse_index_topk(scores, ones_q, row_seqlens, k=k, fill=-1, descending=True)
+        return sparse_index_topk(
+            scores, ones_q, row_seqlens, k=k, fill=-1, descending=True, deterministic=deterministic)
     if not prefer_torch and _is_power_of_two(k) and k <= 2048:
         # bitonic_topk assumes matching row strides between scores, tmp_scores,
         # and tmp_ids (deep_gemm returns padded row strides when width % 64 != 0).
@@ -291,6 +301,7 @@ def _topk_from_gathered_candidates(
     cand_pos: torch.Tensor,
     index_topk: int,
     ones_q: torch.Tensor,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select left-packed top-``index_topk`` logical indices from gathered
     candidate ``(scores, pos)`` pairs."""
@@ -305,10 +316,17 @@ def _topk_from_gathered_candidates(
         index_topk,
         ones_q,
         prefer_torch=(cand_width <= index_topk),
+        deterministic=deterministic,
     )
     valid_local = local_topk >= 0
     mapped = cand_pos.gather(1, local_topk.clamp_min(0).to(torch.long))
     mapped = torch.where(valid_local, mapped, -1)
+    if deterministic and cand_width > index_topk:
+        # Deterministic sparse_index_topk emits selected slots in ascending
+        # column order, which can interleave -1 slots from partially filled or
+        # padded candidate blocks before valid entries when valid_count < k.
+        pack_order = (mapped < 0).to(torch.int8).argsort(dim=-1, stable=True)
+        mapped = mapped.gather(1, pack_order)
     topk_len = (mapped >= 0).sum(dim=-1, dtype=torch.int32)
     return mapped, topk_len
 
@@ -320,6 +338,7 @@ def _select_from_candidates(
     index_topk: int,
     block_size: int,
     ones_q: torch.Tensor,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather candidate-block scores, mask future entries, return left-packed
     top-``index_topk`` logical indices and valid counts."""
@@ -364,7 +383,8 @@ def _select_from_candidates(
         cand_scores = torch.where(valid, gathered, float('-inf'))
         cand_pos = torch.where(valid, pos, -1)
 
-    return _topk_from_gathered_candidates(cand_scores, cand_pos, index_topk, ones_q)
+    return _topk_from_gathered_candidates(
+        cand_scores, cand_pos, index_topk, ones_q, deterministic=deterministic)
 
 
 class V41IndexerRunner:
@@ -381,6 +401,7 @@ class V41IndexerRunner:
         candidate_topk_blocks: int = 2048,
         candidate_block_size: int = 8,
         max_score_bytes: int = V41_INDEX_MAX_SCORE_BYTES,
+        deterministic: bool = False,
     ) -> None:
         if compress_ratio not in (1, 2):
             raise ValueError(f'V41IndexerRunner supports compress_ratio in (1, 2), got {compress_ratio}.')
@@ -397,6 +418,7 @@ class V41IndexerRunner:
         self.candidate_topk_blocks = candidate_topk_blocks
         self.candidate_block_size = candidate_block_size
         self.max_score_bytes = max_score_bytes
+        self.deterministic = bool(deterministic)
 
     def _score_chunk_triton(
         self,
@@ -474,10 +496,16 @@ class V41IndexerRunner:
             raise RuntimeError(f'Missing index_score_meta for compress_ratio={self.compress_ratio}.')
         max_k_seqlen = score_meta.max_k_seqlen or 0
 
+        cand_cap = self.candidate_topk_blocks * self.candidate_block_size
+        skip_candidates = max_k_seqlen <= cand_cap
+
         if self.uses_candidates:
             if candidate_blocks is None:
-                raise ValueError('candidate_blocks is required when uses_candidates=True.')
-            cand_2d = candidate_blocks.flatten(0, 1) if candidate_blocks.dim() == 3 else candidate_blocks
+                if not skip_candidates:
+                    raise ValueError('candidate_blocks is required when uses_candidates=True.')
+                cand_2d = None
+            else:
+                cand_2d = candidate_blocks.flatten(0, 1) if candidate_blocks.dim() == 3 else candidate_blocks
         else:
             cand_2d = None
 
@@ -486,7 +514,7 @@ class V41IndexerRunner:
             out_idx = torch.full((total_tokens, self.index_topk), -1, dtype=torch.int32, device=device)
             out_len = torch.zeros((total_tokens, ), dtype=torch.int32, device=device)
             out_cand = (torch.empty((total_tokens, 0), dtype=torch.int32, device=device)
-                        if self.is_candidate_source else None)
+                        if (self.is_candidate_source and not skip_candidates) else None)
             return V4IndexerOutput(indices_in_kvcache=out_idx, topk_length=out_len), out_cand
 
         weights_2d = weights.reshape(total_tokens, num_heads)
@@ -523,7 +551,7 @@ class V41IndexerRunner:
                     ones_q = (cached_ones if cached_ones is not None
                               else torch.ones((total_tokens, ), dtype=torch.int32, device=device))
                     topk_idx, topk_len = _topk_from_gathered_candidates(
-                        cand_scores, cand_pos, self.index_topk, ones_q)
+                        cand_scores, cand_pos, self.index_topk, ones_q, deterministic=self.deterministic)
                     return V4IndexerOutput(indices_in_kvcache=topk_idx, topk_length=topk_len), None
 
                 out_idx = torch.empty((total_tokens, self.index_topk), dtype=torch.int32, device=device)
@@ -537,7 +565,12 @@ class V41IndexerRunner:
                         candidate_block_size=self.candidate_block_size, is_decoding=meta.is_decoding,
                         max_k_seqlen=max_k_seqlen)
                     idx_c, len_c = _topk_from_gathered_candidates(
-                        cand_scores, cand_pos, self.index_topk, base_ones[:end - start])
+                        cand_scores,
+                        cand_pos,
+                        self.index_topk,
+                        base_ones[:end - start],
+                        deterministic=self.deterministic,
+                    )
                     out_idx[start:end] = idx_c
                     out_len[start:end] = len_c
                 return V4IndexerOutput(indices_in_kvcache=out_idx, topk_length=out_len), None
@@ -589,23 +622,42 @@ class V41IndexerRunner:
                     topk_seqlens, page_table, cu_q_rows, max_k_seqlen)
 
             out_cand = None
-            if self.is_candidate_source:
+            if self.is_candidate_source and not skip_candidates:
                 out_cand = select_candidate_blocks(
-                    scores, topk_seqlens, self.candidate_topk_blocks, self.candidate_block_size)
+                    scores,
+                    topk_seqlens,
+                    self.candidate_topk_blocks,
+                    self.candidate_block_size,
+                    deterministic=self.deterministic,
+                )
 
-            if self.uses_candidates:
+            if cand_2d is not None:
                 topk_idx, topk_len = _select_from_candidates(
-                    scores, cand_2d, topk_seqlens, self.index_topk, self.candidate_block_size, ones_q)
+                    scores,
+                    cand_2d,
+                    topk_seqlens,
+                    self.index_topk,
+                    self.candidate_block_size,
+                    ones_q,
+                    deterministic=self.deterministic,
+                )
             else:
-                topk_idx = _select_topk_left_packed(scores, topk_seqlens, self.index_topk, ones_q)
-                topk_len = topk_seqlens.clamp(max=self.index_topk)
+                topk_idx = _select_topk_left_packed(
+                    scores,
+                    topk_seqlens,
+                    self.index_topk,
+                    ones_q,
+                    deterministic=self.deterministic,
+                )
+                topk_len = topk_seqlens.clamp(max=min(self.index_topk, max_k_seqlen))
             return V4IndexerOutput(indices_in_kvcache=topk_idx, topk_length=topk_len), out_cand
 
         # Chunked path to bound transient [chunk_size, max_k_seqlen] FP32 logits.
         out_idx = torch.empty((total_tokens, self.index_topk), dtype=torch.int32, device=device)
         out_len = torch.empty((total_tokens, ), dtype=torch.int32, device=device)
+        emit_cand = self.is_candidate_source and not skip_candidates
         out_cand = (torch.empty((total_tokens, num_cand_blocks), dtype=torch.int32, device=device)
-                    if self.is_candidate_source else None)
+                    if emit_cand else None)
 
         chunk_scheds = getattr(score_meta, 'chunk_schedule_metadata', None)
         if use_deep_gemm and (chunk_scheds is None or getattr(score_meta, 'chunk_size', None) != chunk_size):
@@ -650,16 +702,34 @@ class V41IndexerRunner:
                     q_fp8_3d[start:end], q_scale_weighted[start:end], k_vals, k_scales_2d,
                     sl_c, bo_c, base_cu_q[:cur + 1], max_k_seqlen)
 
-            if self.is_candidate_source:
+            if emit_cand:
                 out_cand[start:end] = select_candidate_blocks(
-                    scores, sl_c, self.candidate_topk_blocks, self.candidate_block_size)
+                    scores,
+                    sl_c,
+                    self.candidate_topk_blocks,
+                    self.candidate_block_size,
+                    deterministic=self.deterministic,
+                )
 
-            if self.uses_candidates:
+            if cand_2d is not None:
                 idx_c, len_c = _select_from_candidates(
-                    scores, cand_2d[start:end], sl_c, self.index_topk, self.candidate_block_size, ones_c)
+                    scores,
+                    cand_2d[start:end],
+                    sl_c,
+                    self.index_topk,
+                    self.candidate_block_size,
+                    ones_c,
+                    deterministic=self.deterministic,
+                )
             else:
-                idx_c = _select_topk_left_packed(scores, sl_c, self.index_topk, ones_c)
-                len_c = sl_c.clamp(max=self.index_topk)
+                idx_c = _select_topk_left_packed(
+                    scores,
+                    sl_c,
+                    self.index_topk,
+                    ones_c,
+                    deterministic=self.deterministic,
+                )
+                len_c = sl_c.clamp(max=min(self.index_topk, max_k_seqlen))
             out_idx[start:end] = idx_c
             out_len[start:end] = len_c
 

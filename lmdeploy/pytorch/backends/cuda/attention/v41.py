@@ -57,8 +57,10 @@ class V41AttentionMetadata(V4AttentionMetadata):
     prefill_shared: _V4PrefillSharedMeta | None = None
     ratio_meta: dict[int, _V4RatioMeta] = field(default_factory=dict)
     kv_floor: torch.Tensor | None = None
+    sum_q_seqlen: int | None = None
     decode_ones: torch.Tensor | None = None
-    decode_comp_cache: dict[int, tuple[V4IndexerOutput, torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    decode_comp_cache: dict[tuple[int, int], tuple[V4IndexerOutput, torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict)
 
     def get_ratio_meta(self, ratio: int) -> _V4RatioMeta:
         ratio_meta = self.ratio_meta.get(ratio)
@@ -109,6 +111,9 @@ class V41AttentionMetadata(V4AttentionMetadata):
             max_kv_seqlen = block_offsets.size(1) * block_size
             max_q_seqlen = 1
             sum_kv_seqlen = step_ctx.sum_kv_seqlen
+            sum_q_seqlen = getattr(step_ctx, 'sum_q_seqlen', None)
+            if sum_q_seqlen is None:
+                sum_q_seqlen = bsz
         else:
             max_kv_seqlen = step_ctx.max_kv_seqlen
             if max_kv_seqlen is None:
@@ -119,6 +124,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
             sum_kv_seqlen = step_ctx.sum_kv_seqlen
             if sum_kv_seqlen is None:
                 sum_kv_seqlen = int(kv_seqlens.sum().item()) if bsz > 0 else 0
+            sum_q_seqlen = getattr(step_ctx, 'sum_q_seqlen', None)
 
         start_pos = (kv_seqlens.to(torch.long) - q_seqlens.to(torch.long)).clamp_min(0)
         meta = cls(
@@ -133,6 +139,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
             sum_kv_seqlen=sum_kv_seqlen,
             cu_seqlens_k=getattr(attn_metadata, 'cu_seqlens_k', None),
             start_pos=start_pos,
+            sum_q_seqlen=sum_q_seqlen,
         )
 
         if window_size > 0 and slot is not None:
@@ -326,12 +333,6 @@ class V41AttentionMetadata(V4AttentionMetadata):
         sum_kv = meta.sum_kv_seqlen or 0
         max_q = meta.max_q_seqlen or 0
         max_unkv = min(window_size, max_kv) + max_q
-        if sum_uncompressed_kv is not None:
-            sum_uncomp = min(sum_kv, max(int(sum_uncompressed_kv), 0))
-        elif kv_floor is not None:
-            sum_uncomp = int(uncompressed_kv_lens.sum().item()) if bsz > 0 else 0
-        else:
-            sum_uncomp = sum_kv
 
         if bsz > 0 and max_q > 0:
             token_meta = build_prefill_token_meta(q_seqlens, meta.cu_q_seqlens)
@@ -340,6 +341,17 @@ class V41AttentionMetadata(V4AttentionMetadata):
         else:
             token_seq = torch.empty((0, ), dtype=torch.long, device=device)
             token_pos = torch.empty((0, ), dtype=torch.long, device=device)
+
+        actual_q = token_seq.numel()
+        if meta.sum_q_seqlen is not None and meta.sum_q_seqlen < actual_q:
+            raise ValueError(f'Inconsistent sum_q_seqlen={meta.sum_q_seqlen} < actual token count {actual_q}')
+
+        if sum_uncompressed_kv is not None:
+            sum_uncomp = min(sum_kv, max(int(sum_uncompressed_kv), 0))
+        elif kv_floor is not None:
+            sum_uncomp = int(uncompressed_kv_lens.sum().item()) if bsz > 0 else 0
+        else:
+            sum_uncomp = min(sum_kv, actual_q + bsz * window_size)
 
         meta.prefill_shared = _V4PrefillSharedMeta(
             token_seq=token_seq,
@@ -457,7 +469,7 @@ def _pad_query_heads(query: torch.Tensor, attn_sink: torch.Tensor) -> tuple[torc
     if query.dim() == 4:
         padded_q = torch.empty(query.size(0), query.size(1), padded_heads, head_dim,
                                dtype=query.dtype, device=query.device)
-        q_3d = query.view(-1, num_heads, head_dim)
+        q_3d = query.reshape(-1, num_heads, head_dim)
         oq_3d = padded_q.view(-1, padded_heads, head_dim)
     else:
         padded_q = torch.empty(query.size(0), padded_heads, head_dim,
@@ -512,15 +524,45 @@ class V41AttentionRunner:
         self.scale = scale
         self.window_size = window_size
         self.compress_ratio = compress_ratio
+        self._flash_mla = None
+        self._flatten_v4_kv_fn = None
+        self._pack_window_fp8_fn = None
 
-        import flash_mla
+    @property
+    def flash_mla(self):
+        if self._flash_mla is None:
+            import flash_mla
 
-        from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
-        from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
+            self._flash_mla = flash_mla
+        return self._flash_mla
 
-        self.flash_mla = flash_mla
-        self._flatten_v4_kv = flatten_v4_kv
-        self._pack_window_fp8 = pack_window_tokens_fp8
+    @flash_mla.setter
+    def flash_mla(self, value) -> None:
+        self._flash_mla = value
+
+    @property
+    def _flatten_v4_kv(self):
+        if self._flatten_v4_kv_fn is None:
+            from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
+
+            self._flatten_v4_kv_fn = flatten_v4_kv
+        return self._flatten_v4_kv_fn
+
+    @_flatten_v4_kv.setter
+    def _flatten_v4_kv(self, value) -> None:
+        self._flatten_v4_kv_fn = value
+
+    @property
+    def _pack_window_fp8(self):
+        if self._pack_window_fp8_fn is None:
+            from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
+
+            self._pack_window_fp8_fn = pack_window_tokens_fp8
+        return self._pack_window_fp8_fn
+
+    @_pack_window_fp8.setter
+    def _pack_window_fp8(self, value) -> None:
+        self._pack_window_fp8_fn = value
 
     def _forward_decode(
         self,
@@ -558,7 +600,7 @@ class V41AttentionRunner:
             block_size = meta.block_size
             ones_b = meta.decode_ones
             if index_out is not None:
-                cache_key = id(index_out)
+                cache_key = (id(index_out), self.compress_ratio)
                 cached = meta.decode_comp_cache.get(cache_key)
                 if cached is not None and cached[0] is index_out:
                     _, indices_in_kvcache, topk_length = cached

@@ -481,6 +481,54 @@ def test_candidate_mqa_edge_cases_and_negative_page_table():
     with pytest.raises(ValueError):
         candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, candidate_block_size=12)
 
+    # Preallocated out=(out_s, out_p) parity (including non-contiguous row stride with unit last stride).
+    out_s_pad = torch.empty((2, 32), dtype=torch.float32, device='cuda')[:, :16]
+    out_p_pad = torch.empty((2, 24), dtype=torch.int32, device='cuda')[:, :16]
+    got_s, got_p = candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, out=(out_s_pad, out_p_pad))
+    ref_s, ref_p = candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl)
+    assert got_s.data_ptr() == out_s_pad.data_ptr() and got_p.data_ptr() == out_p_pad.data_ptr()
+    _assert_cand_bitwise_equal(got_s, got_p, ref_s, ref_p)
+
+    # A07 negative validation for candidate_fp8_paged_mqa_logits out & input shapes/strides/devices.
+    good_s = torch.empty((2, 16), dtype=torch.float32, device='cuda')
+    good_p = torch.empty((2, 16), dtype=torch.int32, device='cuda')
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, out=(good_s[:, :8], good_p))
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, out=(good_s.to(torch.bfloat16), good_p))
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, out=(good_s.cpu(), good_p))
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cb, cl, out=(torch.empty((2, 32), dtype=torch.float32, device='cuda')[:, ::2], good_p))
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, out=(good_s, good_p.to(torch.int64)))
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cb, cl, out=(good_s, torch.empty((2, 32), dtype=torch.int32, device='cuda')[:, ::2]))
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(q2, qw2[:1], cache, pt, cb, cl)
+    with pytest.raises(ValueError):
+        candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl[:1])
+    # N11: zero/overlapping row strides, overlapping out_scores/out_pos storage, and input aliasing.
+    with pytest.raises(ValueError, match='row stride'):
+        candidate_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cb, cl, out=(torch.empty((1, 16), dtype=torch.float32, device='cuda').expand(2, 16),
+                                             good_p))
+    with pytest.raises(ValueError, match='row stride'):
+        candidate_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cb, cl,
+            out=(good_s, torch.empty((24, ), dtype=torch.int32, device='cuda').as_strided((2, 16), (8, 1))))
+    shared_raw = torch.empty((2, 16), dtype=torch.float32, device='cuda')
+    with pytest.raises(ValueError, match='overlap'):
+        candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, out=(shared_raw, shared_raw.view(torch.int32)))
+    shared_wide = torch.empty((2, 24), dtype=torch.float32, device='cuda')
+    with pytest.raises(ValueError, match='overlap'):
+        candidate_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cb, cl, out=(shared_wide[:, :16], shared_wide[:, 8:24].view(torch.int32)))
+    with pytest.raises(ValueError, match='alias'):
+        candidate_fp8_paged_mqa_logits(q2, qw2, cache, pt, cb, cl, out=(qw2[:, :16], good_p))
+
 
 @requires_sm90
 def test_candidate_mqa_cuda_graph_zero_sync():
@@ -647,6 +695,37 @@ def test_r2_mqa_edge_cases_and_negative_page_table():
         r2_fp8_paged_mqa_logits(q2[:, :16, :], qw2[:, :16], cache, pt, cl, 64)
     with pytest.raises(ValueError):
         r2_fp8_paged_mqa_logits(q2[:, :, :64], qw2, cache, pt, cl, 64)
+    # A07 negative validation for r2_fp8_paged_mqa_logits out & input shapes/strides/devices.
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cl, 64, out=torch.empty((2, 32), dtype=torch.float32, device='cuda'))
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cl, 64, out=torch.empty((2, 64), dtype=torch.bfloat16, device='cuda'))
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(q2, qw2, cache, pt, cl, 64, out=torch.empty((2, 64), dtype=torch.float32, device='cpu'))
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cl, 64, out=torch.empty((2, 128), dtype=torch.float32, device='cuda')[:, ::2])
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cl, 64, out=torch.empty((64, 2), dtype=torch.float32, device='cuda').t())
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(q2, qw2[:1], cache, pt, cl, 64)
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(q2, qw2, cache, pt[:1], cl, 64)
+    with pytest.raises(ValueError):
+        r2_fp8_paged_mqa_logits(q2, qw2, cache, pt, cl[:1], 64)
+    # N11: zero/overlapping row strides and input aliasing on r2_fp8_paged_mqa_logits out.
+    with pytest.raises(ValueError, match='row stride'):
+        r2_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cl, 64, out=torch.empty((1, 64), dtype=torch.float32, device='cuda').expand(2, 64))
+    with pytest.raises(ValueError, match='row stride'):
+        r2_fp8_paged_mqa_logits(
+            q2, qw2, cache, pt, cl, 64,
+            out=torch.empty((96, ), dtype=torch.float32, device='cuda').as_strided((2, 64), (32, 1)))
+    with pytest.raises(ValueError, match='alias'):
+        r2_fp8_paged_mqa_logits(q2, qw2, cache, pt, cl, 32, out=qw2)
 
 
 @requires_sm90

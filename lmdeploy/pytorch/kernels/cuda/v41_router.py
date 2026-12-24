@@ -135,7 +135,10 @@ def v41_fused_router(
     """
     if logits.dim() != 2:
         raise ValueError(f'v41_fused_router expects 2D logits [T, E], got {tuple(logits.shape)}.')
+    if not logits.is_cuda:
+        raise ValueError(f'v41_fused_router requires CUDA logits, got {logits.device}.')
     num_tokens, num_experts = logits.shape
+    device = logits.device
     if not (1 <= num_experts <= V41_ROUTER_MAX_EXPERTS):
         raise ValueError(f'v41_fused_router supports 1 <= E <= {V41_ROUTER_MAX_EXPERTS}, got {num_experts}.')
     if not (1 <= topk <= V41_ROUTER_MAX_TOPK) or topk > num_experts:
@@ -143,34 +146,59 @@ def v41_fused_router(
                          f'got {topk}.')
     if ids_dtype not in (torch.int32, torch.int64):
         raise ValueError(f'ids_dtype must be torch.int32 or torch.int64, got {ids_dtype}.')
+    if bias.numel() < num_experts:
+        raise ValueError(f'bias has {bias.numel()} elements, expected >= {num_experts}.')
+    if bias.device != device:
+        raise ValueError(f'bias device {bias.device} != logits device {device}.')
     if image_mask is not None and bias_vl is None:
         raise ValueError('bias_vl is required when image_mask is provided.')
+    if bias_vl is not None:
+        if bias_vl.numel() < num_experts:
+            raise ValueError(f'bias_vl has {bias_vl.numel()} elements, expected >= {num_experts}.')
+        if bias_vl.device != device:
+            raise ValueError(f'bias_vl device {bias_vl.device} != logits device {device}.')
+    if image_mask is not None:
+        if image_mask.numel() < num_tokens:
+            raise ValueError(f'image_mask has {image_mask.numel()} elements, expected >= {num_tokens}.')
+        if image_mask.device != device:
+            raise ValueError(f'image_mask device {image_mask.device} != logits device {device}.')
 
-    device = logits.device
+    has_out_re = out_routed_experts is not None
+    if has_out_re:
+        if out_routed_experts.ndim != 3:
+            raise ValueError(f'out_routed_experts must be 3D [T, L, topk], got {tuple(out_routed_experts.shape)}.')
+        if out_routed_experts.device != device:
+            raise ValueError(f'out_routed_experts device {out_routed_experts.device} != logits device {device}.')
+        if not (0 <= int(layer_id) < out_routed_experts.size(1)):
+            raise ValueError(
+                f'layer_id={layer_id} out of range for out_routed_experts with {out_routed_experts.size(1)} layers.'
+            )
+        if out_routed_experts.size(0) < num_tokens or out_routed_experts.size(2) < topk:
+            raise ValueError(f'out_routed_experts shape {tuple(out_routed_experts.shape)} incompatible with '
+                             f'T={num_tokens}, topk={topk}.')
+
     out_w = torch.empty((num_tokens, topk), dtype=torch.float32, device=device)
     out_ids = torch.empty((num_tokens, topk), dtype=ids_dtype, device=device)
     if num_tokens == 0:
         return out_w, out_ids
 
-    if not bias.is_contiguous():
-        bias = bias.contiguous()
+    bias_1d = bias.reshape(-1)
+    if not bias_1d.is_contiguous():
+        bias_1d = bias_1d.contiguous()
     has_img = image_mask is not None
     if has_img:
-        if not bias_vl.is_contiguous():
-            bias_vl = bias_vl.contiguous()
+        bias_vl_1d = bias_vl.reshape(-1)
+        if not bias_vl_1d.is_contiguous():
+            bias_vl_1d = bias_vl_1d.contiguous()
         img_mask_1d = image_mask.reshape(-1)
         stride_im_t = img_mask_1d.stride(0)
-        b_vl_ptr = bias_vl
+        b_vl_ptr = bias_vl_1d
     else:
         img_mask_1d = out_ids  # Never loaded when HAS_IMAGE_MASK=False.
         stride_im_t = 0
-        b_vl_ptr = bias
+        b_vl_ptr = bias_1d
 
-    has_out_re = out_routed_experts is not None
     if has_out_re:
-        if out_routed_experts.size(0) < num_tokens or out_routed_experts.size(2) != topk:
-            raise ValueError(f'out_routed_experts shape {tuple(out_routed_experts.shape)} incompatible with '
-                             f'T={num_tokens}, topk={topk}.')
         re_ptr = out_routed_experts
         stride_re_t = out_routed_experts.stride(0)
         stride_re_l = out_routed_experts.stride(1)
@@ -187,7 +215,7 @@ def v41_fused_router(
 
     _v41_fused_router_kernel[(num_tokens, )](
         logits,
-        bias,
+        bias_1d,
         b_vl_ptr,
         img_mask_1d,
         out_w,

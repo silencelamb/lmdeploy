@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +17,9 @@ from lmdeploy.pytorch import consts
 from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
+from lmdeploy.pytorch.kernels.cuda import v41_indexer as v41_indexer_mod
 from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
+from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
 from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner, select_candidate_blocks
 
@@ -706,7 +709,14 @@ def test_v41_indexer_empty_compress_len_and_padded_decode():
     out, cand = runner(q, w, idx_cache, meta)
     assert (out.topk_length == 0).all()
     assert (out.indices_in_kvcache == -1).all()
-    assert (cand == -1).all()
+    assert cand is None  # max_k_seqlen (32) <= candidate_topk_blocks * candidate_block_size (16384)
+
+    runner_cand = V41IndexerRunner(index_topk=512, compress_ratio=2, is_candidate_source=True,
+                                   candidate_topk_blocks=2, candidate_block_size=8)
+    out_c, cand_c = runner_cand(q, w, idx_cache, meta)
+    assert (out_c.topk_length == 0).all()
+    assert (out_c.indices_in_kvcache == -1).all()
+    assert cand_c is not None and (cand_c == -1).all()
 
 
 # ---------------------------------------------------------------------------
@@ -1353,3 +1363,377 @@ def test_v41_build_replay_multi_chunk_and_validation():
     with pytest.raises(ValueError, match='kv_floor'):
         V41AttentionMetadata.build_replay(pre_meta, torch.tensor([16], device='cuda'),
                                           torch.tensor([0, 0], device='cuda'), slot)
+
+
+# ---------------------------------------------------------------------------
+# 9. Phase-3 hardening: 64K+ grid-X & int64 flatten_v4_kv, tight sum_uncomp,
+#    lazy flash_mla import, <=16K candidate bypass, deterministic top-k, out_dtype
+# ---------------------------------------------------------------------------
+
+
+def test_flatten_v4_kv_grid_x_over_65535_and_int64_offsets():
+    """Verify flatten_v4_kv handles max_flat_kv_len > 65535 (grid-X) and >2^31 int64 output offsets."""
+    torch.manual_seed(1400)
+    W = WINDOW_SIZE
+    bs = BLOCK_SIZE
+    num_phys_blocks = 16
+
+    # Populate compact physical block pool and window ring buffer with distinct FP8 tokens.
+    pool_bf16 = torch.randn((num_phys_blocks * bs, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+    comp_cache = torch.zeros((num_phys_blocks, bs, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    bo_init = torch.arange(num_phys_blocks, dtype=torch.int32, device='cuda').view(1, num_phys_blocks)
+    fill_compressed_kv(
+        pool_bf16,
+        None,
+        torch.tensor([0, num_phys_blocks * bs], dtype=torch.int32, device='cuda'),
+        torch.tensor([num_phys_blocks * bs], dtype=torch.int32, device='cuda'),
+        bo_init,
+        1,
+        bs,
+        num_phys_blocks * bs,
+        fp8_cache=comp_cache,
+        is_decoding=False,
+    )
+    pool_deq = torch.cat([_dequant_v4_fp8_584(comp_cache[b]).to(torch.bfloat16) for b in range(num_phys_blocks)], dim=0)
+
+    win_cache = torch.zeros((1, W, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    win_raw = torch.randn((W, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+    from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
+
+    pack_window_tokens_fp8(
+        win_raw,
+        win_cache,
+        torch.zeros((W, ), dtype=torch.long, device='cuda'),
+        torch.arange(W, dtype=torch.long, device='cuda'),
+    )
+    win_deq = _dequant_v4_fp8_584(win_cache[0]).to(torch.bfloat16)
+
+    # Part 1 (C01): max_flat_kv_len = 70129 > 65535 (CUDA grid-Y limit).
+    kv_len = 70000
+    q_len = 1
+    start_pos = kv_len - q_len
+    n_log_blks = math.ceil(kv_len / bs)
+    bo_long = (torch.arange(n_log_blks, dtype=torch.int32, device='cuda') % num_phys_blocks).view(1, n_log_blks)
+    raw_kv = torch.randn((q_len, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+    slot = torch.tensor([0], dtype=torch.long, device='cuda')
+    flat_len = W + q_len + kv_len  # 70129 > 65535
+
+    flat_kv, cu_k = flatten_v4_kv(
+        win_cache,
+        bo_long,
+        torch.tensor([kv_len], dtype=torch.int32, device='cuda'),
+        window_size=W,
+        compress_ratio=1,
+        total_kv_tokens=flat_len,
+        max_flat_kv_len=flat_len,
+        cu_q_seqlens=torch.tensor([0, q_len], dtype=torch.int32, device='cuda'),
+        fp8_compressed_kv_cache=comp_cache,
+        slot=slot,
+        raw_kv=raw_kv,
+        raw_kv_lens=torch.tensor([q_len], dtype=torch.int32, device='cuda'),
+        start_pos=torch.tensor([start_pos], dtype=torch.long, device='cuda'),
+    )
+    assert cu_k.tolist() == [0, flat_len]
+    # Check previous window, current raw_kv, and compressed tokens straddling 65535/65536 and tail.
+    win_start = start_pos - W
+    for t in (0, 63, 127):
+        assert torch.equal(flat_kv[t, 0], win_deq[(win_start + t) % W])
+    assert torch.equal(flat_kv[W, 0], raw_kv[0])
+    for comp_pos in (0, 63, 64, 65400, 65534, 65535, 65536, 65537, 69999):
+        phys_b = (comp_pos // bs) % num_phys_blocks
+        off = comp_pos % bs
+        assert torch.equal(flat_kv[W + q_len + comp_pos, 0], pool_deq[phys_b * bs + off])
+    del flat_kv
+
+    # Validate batch size > 65535 raises ValueError cleanly.
+    with pytest.raises(ValueError, match='65535'):
+        flatten_v4_kv(
+            win_cache,
+            torch.zeros((65536, 1), dtype=torch.int32, device='cuda'),
+            torch.ones((65536, ), dtype=torch.int32, device='cuda'),
+            window_size=W,
+            compress_ratio=0,
+            total_kv_tokens=65536,
+            max_flat_kv_len=1,
+        )
+
+    # Part 2 (C02): out_row * stride_out_s > 2^31 - 1 (4,199,990 * 512 = 2,150,394,880).
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes >= 8 * (1024**3):
+        hi_start = 4_199_990
+        total_rows = hi_start + 10
+        bo_2 = torch.tensor([[0], [1]], dtype=torch.int32, device='cuda')
+        raw_2 = torch.randn((4, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+        cu_k_big = torch.tensor([0, hi_start, total_rows], dtype=torch.int32, device='cuda')
+        flat_lens_big = torch.tensor([10, 10], dtype=torch.int32, device='cuda')
+        flat_big, _ = flatten_v4_kv(
+            win_cache,
+            bo_2,
+            torch.tensor([4, 4], dtype=torch.int32, device='cuda'),
+            window_size=W,
+            compress_ratio=1,
+            total_kv_tokens=total_rows,
+            max_flat_kv_len=10,
+            cu_seqlens_k=cu_k_big,
+            flat_kv_lens=flat_lens_big,
+            cu_q_seqlens=torch.tensor([0, 2, 4], dtype=torch.int32, device='cuda'),
+            fp8_compressed_kv_cache=comp_cache,
+            slot=torch.tensor([0, 0], dtype=torch.long, device='cuda'),
+            raw_kv=raw_2,
+            raw_kv_lens=torch.tensor([2, 2], dtype=torch.int32, device='cuda'),
+            start_pos=torch.tensor([2, 2], dtype=torch.long, device='cuda'),
+        )
+        # Seq 0 writes [0..7] (2 prev_win + 2 raw + 4 comp); seq 1 writes [hi_start..hi_start+7].
+        assert torch.equal(flat_big[0:2, 0], win_deq[0:2])
+        assert torch.equal(flat_big[2:4, 0], raw_2[0:2])
+        assert torch.equal(flat_big[4:8, 0], pool_deq[0:4])
+        assert torch.equal(flat_big[hi_start:hi_start + 2, 0], win_deq[0:2])
+        assert torch.equal(flat_big[hi_start + 2:hi_start + 4, 0], raw_2[2:4])
+        assert torch.equal(flat_big[hi_start + 4:hi_start + 8, 0], pool_deq[bs:bs + 4])
+        del flat_big
+        torch.cuda.empty_cache()
+
+
+def test_v41_prefill_tight_sum_uncomp_lazy_flash_mla_and_cache_key(monkeypatch: pytest.MonkeyPatch):
+    """Verify tight sum_uncomp upper bound (C06), lazy flash_mla import (A04), and (id, ratio) cache key."""
+    bsz = 128
+    kv_len = 32769
+    q_lens = [1] * bsz
+    kv_lens = [kv_len] * bsz
+    bo = torch.zeros((bsz, 1), dtype=torch.int32, device='cuda')
+    slot = torch.arange(bsz, dtype=torch.long, device='cuda')
+    meta = _make_step_meta(q_lens, kv_lens, bo, slot, is_decoding=False)
+    expected_uncomp = bsz * (1 + WINDOW_SIZE)  # 16,512 vs sum_kv = 4,194,432 (254x reduction)
+    assert meta.get_ratio_meta(0).prefill.total_flat_kv_tokens == expected_uncomp
+    assert meta.get_ratio_meta(1).prefill.total_flat_kv_tokens == expected_uncomp + sum(kv_lens)
+    assert meta.get_ratio_meta(2).prefill.total_flat_kv_tokens == expected_uncomp + sum(kv_lens) // 2
+
+    # Explicit step_ctx.sum_q_seqlen is respected when provided.
+    attn_meta = SimpleNamespace(
+        is_decoding=False,
+        block_offsets=bo[:2],
+        q_seqlens=torch.tensor([1, 10], dtype=torch.int32, device='cuda'),
+        kv_seqlens=torch.tensor([1000, 1000], dtype=torch.int32, device='cuda'),
+        cu_seqlens_q=torch.tensor([0, 1, 11], dtype=torch.int32, device='cuda'),
+        cu_seqlens_k=None,
+    )
+    step_ctx = SimpleNamespace(
+        is_decoding=False,
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE, num_gpu_blocks=4),
+        max_kv_seqlen=1000,
+        max_q_seqlen=10,
+        sum_kv_seqlen=2000,
+        sum_q_seqlen=11,
+    )
+    meta_rag = V41AttentionMetadata.from_step_context(attn_meta, step_ctx, window_size=WINDOW_SIZE, slot=slot[:2])
+    assert meta_rag.get_ratio_meta(0).prefill.total_flat_kv_tokens == 11 + 2 * WINDOW_SIZE
+
+    # N07: inconsistent sum_q_seqlen < actual token count must raise ValueError (never under-allocate flat_kv).
+    step_ctx_bad = SimpleNamespace(
+        is_decoding=False,
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE, num_gpu_blocks=4),
+        max_kv_seqlen=1000,
+        max_q_seqlen=10,
+        sum_kv_seqlen=2000,
+        sum_q_seqlen=5,
+    )
+    with pytest.raises(ValueError, match='Inconsistent sum_q_seqlen'):
+        V41AttentionMetadata.from_step_context(attn_meta, step_ctx_bad, window_size=WINDOW_SIZE, slot=slot[:2])
+    # Oversized sum_q_seqlen >= actual_q succeeds and still uses tight actual_q bound.
+    step_ctx_hi = SimpleNamespace(
+        is_decoding=False,
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE, num_gpu_blocks=4),
+        max_kv_seqlen=1000,
+        max_q_seqlen=10,
+        sum_kv_seqlen=2000,
+        sum_q_seqlen=20,
+    )
+    meta_hi = V41AttentionMetadata.from_step_context(attn_meta, step_ctx_hi, window_size=WINDOW_SIZE, slot=slot[:2])
+    assert meta_hi.get_ratio_meta(0).prefill.total_flat_kv_tokens == 11 + 2 * WINDOW_SIZE
+
+    # A04: V41AttentionRunner.__init__ does not eagerly import flash_mla.
+    monkeypatch.setitem(sys.modules, 'flash_mla', None)
+    runner_lazy = V41AttentionRunner(head_dim=HEAD_DIM, scale=HEAD_DIM**-0.5, window_size=WINDOW_SIZE, compress_ratio=1)
+    assert runner_lazy._flash_mla is None
+
+    # decode_comp_cache keys on (id(index_out), compress_ratio) so r=1 and r=2 never collide.
+    monkeypatch.undo()
+    bo_d = torch.tensor([[1, 0]], dtype=torch.int32, device='cuda')
+    meta_d = _make_step_meta([1], [128], bo_d, slot[:1], is_decoding=True)
+    win_c = torch.zeros((1, WINDOW_SIZE, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    comp_r1 = torch.zeros((2, BLOCK_SIZE, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    comp_r2 = torch.zeros((2, BLOCK_SIZE // 2, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
+    q_d = torch.randn((1, 1, 16, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.2
+    kv_d = torch.randn((1, 1, HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.2
+    sink = torch.zeros((16, ), dtype=torch.float32, device='cuda')
+    shared_idx = V4IndexerOutput(
+        indices_in_kvcache=torch.tensor([[0, 1, 31, 32]], dtype=torch.int32, device='cuda'),
+        topk_length=torch.tensor([4], dtype=torch.int32, device='cuda'),
+    )
+    r1 = V41AttentionRunner(head_dim=HEAD_DIM, scale=HEAD_DIM**-0.5, window_size=WINDOW_SIZE, compress_ratio=1)
+    r2 = V41AttentionRunner(head_dim=HEAD_DIM, scale=HEAD_DIM**-0.5, window_size=WINDOW_SIZE, compress_ratio=2)
+    r1(q_d, kv_d, sink, meta_d, win_c, comp_r1, slot[:1], index_out=shared_idx)
+    r2(q_d, kv_d, sink, meta_d, win_c, comp_r2, slot[:1], index_out=shared_idx)
+    assert (id(shared_idx), 1) in meta_d.decode_comp_cache
+    assert (id(shared_idx), 2) in meta_d.decode_comp_cache
+    assert not torch.equal(
+        meta_d.decode_comp_cache[(id(shared_idx), 1)][1],
+        meta_d.decode_comp_cache[(id(shared_idx), 2)][1],
+    )
+
+
+@pytest.mark.parametrize('is_decoding', [False, True])
+def test_v41_indexer_candidate_bypass_parity_and_deterministic(
+    is_decoding: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify <= cand_cap bypass skips candidate select/gather with exact parity, and deterministic=True propagates."""
+    torch.manual_seed(1500 + int(is_decoding))
+    raw_len = 1024
+    n_blks = raw_len // BLOCK_SIZE
+    bo = torch.arange(n_blks, dtype=torch.int32, device='cuda').unsqueeze(0).flip(1).contiguous()
+    k_bf16 = torch.randn((raw_len, INDEX_HEAD_DIM), dtype=torch.bfloat16, device='cuda') * 0.5
+    idx_cache = _populate_index_cache(k_bf16, bo, ratio=1, num_blocks=n_blks)
+    slot = torch.tensor([0], dtype=torch.long, device='cuda')
+
+    if is_decoding:
+        T = 1
+        meta = _make_step_meta([1], [raw_len], bo, slot, is_decoding=True)
+        q = torch.randn((1, 1, 32, INDEX_HEAD_DIM), dtype=torch.bfloat16, device='cuda')
+        w = torch.ones((1, 1, 32), dtype=torch.float32, device='cuda') * 0.1
+    else:
+        T = 6
+        meta = _make_step_meta([T], [raw_len], bo, slot, is_decoding=False)
+        q = torch.randn((1, T, 32, INDEX_HEAD_DIM), dtype=torch.bfloat16, device='cuda')
+        w = torch.ones((1, T, 32), dtype=torch.float32, device='cuda') * 0.1
+
+    # 1. Bypass regime: max_k_seqlen (1024) <= cand_cap (2048 * 8 = 16384).
+    src_bypass = V41IndexerRunner(index_topk=512, compress_ratio=1, is_candidate_source=True)
+    dst_bypass = V41IndexerRunner(index_topk=512, compress_ratio=1, uses_candidates=True)
+    orig_sel = v41_indexer_mod.select_candidate_blocks
+    orig_gather = v41_indexer_mod._select_from_candidates
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError('candidate selection/gather must be bypassed when max_k_seqlen <= cand_cap')
+
+    monkeypatch.setattr(v41_indexer_mod, 'select_candidate_blocks', _forbid)
+    monkeypatch.setattr(v41_indexer_mod, '_select_from_candidates', _forbid)
+    out_src, cand = src_bypass(q, w, idx_cache, meta)
+    assert cand is None
+    out_dst, _ = dst_bypass(q, w, idx_cache, meta, candidate_blocks=cand)
+    monkeypatch.undo()
+
+    # Exact parity against explicit all-blocks candidate tensor.
+    all_blks = torch.arange(raw_len // 8, dtype=torch.int32, device='cuda').unsqueeze(0).expand(T, -1).contiguous()
+    out_explicit, _ = dst_bypass(q, w, idx_cache, meta, candidate_blocks=all_blks)
+    assert torch.equal(out_dst.topk_length, out_explicit.topk_length)
+    _assert_left_packed(out_dst.indices_in_kvcache, out_dst.topk_length)
+    for r in range(T):
+        k = int(out_dst.topk_length[r].item())
+        assert set(out_dst.indices_in_kvcache[r, :k].tolist()) == set(out_explicit.indices_in_kvcache[r, :k].tolist())
+        assert set(out_src.indices_in_kvcache[r, :k].tolist()) == set(out_dst.indices_in_kvcache[r, :k].tolist())
+
+    # Also verify chunked bypass path (max_score_bytes forces 2 rows/chunk in prefill).
+    if not is_decoding:
+        src_chk = V41IndexerRunner(index_topk=512, compress_ratio=1, is_candidate_source=True,
+                                   max_score_bytes=raw_len * 4 * 2)
+        dst_chk = V41IndexerRunner(index_topk=512, compress_ratio=1, uses_candidates=True,
+                                   max_score_bytes=raw_len * 4 * 2)
+        _, cand_c = src_chk(q, w, idx_cache, meta)
+        assert cand_c is None
+        out_chk, _ = dst_chk(q, w, idx_cache, meta, candidate_blocks=None)
+        assert torch.equal(out_chk.topk_length, out_dst.topk_length)
+        for r in range(T):
+            k = int(out_chk.topk_length[r].item())
+            assert set(out_chk.indices_in_kvcache[r, :k].tolist()) == set(out_dst.indices_in_kvcache[r, :k].tolist())
+
+    # 2. Above cand_cap: candidate_topk_blocks=64 -> cand_cap=512 < 1024.
+    src_over = V41IndexerRunner(index_topk=512, compress_ratio=1, is_candidate_source=True,
+                                candidate_topk_blocks=64, candidate_block_size=8)
+    dst_over = V41IndexerRunner(index_topk=512, compress_ratio=1, uses_candidates=True,
+                                candidate_topk_blocks=64, candidate_block_size=8)
+    _, cand_over = src_over(q, w, idx_cache, meta)
+    assert cand_over is not None and cand_over.shape == (T, 64)
+    with pytest.raises(ValueError, match='candidate_blocks is required'):
+        dst_over(q, w, idx_cache, meta, candidate_blocks=None)
+    out_over, _ = dst_over(q, w, idx_cache, meta, candidate_blocks=cand_over)
+    _assert_left_packed(out_over.indices_in_kvcache, out_over.topk_length)
+    assert orig_sel is not None and orig_gather is not None
+
+    # 3. Deterministic sparse_index_topk propagation (R13) & left-packing with interleaved -1 blocks.
+    det_calls: list[bool] = []
+    orig_topk = v41_indexer_mod.sparse_index_topk
+
+    def _spy_topk(*args, **kwargs):
+        det_calls.append(bool(kwargs.get('deterministic', False)))
+        return orig_topk(*args, **kwargs)
+
+    monkeypatch.setattr(v41_indexer_mod, 'sparse_index_topk', _spy_topk)
+    det_runner = V41IndexerRunner(index_topk=512, compress_ratio=1, deterministic=True)
+    # Tied zero keys exercise cutoff tie-breaking deterministically.
+    q_tied = torch.zeros_like(q)
+    out_det1, _ = det_runner(q_tied, w, idx_cache, meta)
+    out_det2, _ = det_runner(q_tied, w, idx_cache, meta)
+    assert det_calls and all(det_calls)
+    assert torch.equal(out_det1.indices_in_kvcache, out_det2.indices_in_kvcache)
+    assert torch.equal(out_det1.topk_length, out_det2.topk_length)
+    _assert_left_packed(out_det1.indices_in_kvcache, out_det1.topk_length)
+
+    # Interleaved invalid candidate blocks BEFORE valid blocks under deterministic=True must remain left-packed.
+    det_dst = V41IndexerRunner(index_topk=512, compress_ratio=1, uses_candidates=True,
+                               candidate_topk_blocks=80, candidate_block_size=8, deterministic=True)
+    cb_interleaved = torch.full((T, 80), -1, dtype=torch.int32, device='cuda')
+    cb_interleaved[:, 10] = 3
+    cb_interleaved[:, 45] = 0
+    cb_interleaved[:, 79] = 127
+    det_calls.clear()
+    out_inter, _ = det_dst(q_tied, w, idx_cache, meta, candidate_blocks=cb_interleaved)
+    assert det_calls and all(det_calls)
+    _assert_left_packed(out_inter.indices_in_kvcache, out_inter.topk_length)
+    row_cls = meta.get_ratio_meta(1).index_score_meta.topk_seqlens.tolist()
+    for r, cl_r in enumerate(row_cls):
+        expected_pos = {b * 8 + o for b in (0, 3, 127) for o in range(8) if b * 8 + o < cl_r}
+        assert out_inter.topk_length[r].item() == len(expected_pos)
+        assert set(out_inter.indices_in_kvcache[r, :len(expected_pos)].tolist()) == expected_pos
+
+    # select_candidate_blocks deterministic=True on > 2048 blocks.
+    det_calls.clear()
+    big_logits = torch.zeros((1, 20000), dtype=torch.float32, device='cuda')
+    c_det1 = select_candidate_blocks(big_logits, 20000, topk_blocks=2048, block_size=8, deterministic=True)
+    c_det2 = select_candidate_blocks(big_logits, 20000, topk_blocks=2048, block_size=8, deterministic=True)
+    assert det_calls and all(det_calls)
+    assert torch.equal(c_det1, c_det2)
+
+
+@pytest.mark.parametrize('out_dtype', [torch.bfloat16, torch.float16, torch.float32])
+def test_c2_compress_out_dtype(out_dtype: torch.dtype):
+    """Verify c2_compress_and_update_state honors configurable out_dtype (P3-2)."""
+    torch.manual_seed(1600)
+    L = 7
+    D = HEAD_DIM
+    kv = torch.randn((L, D), dtype=torch.float32, device='cuda') * 0.5
+    sc = torch.randn((L, D), dtype=torch.float32, device='cuda') * 0.5
+    bo = torch.zeros((1, 1), dtype=torch.int32, device='cuda')
+    slot = torch.tensor([0], dtype=torch.long, device='cuda')
+
+    state = torch.zeros((1, 2, 2, D), dtype=torch.float32, device='cuda')
+    meta_p = _make_step_meta([L], [L], bo, slot, is_decoding=False)
+    got_p = c2_compress_and_update_state(kv, sc, state, slot, meta_p, out_dtype=out_dtype)
+    assert got_p.dtype == out_dtype
+    for j in range(L // 2):
+        w = torch.softmax(torch.stack([sc[2 * j], sc[2 * j + 1]], dim=0), dim=0)
+        ref_pair = (kv[2 * j] * w[0] + kv[2 * j + 1] * w[1]).to(out_dtype)
+        torch.testing.assert_close(got_p[2 * j + 1].float(), ref_pair.float(), atol=1e-3, rtol=1e-3)
+
+    # Decode step completing pair (6, 7)
+    kv7 = torch.randn((1, D), dtype=torch.float32, device='cuda') * 0.5
+    sc7 = torch.randn((1, D), dtype=torch.float32, device='cuda') * 0.5
+    meta_d = _make_step_meta([1], [L + 1], bo, slot, is_decoding=True)
+    got_d = c2_compress_and_update_state(kv7, sc7, state, slot, meta_d, out_dtype=out_dtype)
+    assert got_d.dtype == out_dtype
+    w7 = torch.softmax(torch.stack([sc[6], sc7[0]], dim=0), dim=0)
+    ref7 = (kv[6] * w7[0] + kv7[0] * w7[1]).to(out_dtype)
+    torch.testing.assert_close(got_d[0].float(), ref7.float(), atol=1e-3, rtol=1e-3)
+
+    with pytest.raises(ValueError, match='out_dtype'):
+        c2_compress_and_update_state(kv, sc, state, slot, meta_p, out_dtype=torch.int32)

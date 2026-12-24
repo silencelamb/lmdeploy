@@ -127,9 +127,11 @@ def test_v41_fused_router_extremes_ties_vl_mask_and_routed_experts():
         assert torch.equal(out_re[:, 17, :].to(torch.int64), got_i)
         assert (out_re[:, :17, :] == fill_val).all() and (out_re[:, 18:, :] == fill_val).all()
 
-    # Validation checks.
+    # Validation checks (incl. A07 pure-Python bounds/shape/device checks).
     with pytest.raises(ValueError):
         v41_fused_router(logits.unsqueeze(0), bias)
+    with pytest.raises(ValueError):
+        v41_fused_router(logits.cpu(), bias.cpu())
     with pytest.raises(ValueError):
         v41_fused_router(torch.zeros((2, 600), device='cuda'), torch.zeros(600, device='cuda'))
     with pytest.raises(ValueError):
@@ -137,9 +139,41 @@ def test_v41_fused_router_extremes_ties_vl_mask_and_routed_experts():
     with pytest.raises(ValueError):
         v41_fused_router(logits, bias, ids_dtype=torch.int16)
     with pytest.raises(ValueError):
+        v41_fused_router(logits, bias[:e - 1])
+    with pytest.raises(ValueError):
+        v41_fused_router(logits, bias.cpu())
+    with pytest.raises(ValueError):
         v41_fused_router(logits, bias, image_mask=img_mask)
     with pytest.raises(ValueError):
+        v41_fused_router(logits, bias, bias_vl=bias_vl[:e - 1], image_mask=img_mask)
+    with pytest.raises(ValueError):
+        v41_fused_router(logits, bias, bias_vl=bias_vl.cpu(), image_mask=img_mask)
+    with pytest.raises(ValueError):
+        v41_fused_router(logits, bias, bias_vl=bias_vl, image_mask=img_mask[:2])
+    with pytest.raises(ValueError):
+        v41_fused_router(logits, bias, bias_vl=bias_vl, image_mask=img_mask.cpu())
+    with pytest.raises(ValueError):
         v41_fused_router(logits, bias, out_routed_experts=torch.empty((2, 4, topk), dtype=torch.uint16, device='cuda'))
+    with pytest.raises(ValueError):
+        v41_fused_router(logits, bias, out_routed_experts=torch.empty((4, topk), dtype=torch.uint16, device='cuda'))
+    with pytest.raises(ValueError):
+        v41_fused_router(
+            logits, bias, out_routed_experts=torch.empty((4, 4, topk - 1), dtype=torch.uint16, device='cuda'))
+    with pytest.raises(ValueError):
+        v41_fused_router(
+            logits, bias, out_routed_experts=torch.empty((4, 4, topk), dtype=torch.uint16, device='cuda'), layer_id=-1)
+    with pytest.raises(ValueError):
+        v41_fused_router(
+            logits, bias, out_routed_experts=torch.empty((4, 4, topk), dtype=torch.uint16, device='cuda'), layer_id=4)
+    with pytest.raises(ValueError):
+        v41_fused_router(
+            logits, bias, out_routed_experts=torch.empty((4, 4, topk), dtype=torch.uint16, device='cpu'), layer_id=0)
+
+    # Wider out_routed_experts trailing dim (>= topk) writes only [:topk] cleanly.
+    wide_re = torch.full((4, 4, topk + 2), 65535, dtype=torch.uint16, device='cuda')
+    _, wide_i = v41_fused_router(logits, bias, topk=topk, out_routed_experts=wide_re, layer_id=2)
+    assert torch.equal(wide_re[:, 2, :topk].to(torch.int32), wide_i)
+    assert (wide_re[:, 2, topk:] == 65535).all()
 
 
 def test_v41_fused_router_cuda_graph_zero_sync():
