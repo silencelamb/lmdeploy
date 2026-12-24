@@ -496,3 +496,316 @@ def test_swiglu_asymmetric_clamp_and_act_group_size(act_group_size):
             ref_out[t] += topk_w[t, k_idx] * (act @ w2_dense[e].T)
     scale = ref_out.abs().max()
     torch.testing.assert_close(out.float() / scale, ref_out / scale, atol=0.1, rtol=2e-2)
+
+
+def test_v4_fp4_safe_import_without_e8m0(monkeypatch):
+    from lmdeploy.pytorch.nn.moe import v4_fp4
+
+    monkeypatch.delattr(torch, 'float8_e8m0fnu', raising=False)
+    with pytest.raises(RuntimeError, match='float8_e8m0fnu'):
+        v4_fp4.V4ExpertWeights(2, 128, 128, 0, 'down', torch.device('cpu'))
+
+
+def test_triton_v4_fp4_ep_cpu_init_and_rebuild_after_deepep_destroy(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import token_dispatcher as td
+    from lmdeploy.pytorch.backends.cuda.moe import v4_fp4
+
+    # CPU/meta init (no CUDA) must not pre-allocate DeepEP buffers via fusedmoe_build.
+    build_calls = []
+    monkeypatch.setattr(td, 'use_deepep', True)
+    monkeypatch.setattr(v4_fp4.torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(
+        v4_fp4.TritonFusedMoEV4FP4EPImpl,
+        'fusedmoe_build',
+        lambda self, low_latency_mode=False: build_calls.append(low_latency_mode),
+    )
+    impl_cpu = v4_fp4.TritonFusedMoEV4FP4EPImpl(
+        ep_size=4, ep_group=object(), top_k=2, num_experts=8, num_local_experts=2,
+        hidden_dim=128, ffn_dim=128,
+    )
+    assert build_calls == []
+    assert impl_cpu._moe_low_latency is None and impl_cpu._moe_normal is None
+
+    # Even on a GPU host (cuda.is_available() == True), explicit cpu/meta target device must NOT pre-allocate DeepEP.
+    monkeypatch.setattr(v4_fp4.torch.cuda, 'is_available', lambda: True)
+    for non_cuda_dev in ('cpu', 'meta', torch.device('cpu'), torch.device('meta')):
+        build_calls.clear()
+        impl_non_cuda = v4_fp4.TritonFusedMoEV4FP4EPImpl(
+            ep_size=4, ep_group=object(), top_k=2, num_experts=8, num_local_experts=2,
+            hidden_dim=128, ffn_dim=128, device=non_cuda_dev,
+        )
+        assert build_calls == []
+        assert impl_non_cuda._moe_low_latency is None
+
+    # Target device 'cuda:0' on a GPU host does pre-allocate.
+    build_calls.clear()
+    v4_fp4.TritonFusedMoEV4FP4EPImpl(
+        ep_size=4, ep_group=object(), top_k=2, num_experts=8, num_local_experts=2,
+        hidden_dim=128, ffn_dim=128, device='cuda:0',
+    )
+    assert build_calls == [True]
+
+    # End-to-end target device propagation through _build_fused_moe_v4_fp4 for meta init on a GPU host.
+    from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4BuildSpec
+    from lmdeploy.pytorch.nn.moe import v4_fp4 as nn_v4_fp4
+
+    build_calls.clear()
+    spec = FusedMoEV4FP4BuildSpec(
+        top_k=2, num_experts=8, hidden_dim=128, ffn_dim=128, expert_offset=0,
+        swiglu_limit=0.0, scale_fmt='ue8m0', ep_size=4, ep_group=object(),
+        num_max_dispatch_tokens_per_rank=64, enable_v41_mxfp4=False,
+    )
+    with nn_v4_fp4._v4_fp4_build_device_ctx(torch.device('meta')):
+        impl_meta = v4_fp4._build_fused_moe_v4_fp4(spec)
+    assert isinstance(impl_meta, v4_fp4.TritonFusedMoEV4FP4EPImpl)
+    assert impl_meta.device == torch.device('meta')
+    assert build_calls == []
+    monkeypatch.undo()
+
+    # After DeepEPBuffer.destroy(), cached _moe_normal / _moe_low_latency must be recreated.
+    live = {'buf': SimpleNamespace(destroyed=False)}
+
+    def _destroy_buf():
+        live['buf'].destroyed = True
+
+    live['buf'].destroy = _destroy_buf
+    monkeypatch.setattr(td.DeepEPBuffer, '_buffer_common', live['buf'])
+    monkeypatch.setattr(td.DeepEPBuffer, '_explicitly_destroy', True)
+
+    created = {'normal': [], 'll': []}
+
+    class FakeDispatcher:
+        def __init__(self, buf):
+            self._buf = buf
+
+        def get_buffer(self):
+            return self._buf
+
+    class FakeNormal:
+        def __init__(self, **kwargs):
+            if td.DeepEPBuffer._buffer_common is None:
+                b = SimpleNamespace(destroyed=False)
+                b.destroy = lambda _b=b: setattr(_b, 'destroyed', True)
+                td.DeepEPBuffer._buffer_common = b
+            self.token_dispatcher = FakeDispatcher(td.DeepEPBuffer._buffer_common)
+            self.act_group_size = kwargs['act_group_size']
+            created['normal'].append(self)
+
+    class FakeLL:
+        def __init__(self, **kwargs):
+            if td.DeepEPBuffer._buffer_common is None:
+                b = SimpleNamespace(destroyed=False)
+                b.destroy = lambda _b=b: setattr(_b, 'destroyed', True)
+                td.DeepEPBuffer._buffer_common = b
+            self.token_dispatcher = FakeDispatcher(td.DeepEPBuffer._buffer_common)
+            self.act_group_size = kwargs['act_group_size']
+            created['ll'].append(self)
+
+    monkeypatch.setattr(v4_fp4, 'V4FP4FusedMoENormal', FakeNormal)
+    monkeypatch.setattr(v4_fp4, 'V4FP4FusedMoELowLatency', FakeLL)
+
+    impl = v4_fp4.TritonFusedMoEV4FP4EPImpl.__new__(v4_fp4.TritonFusedMoEV4FP4EPImpl)
+    impl.ep_size = 4
+    impl.ep_group = object()
+    impl.num_experts = 16
+    impl.num_local_experts = 4
+    impl.hidden_dim = 128
+    impl.ffn_dim = 128
+    impl.top_k = 2
+    impl.swiglu_limit = 10.0
+    impl.scale_fmt = 'ue8m0'
+    impl.num_max_dispatch_tokens_per_rank = 64
+    impl._moe_normal = None
+    impl._moe_low_latency = None
+    impl._humming = None
+    impl.act_group_size = 128
+
+    n1 = impl.fusedmoe_build(False)
+    ll1 = impl.fusedmoe_build(True)
+    assert impl.fusedmoe_build(False) is n1
+    assert impl.fusedmoe_build(True) is ll1
+    assert len(created['normal']) == 1 and len(created['ll']) == 1
+
+    assert td.DeepEPBuffer.destroy() is True
+    assert td.DeepEPBuffer._buffer_common is None
+
+    n2 = impl.fusedmoe_build(False)
+    ll2 = impl.fusedmoe_build(True)
+    assert n2 is not n1 and ll2 is not ll1
+    assert n2.token_dispatcher.get_buffer() is td.DeepEPBuffer._buffer_common
+    assert ll2.token_dispatcher.get_buffer() is td.DeepEPBuffer._buffer_common
+    assert impl.fusedmoe_build(False) is n2
+    assert impl.fusedmoe_build(True) is ll2
+
+
+@pytest.mark.skipif(not _has_sm90_plus(), reason='Requires CUDA SM90+')
+@torch.inference_mode()
+def test_v4_fp4_ep_normal_scatter_gather_list_counts_and_multi_local(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.moe import v4_fp4
+
+    torch.manual_seed(17)
+    num_local, hidden_dim, ffn_dim, top_k = 4, 1024, 256, 3
+    num_tokens = 12
+    w1_d, w1, w1s = _make_fp4_weight(num_local, ffn_dim * 2, hidden_dim)
+    w2_d, w2, w2s = _make_fp4_weight(num_local, hidden_dim, ffn_dim)
+
+    recv_x = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16, device='cuda') * 0.5
+    # Realistic unpermuted DeepEP normal output:
+    # - token 0 hits 0 local experts (all -1)
+    # - tokens 1..5 hit 2 local experts on the same rank (experts 0 & 2)
+    # - tokens 6..11 hit 1..3 local experts (expert 1 stays empty -> 0 tokens)
+    recv_topk_idx = torch.full((num_tokens, top_k), -1, dtype=torch.int64, device='cuda')
+    recv_topk_idx[1:6, 0] = 0
+    recv_topk_idx[1:6, 1] = 2
+    recv_topk_idx[6:10, 0] = 3
+    recv_topk_idx[6:10, 2] = 0
+    recv_topk_idx[10:12, 0] = 2
+    recv_topk_idx[10:12, 1] = 3
+    recv_topk_idx[10:12, 2] = 0
+    recv_topk_w = torch.rand(num_tokens, top_k, dtype=torch.float32, device='cuda') * 0.7 + 0.1
+    counts_list = [int((recv_topk_idx == e).sum().item()) for e in range(num_local)]
+    assert counts_list == [11, 0, 7, 6]
+
+    class FakeDispatcher:
+        def __init__(self, counts):
+            self.counts = counts
+            self.combined = None
+
+        def dispatch(self, x, topk_idx, topk_weights, expert_list):
+            return recv_x, recv_topk_idx, recv_topk_w, self.counts
+
+        def combine(self, out):
+            self.combined = out
+            return out
+
+    moe = v4_fp4.V4FP4FusedMoENormal.__new__(v4_fp4.V4FP4FusedMoENormal)
+    moe.num_experts = num_local * 4
+    moe.num_local_experts = num_local
+    moe.top_k = top_k
+    moe.swiglu_limit = 10.0
+    moe.scale_fmt = 'ue8m0'
+    moe.hidden_dim = hidden_dim
+    moe.ffn_dim = ffn_dim
+    moe.out_dtype = torch.bfloat16
+    moe.act_group_size = 128
+    moe.humming_state = None
+    moe.token_dispatcher = FakeDispatcher(counts_list)
+
+    out = moe.forward(recv_x, recv_topk_w, recv_topk_idx, w1, w1s, w2, w2s, expert_list=[4, 5, 6, 7])
+    assert out.shape == (num_tokens, hidden_dim)
+    assert out[0].abs().max().item() == 0.0  # all -1 routes stay exact zero
+
+    ref = torch.zeros((num_tokens, hidden_dim), dtype=torch.float32, device='cuda')
+    for t in range(num_tokens):
+        for k_idx in range(top_k):
+            e = int(recv_topk_idx[t, k_idx].item())
+            if e >= 0:
+                gu = recv_x[t].float() @ w1_d[e].T
+                act = _ref_v4_swiglu(gu, 10.0)
+                ref[t] += recv_topk_w[t, k_idx] * (act @ w2_d[e].T)
+    scale = ref.abs().max()
+    torch.testing.assert_close(out.float() / scale, ref / scale, atol=0.1, rtol=2e-2)
+
+    # all_tokens == 0 returns exact zeros cleanly without calling GEMM.
+    moe.token_dispatcher = FakeDispatcher([0, 0, 0, 0])
+    out_zero = moe.forward(recv_x, recv_topk_w, recv_topk_idx, w1, w1s, w2, w2s)
+    assert out_zero.shape == (num_tokens, hidden_dim)
+    assert out_zero.abs().max().item() == 0.0
+
+
+def test_v4_fp4_loader_validates_before_mutation_and_rejects_non_raw_dtypes(monkeypatch):
+    from lmdeploy.pytorch.nn.moe import v4_fp4
+
+    monkeypatch.setattr(v4_fp4, 'get_tp_world_rank', lambda layer='moe': (1, 0))
+
+    # Both EP (V4ExpertWeights) and TP (V4ExpertTPWeights) must reject non-raw dtypes and bad shapes
+    # BEFORE _prepare_for_write reallocates a repacked/transformed parameter.
+    ep_mod = v4_fp4.V4ExpertWeights(2, 128, 256, expert_offset=4, weight_type='gate_up', device=torch.device('cpu'))
+    tp_mod = v4_fp4.V4ExpertTPWeights(2, 128, 128, weight_type='gate_up', device=torch.device('cpu'))
+
+    for mod, eid in ((ep_mod, 4), (tp_mod, 0)):
+        sentinel_w = torch.full((2, 16, 16), 7, dtype=torch.uint8)
+        sentinel_s = torch.full((2, 16, 2), 9, dtype=torch.uint8)
+        mod.update(sentinel_w, sentinel_s, repacked=True)
+        w_ptr, s_ptr = mod.weight.data_ptr(), mod.scale.data_ptr()
+
+        # Non-raw float dtype rejected without touching storage or dirty state.
+        bad_w_bf16 = torch.zeros((128, 64), dtype=torch.bfloat16)
+        with pytest.raises(TypeError, match='MXFP4/E8M0'):
+            mod.weight_loader(mod.weight, bad_w_bf16, expert_id=eid, shard_id='gate')
+        assert mod.weight.data_ptr() == w_ptr and tuple(mod.weight.shape) == (2, 16, 16)
+        assert mod._layout_reset is False and mod._has_dirty is False
+
+        bad_s_f32 = torch.ones((128, 4), dtype=torch.float32)
+        with pytest.raises(TypeError, match='MXFP4/E8M0'):
+            mod.scale_loader(mod.scale, bad_s_f32, expert_id=eid, shard_id='gate')
+        assert mod.scale.data_ptr() == s_ptr and tuple(mod.scale.shape) == (2, 16, 2)
+        assert mod._layout_reset is False and mod._has_dirty is False
+
+        # Wrong shape with raw dtype rejected without touching storage or dirty state.
+        bad_w_shape = torch.zeros((64, 64), dtype=torch.int8)
+        with pytest.raises(ValueError, match='Shape mismatch'):
+            mod.weight_loader(mod.weight, bad_w_shape, expert_id=eid, shard_id='gate')
+        assert mod.weight.data_ptr() == w_ptr and tuple(mod.weight.shape) == (2, 16, 16)
+        assert mod._layout_reset is False and mod._has_dirty is False
+
+        bad_s_shape = torch.zeros((64, 4), dtype=torch.uint8)
+        with pytest.raises(ValueError, match='Shape mismatch'):
+            mod.scale_loader(mod.scale, bad_s_shape, expert_id=eid, shard_id='gate')
+        assert mod.scale.data_ptr() == s_ptr and tuple(mod.scale.shape) == (2, 16, 2)
+        assert mod._layout_reset is False and mod._has_dirty is False
+
+    # Out-of-range expert_id on V4ExpertTPWeights rejected before mutating storage.
+    tp_w_ptr = tp_mod.weight.data_ptr()
+    with pytest.raises(ValueError, match='out of range'):
+        tp_mod.weight_loader(tp_mod.weight, torch.zeros((128, 64), dtype=torch.int8), expert_id=5, shard_id='gate')
+    assert tp_mod.weight.data_ptr() == tp_w_ptr and tp_mod._layout_reset is False
+
+
+def test_v4_fp4_ep_normal_zero_inits_expanded_x_padding(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.moe import v4_fp4
+    from lmdeploy.pytorch.kernels.cuda.moe import ep as ep_mod
+
+    captured_expanded = []
+
+    def fake_ep_scatter(recv_x, recv_topk_idx, counts, start_loc, expanded_x, m_indices, output_index):
+        captured_expanded.append(expanded_x.clone())
+        expanded_x[:2].copy_(recv_x)
+        m_indices.fill_(0)
+        output_index.zero_()
+
+    def fake_gemm(expanded_x, *args, **kwargs):
+        return expanded_x
+
+    monkeypatch.setattr(ep_mod, 'ep_scatter', fake_ep_scatter)
+    monkeypatch.setattr(v4_fp4, 'fused_moe_v4_fp4_ep_normal', fake_gemm)
+
+    recv_x = torch.ones((2, 64), dtype=torch.bfloat16)
+    recv_ids = torch.tensor([[0], [0]], dtype=torch.int64)
+    recv_w = torch.ones((2, 1), dtype=torch.float32)
+
+    class FakeDispatcher:
+        def dispatch(self, x, ids, ws, expert_list=None):
+            return recv_x, recv_ids, recv_w, [2, 0]
+
+        def combine(self, out):
+            return out
+
+    moe = v4_fp4.V4FP4FusedMoENormal.__new__(v4_fp4.V4FP4FusedMoENormal)
+    moe.num_experts = 2
+    moe.num_local_experts = 2
+    moe.top_k = 1
+    moe.swiglu_limit = 0.0
+    moe.scale_fmt = 'ue8m0'
+    moe.hidden_dim = 64
+    moe.ffn_dim = 64
+    moe.out_dtype = torch.bfloat16
+    moe.act_group_size = 128
+    moe.humming_state = None
+    moe.token_dispatcher = FakeDispatcher()
+
+    out = moe.forward(recv_x, recv_w, recv_ids, None, None, None, None)
+    assert out.shape == (2, 64)
+    assert len(captured_expanded) == 1
+    assert captured_expanded[0].shape == (128, 64)
+    assert torch.all(captured_expanded[0] == 0)

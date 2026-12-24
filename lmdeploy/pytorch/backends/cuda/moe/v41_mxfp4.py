@@ -16,7 +16,9 @@ Provides:
 from __future__ import annotations
 
 import atexit
+import ctypes
 import functools
+import glob
 import importlib
 import importlib.util
 import os
@@ -45,7 +47,8 @@ _AUTOTUNE_BUCKETS = (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 
 _CU13_ENV_CONFIGURED = False
 _NVRTC_LINK_DIR: str | None = None
-_AUTOTUNE_CACHE_LOADED = False
+_PRELOADED_LIBS: list[Any] = []
+_AUTOTUNE_LOADED_PATHS: set[str] = set()
 _AUTOTUNED_SHAPES: set[tuple[Any, ...]] = set()
 
 
@@ -98,14 +101,33 @@ def _ensure_cu13_jit_env() -> None:
             _prepend_env_path('CPLUS_INCLUDE_PATH', inc_dir)
         lib_dir = os.path.join(root, 'lib')
         if os.path.isdir(lib_dir):
+            preloaded_nvrtc = False
+            builtins_candidates = sorted(
+                p for p in glob.glob(os.path.join(lib_dir, 'libnvrtc-builtins.so.13*'))
+                if '.alt.' not in os.path.basename(p)
+            )
+            for builtins_so in builtins_candidates:
+                try:
+                    _PRELOADED_LIBS.append(ctypes.CDLL(builtins_so, mode=ctypes.RTLD_GLOBAL))
+                except OSError as exc:
+                    logger.debug('Could not preload %s: %s', builtins_so, exc)
+
+            nvrtc_so13 = os.path.join(lib_dir, 'libnvrtc.so.13')
+            if os.path.isfile(nvrtc_so13):
+                try:
+                    _PRELOADED_LIBS.append(ctypes.CDLL(nvrtc_so13, mode=ctypes.RTLD_GLOBAL))
+                    preloaded_nvrtc = True
+                    logger.debug('Preloaded %s with RTLD_GLOBAL for FlashInfer fused_moe_90.', nvrtc_so13)
+                except OSError as exc:
+                    logger.debug('Could not preload %s: %s', nvrtc_so13, exc)
+
             ld_parts = [p for p in os.environ.get('LD_LIBRARY_PATH', '').split(os.pathsep) if p]
-            if lib_dir not in ld_parts:
+            if not preloaded_nvrtc and lib_dir not in ld_parts:
                 logger.warning(
                     'nvidia.cu13 lib dir %s is not in LD_LIBRARY_PATH; FlashInfer fused_moe_90 '
                     'may fail to load libnvrtc.so.13 unless LD_LIBRARY_PATH includes it.',
                     lib_dir,
                 )
-            nvrtc_so13 = os.path.join(lib_dir, 'libnvrtc.so.13')
             if os.path.isfile(nvrtc_so13) and not os.path.exists(os.path.join(lib_dir, 'libnvrtc.so')):
                 if not _has_linker_libnvrtc():
                     try:
@@ -121,6 +143,8 @@ def _ensure_cu13_jit_env() -> None:
 
 def is_sm90_cuda(device: torch.device | int | None = None) -> bool:
     """Return True when the target CUDA device is Hopper (SM90)."""
+    if isinstance(device, torch.device) and device.type != 'cuda':
+        return False
     if not torch.cuda.is_available():
         return False
     try:
@@ -133,6 +157,7 @@ def is_sm90_cuda(device: torch.device | int | None = None) -> bool:
 @functools.lru_cache(maxsize=1)
 def is_flashinfer_mxfp4_available() -> bool:
     """Return True if FlashInfer exposes SM90 MXFP4 ``cutlass_fused_moe``."""
+    _ensure_cu13_jit_env()
     try:
         if importlib.util.find_spec('flashinfer.fused_moe') is None:
             return False
@@ -168,6 +193,7 @@ def resolve_v41_moe_backend(
     hidden_dim: int,
     ffn_dim: int,
     enable_deterministic: bool,
+    device: torch.device | int | None = None,
 ) -> str:
     """Resolve the concrete V4.1 MXFP4 MoE backend."""
     if backend not in _VALID_BACKENDS:
@@ -177,7 +203,7 @@ def resolve_v41_moe_backend(
     if enable_deterministic or backend == 'triton':
         return 'triton'
 
-    sm90 = is_sm90_cuda()
+    sm90 = is_sm90_cuda(device)
     shape_ok = (hidden_dim % 128 == 0) and (ffn_dim % 128 == 0)
     can_replicated_ep = (dp_size == 1) and (ep_size == 1 or (attn_tp == ep_size and moe_tp == 1))
 
@@ -229,22 +255,22 @@ def _get_autotuner():
 
 
 def _maybe_load_autotune_cache() -> None:
-    global _AUTOTUNE_CACHE_LOADED
-    if _AUTOTUNE_CACHE_LOADED:
-        return
     cache_path = envs.v41_moe_autotune_cache
     if not cache_path:
         return
-    _AUTOTUNE_CACHE_LOADED = True
-    if not os.path.isfile(cache_path):
-        logger.info('FlashInfer V4.1 MoE autotune cache not found at %s; will skip load.', cache_path)
+    abs_path = os.path.abspath(cache_path)
+    if abs_path in _AUTOTUNE_LOADED_PATHS:
         return
+    if not os.path.isfile(abs_path):
+        logger.info('FlashInfer V4.1 MoE autotune cache not found at %s; will skip load.', abs_path)
+        return
+    _AUTOTUNE_LOADED_PATHS.add(abs_path)
     try:
         _, tuner = _get_autotuner()
-        loaded = tuner.load_configs(cache_path)
-        logger.info('Loaded FlashInfer V4.1 MoE autotune cache from %s (ok=%s).', cache_path, loaded)
+        loaded = tuner.load_configs(abs_path)
+        logger.info('Loaded FlashInfer V4.1 MoE autotune cache from %s (ok=%s).', abs_path, loaded)
     except Exception as exc:
-        logger.warning('Failed to load FlashInfer V4.1 MoE autotune cache %s: %s', cache_path, exc)
+        logger.warning('Failed to load FlashInfer V4.1 MoE autotune cache %s: %s', abs_path, exc)
 
 
 def _save_autotune_cache_atomic(tuner: Any, cache_path: str) -> None:
@@ -264,6 +290,25 @@ def _save_autotune_cache_atomic(tuner: Any, cache_path: str) -> None:
                 pass
 
 
+def _iter_index_chunks(expert_indices: list[int], step: int):
+    """Yield contiguous half-open ranges ``(c0, c1)`` covering sorted ``expert_indices``."""
+    if not expert_indices:
+        return
+    sorted_ids = sorted(set(int(e) for e in expert_indices))
+    run_start = sorted_ids[0]
+    run_end = run_start + 1
+    for e in sorted_ids[1:]:
+        if e == run_end:
+            run_end += 1
+        else:
+            for c0 in range(run_start, run_end, step):
+                yield c0, min(run_end, c0 + step)
+            run_start = e
+            run_end = e + 1
+    for c0 in range(run_start, run_end, step):
+        yield c0, min(run_end, c0 + step)
+
+
 def _repack_flashinfer_inplace(
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -272,12 +317,16 @@ def _repack_flashinfer_inplace(
     uses_humming: bool,
     fm: Any,
     chunk_experts: int | None = None,
+    expert_indices: list[int] | None = None,
+    existing_residuals: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Repack MXFP4 weight + E8M0 scale in-place in small expert chunks.
 
     Keeps the exact underlying storage (zero permanent VRAM increase) and bounds
     transient scratch to ``chunk_experts`` experts. Canonical ``[gate; up]`` is
     swapped to FlashInfer's ``[up; gate]`` ordering when ``swap_gate_up=True``.
+    When ``expert_indices`` is provided, only those local experts are repacked
+    in-place and their slices in ``existing_residuals`` are updated.
     """
     w_data = weight.data
     s_data = scale.data
@@ -298,12 +347,28 @@ def _repack_flashinfer_inplace(
     if rows % 64 != 0 or k % 128 != 0:
         raise ValueError(f'FlashInfer SM90 MXFP4 requires rows%64==0 and K%128==0; got rows={rows}, K={k}.')
     half = rows // 2
-    residuals: list[torch.Tensor] = []
 
     default_chunk = _REPACK_CHUNK_EXPERTS_HUMMING if uses_humming else _REPACK_CHUNK_EXPERTS_W4A16
     step = max(1, int(default_chunk if chunk_experts is None else chunk_experts))
-    for e0 in range(0, num_experts, step):
-        e1 = min(num_experts, e0 + step)
+
+    if expert_indices is not None:
+        if len(expert_indices) == 0:
+            return existing_residuals if uses_humming else None
+        if any(e < 0 or e >= num_experts for e in expert_indices):
+            raise ValueError(f'Invalid expert_indices={expert_indices} for num_experts={num_experts}.')
+        if uses_humming:
+            if existing_residuals is None or existing_residuals.size(0) != num_experts:
+                raise RuntimeError('Partial Humming repack requires initialized per-expert residual scales.')
+            if existing_residuals.device != w_u8.device:
+                existing_residuals = existing_residuals.to(w_u8.device)
+        ranges = list(_iter_index_chunks(expert_indices, step))
+        partial = True
+    else:
+        ranges = [(e0, min(num_experts, e0 + step)) for e0 in range(0, num_experts, step)]
+        partial = False
+
+    residuals: list[torch.Tensor] = []
+    for e0, e1 in ranges:
         if swap_gate_up:
             w_chunk = torch.cat((w_u8[e0:e1, half:], w_u8[e0:e1, :half]), dim=1).contiguous()
             s_chunk = torch.cat((s_u8[e0:e1, half:], s_u8[e0:e1, :half]), dim=1).contiguous()
@@ -313,7 +378,10 @@ def _repack_flashinfer_inplace(
 
         if uses_humming:
             w_out, s_out, r_out = fm.preprocess_moe_weights_for_sm90_mixed_gemm_humming(w_chunk, s_chunk)
-            residuals.append(r_out)
+            if partial:
+                existing_residuals[e0:e1].copy_(r_out.float() * _HUMMING_RESIDUAL_SCALE)
+            else:
+                residuals.append(r_out)
         else:
             w_out = fm.interleave_moe_weights_for_sm90_mixed_gemm(w_chunk, 'fp4')
             s_out = fm.interleave_moe_scales_for_sm90_mixed_gemm(s_chunk)
@@ -324,11 +392,16 @@ def _repack_flashinfer_inplace(
 
     if not uses_humming:
         return None
+    if partial:
+        return existing_residuals
     return (torch.cat(residuals, dim=0).float() * _HUMMING_RESIDUAL_SCALE).contiguous()
 
 
 class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
     """FlashInfer SM90 ``cutlass_fused_moe`` MXFP4 implementation."""
+
+    prefers_int32_topk_ids = True
+    supports_partial_expert_repack = True
 
     def __init__(
         self,
@@ -495,14 +568,18 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         gate_up_scale: torch.Tensor,
         down_weight: torch.Tensor,
         down_scale: torch.Tensor,
+        *,
+        gate_up_dirty_experts: list[int] | None = None,
+        down_dirty_experts: list[int] | None = None,
     ):
         device = gate_up_weight.device
         if device.type != 'cuda':
-            if not self._repacked:
+            if not self._repacked or gate_up_dirty_experts or down_dirty_experts:
                 self._needs_repack = True
             return gate_up_weight, gate_up_scale, down_weight, down_scale
 
         fm = self._ensure_runtime()
+        self.ensure_buffers(device)
         if not self._gate_up_repacked:
             self._r1_scaled = _repack_flashinfer_inplace(
                 gate_up_weight,
@@ -512,6 +589,17 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
                 fm=fm,
             )
             self._gate_up_repacked = True
+        elif gate_up_dirty_experts:
+            self._r1_scaled = _repack_flashinfer_inplace(
+                gate_up_weight,
+                gate_up_scale,
+                swap_gate_up=True,
+                uses_humming=self.uses_humming,
+                fm=fm,
+                expert_indices=gate_up_dirty_experts,
+                existing_residuals=self._r1_scaled,
+            )
+
         if not self._down_repacked:
             self._r2_scaled = _repack_flashinfer_inplace(
                 down_weight,
@@ -521,6 +609,16 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
                 fm=fm,
             )
             self._down_repacked = True
+        elif down_dirty_experts:
+            self._r2_scaled = _repack_flashinfer_inplace(
+                down_weight,
+                down_scale,
+                swap_gate_up=False,
+                uses_humming=self.uses_humming,
+                fm=fm,
+                expert_indices=down_dirty_experts,
+                existing_residuals=self._r2_scaled,
+            )
 
         self._needs_repack = False
         self.ensure_buffers(device)
@@ -597,6 +695,8 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
 
 class HummingV41EPGemmState:
     """Lazy standalone ``humming-kernels`` state for DeepEP contiguous/masked GEMMs."""
+
+    supports_partial_expert_repack = False
 
     def __init__(self, num_local_experts: int, hidden_dim: int, ffn_dim: int, act_group_size: int = 128):
         self.num_local_experts = num_local_experts
@@ -759,7 +859,7 @@ class HummingV41EPGemmState:
     def forward_contiguous(
         self,
         recv_x: torch.Tensor,
-        recv_tokens_per_expert: torch.Tensor,
+        recv_tokens_per_expert: torch.Tensor | list[int] | None,
         w1: torch.Tensor,
         s1: torch.Tensor,
         w2: torch.Tensor,
@@ -769,9 +869,10 @@ class HummingV41EPGemmState:
         group_size: int = 128,
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
+        from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
         from lmdeploy.pytorch.kernels.cuda.moe.v4_swiglu_quant import v4_swiglu_and_quant_fp8
 
-        if recv_x.size(0) == 0:
+        if recv_x.size(0) == 0 or recv_tokens_per_expert is None:
             return recv_x.new_empty((0, self.hidden_dim), dtype=out_dtype)
         if not self._repacked:
             raise RuntimeError('HummingV41EPGemmState requires update_weights() before forward().')
@@ -779,19 +880,31 @@ class HummingV41EPGemmState:
             self.ensure_buffers(recv_x.device)
 
         _, _, _, humming_forward, *_ = self._import_humming()
-        offsets = F.pad(recv_tokens_per_expert.to(torch.int64).cumsum(0), (1, 0), value=0)
+        if isinstance(recv_tokens_per_expert, torch.Tensor):
+            counts = recv_tokens_per_expert.to(device=recv_x.device, dtype=torch.int64)
+        else:
+            counts = torch.tensor(recv_tokens_per_expert, device=recv_x.device, dtype=torch.int64)
+        offsets = F.pad(counts.cumsum(0), (1, 0), value=0)
         x = recv_x if recv_x.is_contiguous() else recv_x.contiguous()
+        x_q, x_s = quant_fp8(
+            x,
+            group_size=self.act_group_size,
+            dtype=torch.float8_e4m3fn,
+            scale_fmt='ue8m0',
+        )
         cfg_str = '{"gemm_type": "grouped_contiguous"}'
         gate_up = humming_forward(
             self._cfg1,
-            x,
+            x_q,
             w1,
             s1,
             weight_scale_2=self._ws2_1,
+            input_scale=x_s,
             expert_layout=offsets,
             locks=self._locks,
             compute_config=cfg_str,
         )
+        del x_q, x_s
         act_q, act_s = v4_swiglu_and_quant_fp8(
             gate_up,
             swiglu_limit=swiglu_limit,

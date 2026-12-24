@@ -103,7 +103,7 @@ def _load_layer_weights(layer, w1_i8: torch.Tensor, s1_e8: torch.Tensor, w2_i8: 
         layer.down.scale_loader(layer.down.scale, s2_e8[le], expert_id=ge, shard_id='down')
 
 
-def _patch_dist(monkeypatch, *, dp=1, ep=1, ep_rank=0, attn_tp=1, moe_tp=1, moe_tp_rank=0):
+def _patch_dist(monkeypatch, *, dp=1, ep=1, ep_rank=0, attn_tp=1, moe_tp=1, moe_tp_rank=0, share_tp_group=False):
     from lmdeploy.pytorch.backends.cuda.moe import v4_fp4 as be_v4
     from lmdeploy.pytorch.nn.moe import base as nn_base
     from lmdeploy.pytorch.nn.moe import v4_fp4 as nn_v4
@@ -134,10 +134,12 @@ def _patch_dist(monkeypatch, *, dp=1, ep=1, ep_rank=0, attn_tp=1, moe_tp=1, moe_
             return attn_tp, TPMode.DEFAULT
 
     dist_config = FakeDistConfig()
+    attn_group = FakeGroup(has_gpu=attn_tp > 1)
+    moe_group = attn_group if share_tp_group else FakeGroup(has_gpu=moe_tp > 1)
     ctx = SimpleNamespace(
         dist_config=dist_config,
-        moe_tp_group=FakeGroup(has_gpu=moe_tp > 1),
-        attn_tp_group=FakeGroup(has_gpu=attn_tp > 1),
+        moe_tp_group=moe_group,
+        attn_tp_group=attn_group,
         ep_gpu_group=object() if ep > 1 else None,
     )
     mgr = SimpleNamespace(current_context=lambda: ctx, current_config=lambda: dist_config)
@@ -154,6 +156,10 @@ def _patch_dist(monkeypatch, *, dp=1, ep=1, ep_rank=0, attn_tp=1, moe_tp=1, moe_
 
 
 def test_resolve_v41_moe_backend_policy(monkeypatch):
+    # Non-CUDA explicit torch.device returns False without probing CUDA.
+    assert v41.is_sm90_cuda(torch.device('cpu')) is False
+    assert v41.is_sm90_cuda(torch.device('meta')) is False
+
     monkeypatch.setattr(v41, 'is_sm90_cuda', lambda device=None: True)
     monkeypatch.setattr(v41, 'is_flashinfer_mxfp4_available', lambda: True)
     monkeypatch.setattr(v41, 'is_humming_kernels_available', lambda: True)
@@ -235,6 +241,7 @@ def test_build_skips_deepep_when_flashinfer_selected(monkeypatch):
         ep_size=4,
         ep_group=object(),
         num_max_dispatch_tokens_per_rank=1024,
+        enable_v41_mxfp4=True,
     )
     impl = be_v4._build_fused_moe_v4_fp4(spec)
     assert isinstance(impl, v41.FlashInferV41MXFP4MoEImpl)
@@ -243,6 +250,40 @@ def test_build_skips_deepep_when_flashinfer_selected(monkeypatch):
     assert impl.ep_rank == 2
     assert impl.num_local_experts == 96
     assert impl.requires_ep_all_reduce is True
+    assert impl.prefers_int32_topk_ids is True
+
+
+def test_v4_fp4_isolation_default_enable_v41_false(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.moe import v4_fp4 as be_v4
+
+    monkeypatch.setattr(envs, 'v41_moe_backend', 'auto')
+    monkeypatch.setattr(v41, 'is_sm90_cuda', lambda device=None: True)
+    monkeypatch.setattr(v41, 'is_flashinfer_mxfp4_available', lambda: True)
+    monkeypatch.setattr(v41, 'is_humming_kernels_available', lambda: True)
+    _patch_dist(monkeypatch, dp=1, ep=1, ep_rank=0, attn_tp=4, moe_tp=4)
+    monkeypatch.setattr(be_v4, 'get_build_model_context', lambda: SimpleNamespace(enable_deterministic=False))
+
+    spec_default = FusedMoEV4FP4BuildSpec(
+        top_k=6,
+        num_experts=16,
+        hidden_dim=5120,
+        ffn_dim=512,
+        expert_offset=0,
+        swiglu_limit=10.0,
+        scale_fmt='ue8m0',
+        ep_size=1,
+        ep_group=None,
+        num_max_dispatch_tokens_per_rank=128,
+    )
+    assert spec_default.enable_v41_mxfp4 is False
+    impl_default = be_v4._build_fused_moe_v4_fp4(spec_default)
+    assert isinstance(impl_default, be_v4.TritonFusedMoEV4FP4TPImpl)
+    assert impl_default.prefers_int32_topk_ids is False
+
+    # Even with explicit env override, non-V4.1 models stay isolated on Triton when enable_v41_mxfp4=False.
+    monkeypatch.setattr(envs, 'v41_moe_backend', 'flashinfer_humming')
+    impl_still_triton = be_v4._build_fused_moe_v4_fp4(spec_default)
+    assert isinstance(impl_still_triton, be_v4.TritonFusedMoEV4FP4TPImpl)
 
 
 def test_triton_ep_forward_passes_mask_padding(monkeypatch):
@@ -297,7 +338,7 @@ def test_autotune_cache_load_and_save_hooks(monkeypatch, tmp_path):
         events.append(('ctx', tune_mode))
         yield
 
-    monkeypatch.setattr(v41, '_AUTOTUNE_CACHE_LOADED', False)
+    monkeypatch.setattr(v41, '_AUTOTUNE_LOADED_PATHS', set())
     monkeypatch.setattr(v41, '_AUTOTUNED_SHAPES', set())
     monkeypatch.setattr(v41, '_AUTOTUNE_BUCKETS', (1, 4))
     monkeypatch.setattr(v41, '_get_autotuner', lambda: (fake_autotune, FakeTuner()))
@@ -308,10 +349,18 @@ def test_autotune_cache_load_and_save_hooks(monkeypatch, tmp_path):
     assert events == []  # file does not exist yet
 
     cache_file.write_text('{}')
-    monkeypatch.setattr(v41, '_AUTOTUNE_CACHE_LOADED', False)
     v41._maybe_load_autotune_cache()
-    v41._maybe_load_autotune_cache()  # idempotent
+    v41._maybe_load_autotune_cache()  # idempotent per path
     assert events == [('load', str(cache_file))]
+
+    # Switching to a second distinct cache path in the same process loads it too.
+    cache_file_2 = tmp_path / 'fi_cache_2.json'
+    cache_file_2.write_text('{}')
+    monkeypatch.setattr(envs, 'v41_moe_autotune_cache', str(cache_file_2))
+    v41._maybe_load_autotune_cache()
+    v41._maybe_load_autotune_cache()
+    assert events == [('load', str(cache_file)), ('load', str(cache_file_2))]
+    monkeypatch.setattr(envs, 'v41_moe_autotune_cache', str(cache_file))
 
     if torch.cuda.is_available():
         impl = v41.FlashInferV41MXFP4MoEImpl(
@@ -346,13 +395,27 @@ def test_cuda_comm_policy_allows_replicated_tp_ep(monkeypatch):
         assert comm_policy.get_cuda_communication_policy(cfg_default, 'tp') == (False, False, False)
         assert comm_policy.requires_cuda_peer_visibility(cfg_default, 'default') is False
 
+        # Replicated TP=EP with auto backend does NOT auto-enable SymmetricMemoryAllGather
+        # (which regresses non-LM-head TP collectives); FlashInfer/symm flags stay opt-in.
         cfg_auto = DistConfig(tp=tp, dp=1, ep=tp, communication_backend='auto')
-        assert comm_policy.get_cuda_communication_policy(cfg_auto, 'tp') == (False, False, True)
-        assert comm_policy.requires_cuda_peer_visibility(cfg_auto, 'default') is True
+        assert comm_policy.get_cuda_communication_policy(cfg_auto, 'tp') == (False, False, False)
+        assert comm_policy.requires_cuda_peer_visibility(cfg_auto, 'default') is False
+
+        # Pure TP (ep=1) keeps existing auto SymmetricMemoryAllGather behavior.
+        cfg_pure_tp_auto = DistConfig(tp=tp, dp=1, ep=1, communication_backend='auto')
+        assert comm_policy.get_cuda_communication_policy(cfg_pure_tp_auto, 'tp') == (False, False, True)
+        assert comm_policy.requires_cuda_peer_visibility(cfg_pure_tp_auto, 'default') is True
 
         monkeypatch.setattr(comm_policy.envs, 'enable_flashinfer_allreduce', True)
         assert comm_policy.get_cuda_communication_policy(cfg_default, 'tp') == (True, False, False)
         assert comm_policy.requires_cuda_peer_visibility(cfg_default, 'default') is True
+        # enable_deterministic disables non-NCCL CUDA communication providers.
+        cfg_det = SimpleNamespace(
+            attn_tp=tp, moe_tp=1, dcp=1, dp=1, ep=tp,
+            enable_microbatch=False, communication_backend='auto', enable_deterministic=True,
+        )
+        assert comm_policy.get_cuda_communication_policy(cfg_det, 'tp') is None
+        assert comm_policy.requires_cuda_peer_visibility(cfg_det, 'default') is False
         monkeypatch.setattr(comm_policy.envs, 'enable_flashinfer_allreduce', False)
 
         monkeypatch.setattr(comm_policy.envs, 'enable_symm_mem_allreduce', True)
@@ -380,15 +443,18 @@ def test_cuda_comm_policy_allows_replicated_tp_ep(monkeypatch):
 def test_fused_moe_shared_out_and_all_reduce_override(monkeypatch):
     from lmdeploy.pytorch.nn.moe import v4_fp4 as nn_v4
 
-    for ep, attn_tp, moe_tp, req_ep_ar, expected_needs in (
-        (4, 4, 1, True, True),    # TP4+EP4 FlashInfer
-        (4, 4, 1, False, False),  # TP4+EP4 Triton/DeepEP
-        (1, 4, 4, False, True),   # TP4+EP1
-        (4, 1, 1, False, False),  # DP4+EP4
-        (1, 1, 1, False, False),  # TP1
+    for ep, attn_tp, moe_tp, req_ep_ar, share_tp_group, expected_needs in (
+        (4, 4, 1, True, False, True),    # TP4+EP4 FlashInfer
+        (4, 4, 1, False, False, False),  # TP4+EP4 Triton/DeepEP
+        (1, 4, 4, False, False, True),   # TP4+EP1 distinct moe_tp_group -> moe_reduce
+        (1, 4, 4, False, True, True),    # TP4+EP1 shared attn_tp_group -> attn_tp_group.all_reduce_
+        (4, 1, 1, False, False, False),  # DP4+EP4
+        (1, 1, 1, False, False, False),  # TP1
     ):
         dp_val = 1 if ep == attn_tp or ep == 1 else 4
-        ar_calls = _patch_dist(monkeypatch, dp=dp_val, ep=ep, attn_tp=attn_tp, moe_tp=moe_tp)
+        ar_calls = _patch_dist(
+            monkeypatch, dp=dp_val, ep=ep, attn_tp=attn_tp, moe_tp=moe_tp, share_tp_group=share_tp_group,
+        )
         moe_red_calls = []
 
         def fake_moe_reduce(ret, rank, tp_mode, group, _calls=moe_red_calls):
@@ -416,6 +482,9 @@ def test_fused_moe_shared_out_and_all_reduce_override(monkeypatch):
         assert torch.all(out == 7.0)
         if ep > 1:
             assert len(ar_calls) == (1 if req_ep_ar else 0)
+            assert len(moe_red_calls) == 0
+        elif share_tp_group and moe_tp > 1:
+            assert len(ar_calls) == 1
             assert len(moe_red_calls) == 0
         else:
             assert len(ar_calls) == 0
@@ -565,7 +634,9 @@ def test_flashinfer_ep_slicing_and_padding(mode, monkeypatch):
 
     num_experts, ep_rank = 16, 1
     num_local, hidden_dim, ffn_dim, top_k, num_tokens = 4, 256, 256, 2, 12
-    layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cuda')
+    layer = FusedMoEV4FP4(
+        hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cuda', enable_v41_mxfp4=True,
+    )
     assert isinstance(layer.impl, v41.FlashInferV41MXFP4MoEImpl)
 
     w1_d, w1_i8, s1_e8 = _make_mxfp4(num_local, 2 * ffn_dim, hidden_dim, seed=11)
@@ -609,7 +680,9 @@ def test_flashinfer_tp_ep1_shapes(ffn_dim, tp, tp_rank, expected_local, monkeypa
     monkeypatch.setattr(nn_v4, 'moe_reduce', lambda ret, **kw: ret)
 
     num_experts, hidden_dim, top_k = 2, 256, 1
-    layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cuda')
+    layer = FusedMoEV4FP4(
+        hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cuda', enable_v41_mxfp4=True,
+    )
     assert layer.impl.ffn_dim == expected_local
     assert layer.impl.ep_size == 1
 
@@ -642,7 +715,9 @@ def test_flashinfer_update_idempotent_reload_sleep_and_vram(mode, monkeypatch):
     _patch_dist(monkeypatch, dp=1, ep=1, attn_tp=1, moe_tp=1)
 
     num_experts, hidden_dim, ffn_dim, top_k = 4, 256, 256, 2
-    layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cuda')
+    layer = FusedMoEV4FP4(
+        hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cuda', enable_v41_mxfp4=True,
+    )
     w1_d, w1_i8, s1_e8 = _make_mxfp4(num_experts, 2 * ffn_dim, hidden_dim, seed=31)
     w2_d, w2_i8, s2_e8 = _make_mxfp4(num_experts, hidden_dim, ffn_dim, seed=32)
     _load_layer_weights(layer, w1_i8, s1_e8, w2_i8, s2_e8)
@@ -695,7 +770,9 @@ def test_flashinfer_update_idempotent_reload_sleep_and_vram(mode, monkeypatch):
     assert layer.gate_up._repacked is False and layer.down._repacked is False
 
     # Deferred update_weights() on CPU then .to('cuda').
-    cpu_layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cpu')
+    cpu_layer = FusedMoEV4FP4(
+        hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cpu', enable_v41_mxfp4=True,
+    )
     _load_layer_weights(cpu_layer, w1_i8.cpu(), s1_e8.cpu(), w2_i8.cpu(), s2_e8.cpu())
     cpu_layer.update_weights()
     assert cpu_layer.impl._needs_repack is True
@@ -715,7 +792,9 @@ def test_flashinfer_repack_does_not_double_vram(mode, monkeypatch):
 
     # 64 local experts, H=2048, I=1024 -> ~200 MiB gate_up + 100 MiB down = ~318 MiB total.
     num_local, hidden_dim, ffn_dim = 64, 2048, 1024
-    layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_local * 4, 2, swiglu_limit=10.0, device='cuda')
+    layer = FusedMoEV4FP4(
+        hidden_dim, ffn_dim, num_local * 4, 2, swiglu_limit=10.0, device='cuda', enable_v41_mxfp4=True,
+    )
     layer.gate_up.weight.data.zero_()
     layer.gate_up.scale.data.view(torch.uint8).fill_(127)
     layer.down.weight.data.zero_()
@@ -805,12 +884,14 @@ def test_humming_standalone_ep_contiguous_masked_and_lifecycle(monkeypatch):
         'lmdeploy.pytorch.nn.moe.v4_fp4.get_backend',
         lambda: SimpleNamespace(build_op=lambda spec, **kw: impl),
     )
-    layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_local * 4, 2, swiglu_limit=limit, device='cuda')
+    layer = FusedMoEV4FP4(
+        hidden_dim, ffn_dim, num_local * 4, 2, swiglu_limit=limit, device='cuda', enable_v41_mxfp4=True,
+    )
     _load_layer_weights(layer, w1_i8, s1_e8, w2_i8, s2_e8)
     layer.update_weights()
     assert state._repacked is True
 
-    # Contiguous (includes 0-token expert 1).
+    # Contiguous (includes 0-token expert 1; accepts both Tensor and list[int] counts).
     counts = torch.tensor([5, 0, 7, 3], dtype=torch.int64, device='cuda')
     total = int(counts.sum().item())
     rx = torch.randn(total, hidden_dim, dtype=torch.bfloat16, device='cuda') * 0.5
@@ -818,6 +899,11 @@ def test_humming_standalone_ep_contiguous_masked_and_lifecycle(monkeypatch):
         rx, counts, layer.gate_up.weight, layer.gate_up.scale, layer.down.weight, layer.down.scale,
         swiglu_limit=limit, group_size=128,
     )
+    out_c_list = state.forward_contiguous(
+        rx, [5, 0, 7, 3], layer.gate_up.weight, layer.gate_up.scale, layer.down.weight, layer.down.scale,
+        swiglu_limit=limit, group_size=128,
+    )
+    assert torch.equal(out_c, out_c_list)
     ref_c = torch.empty((total, hidden_dim), dtype=torch.float32, device='cuda')
     pos = 0
     for e in range(num_local):
@@ -828,6 +914,49 @@ def test_humming_standalone_ep_contiguous_masked_and_lifecycle(monkeypatch):
             ref_c[pos:pos + c] = (F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)) @ w2_d[e].T
             pos += c
     assert _cos_diff(out_c, ref_c) < 5e-3
+
+    # End-to-end V4FP4FusedMoENormal with HummingV41EPGemmState (unpermuted dispatch + list[int] counts + multi-local).
+    from lmdeploy.pytorch.backends.cuda.moe.v4_fp4 import V4FP4FusedMoENormal
+
+    rx_n = torch.randn(6, hidden_dim, dtype=torch.bfloat16, device='cuda') * 0.5
+    recv_ids = torch.tensor(
+        [[0, 2], [-1, 3], [0, -1], [-1, -1], [2, 3], [0, 3]],
+        dtype=torch.int64,
+        device='cuda',
+    )
+    recv_w = torch.tensor(
+        [[0.6, 0.4], [0.0, 0.8], [0.5, 0.0], [0.0, 0.0], [0.3, 0.7], [0.45, 0.55]],
+        dtype=torch.float32,
+        device='cuda',
+    )
+    list_counts = [3, 0, 2, 3]  # expert 1 empty
+
+    class FakeDispatcherNormal:
+        def dispatch(self, x, ids, ws, expert_list=None):
+            return rx_n, recv_ids, recv_w, list_counts
+
+        def combine(self, out):
+            return out
+
+    moe_normal = V4FP4FusedMoENormal.__new__(V4FP4FusedMoENormal)
+    moe_normal.num_experts = num_local * 4
+    moe_normal.num_local_experts = num_local
+    moe_normal.top_k = 2
+    moe_normal.swiglu_limit = limit
+    moe_normal.scale_fmt = 'ue8m0'
+    moe_normal.hidden_dim = hidden_dim
+    moe_normal.ffn_dim = ffn_dim
+    moe_normal.out_dtype = torch.bfloat16
+    moe_normal.act_group_size = 128
+    moe_normal.humming_state = state
+    moe_normal.token_dispatcher = FakeDispatcherNormal()
+
+    out_normal = moe_normal.forward(
+        rx_n, recv_w, recv_ids, layer.gate_up.weight, layer.gate_up.scale, layer.down.weight, layer.down.scale,
+    )
+    ref_normal = _ref_moe(rx_n, recv_ids, recv_w, w1_d, w2_d, swiglu_limit=limit)
+    assert out_normal[3].abs().max().item() == 0.0
+    assert _cos_diff(out_normal, ref_normal) < 5e-3
 
     # Idempotent second update_weights().
     layer.update_weights()
@@ -871,9 +1000,342 @@ def test_humming_standalone_ep_contiguous_masked_and_lifecycle(monkeypatch):
     layer.to('cuda')
     assert state._locks is not None and state._locks.is_cuda
 
-    # RL reload restores canonical shape cleanly after humming layout transform.
+    # Partial single-expert reload on standalone Humming (which reshapes the whole tensor) must fail loudly.
+    half = ffn_dim
+    layer.gate_up.weight_loader(layer.gate_up.weight, w1_i8[0, :half], expert_id=0, shard_id='gate')
+    layer.gate_up.weight_loader(layer.gate_up.weight, w1_i8[0, half:], expert_id=0, shard_id='up')
+    layer.gate_up.scale_loader(layer.gate_up.scale, s1_e8[0, :half], expert_id=0, shard_id='gate')
+    layer.gate_up.scale_loader(layer.gate_up.scale, s1_e8[0, half:], expert_id=0, shard_id='up')
+    with pytest.raises(RuntimeError, match='reload all local experts'):
+        layer.update_weights()
+
+    # Full RL reload restores canonical shape cleanly after humming layout transform.
     _load_layer_weights(layer, w1_i8, s1_e8, w2_i8, s2_e8)
     assert tuple(layer.gate_up.weight.shape) == (num_local, 2 * ffn_dim, hidden_dim // 2)
     assert tuple(layer.gate_up.scale.shape) == (num_local, 2 * ffn_dim, hidden_dim // 32)
     layer.update_weights()
     assert state._repacked is True
+
+    # R04: sleep(1) -> CPU single-pair reload (gate_up only, down stays packed) -> wakeup to CUDA.
+    nw1_d, nw1_i8, ns1_e8 = _make_mxfp4(num_local, 2 * ffn_dim, hidden_dim, exp_min=-16, exp_max=-1, seed=53)
+    layer.to('cpu')
+    down_shape_before = tuple(layer.down.weight.shape)
+    for le in range(num_local):
+        layer.gate_up.weight_loader(layer.gate_up.weight, nw1_i8[le, :half].cpu(), expert_id=le, shard_id='gate')
+        layer.gate_up.weight_loader(layer.gate_up.weight, nw1_i8[le, half:].cpu(), expert_id=le, shard_id='up')
+        layer.gate_up.scale_loader(layer.gate_up.scale, ns1_e8[le, :half].cpu(), expert_id=le, shard_id='gate')
+        layer.gate_up.scale_loader(layer.gate_up.scale, ns1_e8[le, half:].cpu(), expert_id=le, shard_id='up')
+    layer.update_weights()
+    assert state._needs_repack is True
+    assert state._gate_up_repacked is False and layer.gate_up._repacked is False
+    assert state._down_repacked is True and layer.down._repacked is True
+    assert tuple(layer.down.weight.shape) == down_shape_before
+    layer.to('cuda')
+    assert state._repacked is True and state._needs_repack is False
+    out_c_after = state.forward_contiguous(
+        rx, counts, layer.gate_up.weight, layer.gate_up.scale, layer.down.weight, layer.down.scale,
+        swiglu_limit=limit, group_size=128,
+    )
+    ref_c_after = torch.empty((total, hidden_dim), dtype=torch.float32, device='cuda')
+    pos = 0
+    for e in range(num_local):
+        c = int(counts[e].item())
+        if c > 0:
+            gu = rx[pos:pos + c].float() @ nw1_d[e].T
+            g, u = gu.chunk(2, dim=-1)
+            ref_c_after[pos:pos + c] = (F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)) @ w2_d[e].T
+            pos += c
+    assert not torch.equal(out_c_after, out_c)
+    assert _cos_diff(out_c_after, ref_c_after) < 5e-3
+
+
+def test_humming_cpu_deferred_single_pair_reload_preserves_other_pair(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.moe.v4_fp4 import TritonFusedMoEV4FP4EPImpl
+    from lmdeploy.pytorch.nn.moe.v4_fp4 import FusedMoEV4FP4
+
+    num_local, hidden_dim, ffn_dim = 2, 128, 128
+    state = v41.HummingV41EPGemmState(num_local, hidden_dim, ffn_dim, act_group_size=128)
+    _patch_dist(monkeypatch, dp=2, ep=2, ep_rank=0, attn_tp=1, moe_tp=1)
+    impl = TritonFusedMoEV4FP4EPImpl.__new__(TritonFusedMoEV4FP4EPImpl)
+    impl._humming = state
+    impl.act_group_size = 128
+
+    monkeypatch.setattr(
+        'lmdeploy.pytorch.nn.moe.v4_fp4.get_backend',
+        lambda: SimpleNamespace(build_op=lambda spec, **kw: impl),
+    )
+    layer = FusedMoEV4FP4(hidden_dim, ffn_dim, num_local * 2, 2, device='cpu', enable_v41_mxfp4=True)
+
+    # Simulate already-transformed Humming weights on both gate_up and down, now offloaded to CPU.
+    packed_gu_w = torch.zeros((num_local, 32, 32), dtype=torch.int32)
+    packed_gu_s = torch.zeros((num_local, 32, 4), dtype=torch.int32)
+    packed_d_w = torch.full((num_local, 16, 32), 42, dtype=torch.int32)
+    packed_d_s = torch.full((num_local, 16, 4), 17, dtype=torch.int32)
+    state._gate_up_repacked = True
+    state._down_repacked = True
+    layer.gate_up.update(packed_gu_w, packed_gu_s, repacked=True)
+    layer.down.update(packed_d_w, packed_d_s, repacked=True)
+
+    # Reload ALL local experts of gate_up ONLY while on CPU (down remains packed).
+    w1 = torch.zeros((num_local, 2 * ffn_dim, hidden_dim // 2), dtype=torch.int8)
+    s1 = torch.full((num_local, 2 * ffn_dim, hidden_dim // 32), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    for le in range(num_local):
+        layer.gate_up.weight_loader(layer.gate_up.weight, w1[le, :ffn_dim], expert_id=le, shard_id='gate')
+        layer.gate_up.weight_loader(layer.gate_up.weight, w1[le, ffn_dim:], expert_id=le, shard_id='up')
+        layer.gate_up.scale_loader(layer.gate_up.scale, s1[le, :ffn_dim], expert_id=le, shard_id='gate')
+        layer.gate_up.scale_loader(layer.gate_up.scale, s1[le, ffn_dim:], expert_id=le, shard_id='up')
+
+    layer.update_weights()
+    assert state._needs_repack is True
+    assert impl._gate_up_repacked is False and layer.gate_up._repacked is False
+    assert impl._down_repacked is True and layer.down._repacked is True
+    assert tuple(layer.down.weight.shape) == (num_local, 16, 32)
+
+    # Simulate wakeup on CUDA: only gate_up is transformed; already-packed down must NOT be re-transformed.
+    transformed_pairs = []
+
+    def fake_transform_pair(w, s, rows, cols):
+        transformed_pairs.append((rows, cols))
+        return (
+            'cfg',
+            torch.zeros((num_local, 32, 32), dtype=torch.int32),
+            torch.zeros((num_local, 32, 4), dtype=torch.int32),
+            None,
+        )
+
+    def fake_cuda_update(gw, gs, dw, ds):
+        if not state._gate_up_repacked:
+            _, gw, gs, _ = fake_transform_pair(gw, gs, 2 * ffn_dim, hidden_dim)
+            state._gate_up_repacked = True
+        if not state._down_repacked:
+            _, dw, ds, _ = fake_transform_pair(dw, ds, hidden_dim, ffn_dim)
+            state._down_repacked = True
+        state._needs_repack = False
+        return gw, gs, dw, ds
+
+    monkeypatch.setattr(state, 'update_weights', fake_cuda_update)
+    assert layer.gate_up.weight.shape == (num_local, 2 * ffn_dim, hidden_dim // 2)
+    layer.update_weights()
+    assert transformed_pairs == [(2 * ffn_dim, hidden_dim)]
+    assert state._repacked is True and state._needs_repack is False
+    assert layer.gate_up._repacked is True and layer.down._repacked is True
+    assert torch.equal(layer.down.weight, packed_d_w)
+    assert torch.equal(layer.down.scale, packed_d_s)
+
+
+def test_cu13_nvrtc_cdll_preload_suppresses_warning(monkeypatch, tmp_path, caplog):
+    import ctypes
+    import importlib
+    import logging
+
+    lib_dir = tmp_path / 'lib'
+    inc_dir = tmp_path / 'include'
+    lib_dir.mkdir()
+    inc_dir.mkdir()
+    builtins_so = lib_dir / 'libnvrtc-builtins.so.13.0'
+    builtins_alt = lib_dir / 'libnvrtc-builtins.alt.so.13.0'
+    nvrtc_so = lib_dir / 'libnvrtc.so.13'
+    builtins_so.write_bytes(b'')
+    builtins_alt.write_bytes(b'')
+    nvrtc_so.write_bytes(b'')
+
+    fake_cu13 = SimpleNamespace(__path__=[str(tmp_path)])
+    loaded = []
+
+    def fake_cdll(path, mode=0):
+        loaded.append((path, mode))
+        return object()
+
+    orig_import = importlib.import_module
+    monkeypatch.setattr(
+        importlib,
+        'import_module',
+        lambda name, *a, **kw: fake_cu13 if name == 'nvidia.cu13' else orig_import(name, *a, **kw),
+    )
+    monkeypatch.setattr(v41, '_CU13_ENV_CONFIGURED', False)
+    monkeypatch.setattr(v41, '_PRELOADED_LIBS', [])
+    monkeypatch.setattr(v41, '_has_linker_libnvrtc', lambda: True)
+    monkeypatch.setattr(ctypes, 'CDLL', fake_cdll)
+    monkeypatch.delenv('LD_LIBRARY_PATH', raising=False)
+
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        v41._ensure_cu13_jit_env()
+
+    assert loaded == [(str(builtins_so), ctypes.RTLD_GLOBAL), (str(nvrtc_so), ctypes.RTLD_GLOBAL)]
+    assert not any('LD_LIBRARY_PATH' in rec.getMessage() for rec in caplog.records)
+
+    # When CDLL preload fails and LD_LIBRARY_PATH lacks lib_dir, emit the warning.
+    def fail_cdll(path, mode=0):
+        raise OSError('cannot open')
+
+    caplog.clear()
+    monkeypatch.setattr(v41, '_CU13_ENV_CONFIGURED', False)
+    monkeypatch.setattr(v41, '_PRELOADED_LIBS', [])
+    monkeypatch.setattr(ctypes, 'CDLL', fail_cdll)
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        v41._ensure_cu13_jit_env()
+    assert any('LD_LIBRARY_PATH' in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.skipif(not (_HAS_SM90 and _HAS_FLASHINFER), reason='Requires SM90 CUDA + FlashInfer MXFP4')
+def test_cu13_nvrtc_zero_config_subprocess():
+    import os
+    import subprocess
+    import sys
+
+    env = os.environ.copy()
+    env.pop('LD_LIBRARY_PATH', None)
+    code = (
+        'import torch\n'
+        'from lmdeploy.pytorch.backends.cuda.moe import v41_mxfp4 as v41\n'
+        'assert v41.is_flashinfer_mxfp4_available(), "flashinfer not available"\n'
+        'impl = v41.FlashInferV41MXFP4MoEImpl(\n'
+        '    mode="flashinfer_w4a16", top_k=1, num_experts=2, num_local_experts=2,\n'
+        '    hidden_dim=128, ffn_dim=128, expert_offset=0, swiglu_limit=10.0,\n'
+        ')\n'
+        'w1 = torch.zeros((2, 256, 64), dtype=torch.int8, device="cuda")\n'
+        's1 = torch.full((2, 256, 4), 127, dtype=torch.uint8, device="cuda").view(torch.float8_e8m0fnu)\n'
+        'w2 = torch.zeros((2, 128, 64), dtype=torch.int8, device="cuda")\n'
+        's2 = torch.full((2, 128, 4), 127, dtype=torch.uint8, device="cuda").view(torch.float8_e8m0fnu)\n'
+        'gw, gs, dw, ds = impl.update_weights(w1, s1, w2, s2)\n'
+        'x = torch.zeros((2, 128), dtype=torch.bfloat16, device="cuda")\n'
+        'ids = torch.zeros((2, 1), dtype=torch.int32, device="cuda")\n'
+        'ws = torch.ones((2, 1), dtype=torch.float32, device="cuda")\n'
+        'out = impl.forward(x, ws, ids, gw, gs, dw, ds)\n'
+        'assert out.shape == (2, 128) and torch.isfinite(out).all()\n'
+        'print("ZERO_CONFIG_NVRTC_OK")\n'
+    )
+    proc = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f'stdout={proc.stdout}\nstderr={proc.stderr}'
+    assert 'ZERO_CONFIG_NVRTC_OK' in proc.stdout
+    assert 'not in LD_LIBRARY_PATH' not in proc.stderr
+
+
+@pytest.mark.skipif(not (_HAS_SM90 and _HAS_FLASHINFER), reason='Requires SM90 CUDA + FlashInfer MXFP4')
+@pytest.mark.parametrize('mode', ['flashinfer_humming', 'flashinfer_w4a16'])
+@pytest.mark.parametrize('ep_mode', [False, True])
+@torch.inference_mode()
+def test_flashinfer_partial_expert_reload_and_incomplete_guards(mode, ep_mode, monkeypatch):
+    from lmdeploy.pytorch.nn.moe.v4_fp4 import FusedMoEV4FP4
+
+    monkeypatch.setattr(envs, 'v41_moe_backend', mode)
+    if ep_mode:
+        ep_size, ep_rank, num_experts, num_local = 4, 1, 16, 4
+        _patch_dist(monkeypatch, dp=1, ep=ep_size, ep_rank=ep_rank, attn_tp=ep_size, moe_tp=1)
+    else:
+        ep_size, ep_rank, num_experts, num_local = 1, 0, 4, 4
+        _patch_dist(monkeypatch, dp=1, ep=1, ep_rank=0, attn_tp=1, moe_tp=1)
+
+    hidden_dim, ffn_dim, top_k = 256, 256, 2
+    layer = FusedMoEV4FP4(
+        hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit=10.0, device='cuda', enable_v41_mxfp4=True,
+    )
+    assert isinstance(layer.impl, v41.FlashInferV41MXFP4MoEImpl)
+
+    w1_d, w1_i8, s1_e8 = _make_mxfp4(num_local, 2 * ffn_dim, hidden_dim, seed=61)
+    w2_d, w2_i8, s2_e8 = _make_mxfp4(num_local, hidden_dim, ffn_dim, seed=62)
+    _load_layer_weights(layer, w1_i8, s1_e8, w2_i8, s2_e8)
+    layer.update_weights()
+
+    offset = layer.expert_offset
+    torch.manual_seed(63)
+    x = torch.randn(10, hidden_dim, dtype=torch.bfloat16, device='cuda') * 0.5
+    ids = torch.tensor(
+        [[offset + (t % num_local), offset + ((t + 1) % num_local)] for t in range(10)],
+        dtype=torch.long,
+        device='cuda',
+    )
+    ws = torch.full((10, top_k), 0.5, dtype=torch.float32, device='cuda')
+    tol = 5e-3 if mode == 'flashinfer_humming' else 5e-5
+
+    out0 = layer(x, ws, ids)
+    ref0 = _ref_moe(x, ids, ws, w1_d, w2_d, swiglu_limit=10.0, expert_offset=offset)
+    assert _cos_diff(out0, ref0) < tol
+
+    # Snapshot repacked weights/scales before single-expert gate_up reload.
+    gu_w_snap = layer.gate_up.weight.detach().clone()
+    gu_s_snap = layer.gate_up.scale.detach().view(torch.uint8).clone()
+    d_w_snap = layer.down.weight.detach().clone()
+    d_s_snap = layer.down.scale.detach().view(torch.uint8).clone()
+
+    # Reload ONLY local expert 1 in gate_up (complete: gate+up weights & scales).
+    nw1_d, nw1_i8, ns1_e8 = _make_mxfp4(1, 2 * ffn_dim, hidden_dim, seed=64)
+    half = ffn_dim
+    ge1 = offset + 1
+    layer.gate_up.weight_loader(layer.gate_up.weight, nw1_i8[0, :half], expert_id=ge1, shard_id='gate')
+    layer.gate_up.weight_loader(layer.gate_up.weight, nw1_i8[0, half:], expert_id=ge1, shard_id='up')
+    layer.gate_up.scale_loader(layer.gate_up.scale, ns1_e8[0, :half], expert_id=ge1, shard_id='gate')
+    layer.gate_up.scale_loader(layer.gate_up.scale, ns1_e8[0, half:], expert_id=ge1, shard_id='up')
+
+    # Calling forward() before update_weights() must raise loudly.
+    with pytest.raises(RuntimeError, match='update_weights'):
+        layer(x, ws, ids)
+
+    layer.update_weights()
+    for untouched in (0, 2, 3):
+        assert torch.equal(layer.gate_up.weight[untouched], gu_w_snap[untouched])
+        assert torch.equal(layer.gate_up.scale.view(torch.uint8)[untouched], gu_s_snap[untouched])
+    assert torch.equal(layer.down.weight, d_w_snap)
+    assert torch.equal(layer.down.scale.view(torch.uint8), d_s_snap)
+
+    w1_d_updated = w1_d.clone()
+    w1_d_updated[1] = nw1_d[0]
+    out1 = layer(x, ws, ids)
+    ref1 = _ref_moe(x, ids, ws, w1_d_updated, w2_d, swiglu_limit=10.0, expert_offset=offset)
+    assert not torch.equal(out1, out0)
+    assert _cos_diff(out1, ref1) < tol
+
+    # Reload ONLY local expert 2 in down (complete: weight & scale).
+    d_w_snap2 = layer.down.weight.detach().clone()
+    d_s_snap2 = layer.down.scale.detach().view(torch.uint8).clone()
+    nw2_d, nw2_i8, ns2_e8 = _make_mxfp4(1, hidden_dim, ffn_dim, seed=65)
+    ge2 = offset + 2
+    layer.down.weight_loader(layer.down.weight, nw2_i8[0], expert_id=ge2, shard_id='down')
+    layer.down.scale_loader(layer.down.scale, ns2_e8[0], expert_id=ge2, shard_id='down')
+    with pytest.raises(RuntimeError, match='update_weights'):
+        layer(x, ws, ids)
+    layer.update_weights()
+    for untouched in (0, 1, 3):
+        assert torch.equal(layer.down.weight[untouched], d_w_snap2[untouched])
+        assert torch.equal(layer.down.scale.view(torch.uint8)[untouched], d_s_snap2[untouched])
+
+    w2_d_updated = w2_d.clone()
+    w2_d_updated[2] = nw2_d[0]
+    out2 = layer(x, ws, ids)
+    ref2 = _ref_moe(x, ids, ws, w1_d_updated, w2_d_updated, swiglu_limit=10.0, expert_offset=offset)
+    assert not torch.equal(out2, out1)
+    assert _cos_diff(out2, ref2) < tol
+
+    # Incomplete reload guards:
+    # 1) gate_up weight-only (missing scale).
+    layer.gate_up.weight_loader(layer.gate_up.weight, nw1_i8[0, :half], expert_id=ge1, shard_id='gate')
+    layer.gate_up.weight_loader(layer.gate_up.weight, nw1_i8[0, half:], expert_id=ge1, shard_id='up')
+    with pytest.raises(RuntimeError, match='Incomplete'):
+        layer.update_weights()
+    layer.gate_up.clear_dirty()
+
+    # 2) gate_up scale-only (missing weight).
+    layer.gate_up.scale_loader(layer.gate_up.scale, ns1_e8[0, :half], expert_id=ge1, shard_id='gate')
+    layer.gate_up.scale_loader(layer.gate_up.scale, ns1_e8[0, half:], expert_id=ge1, shard_id='up')
+    with pytest.raises(RuntimeError, match='Incomplete'):
+        layer.update_weights()
+    layer.gate_up.clear_dirty()
+
+    # 3) gate_up gate-only (missing up).
+    layer.gate_up.weight_loader(layer.gate_up.weight, nw1_i8[0, :half], expert_id=ge1, shard_id='gate')
+    layer.gate_up.scale_loader(layer.gate_up.scale, ns1_e8[0, :half], expert_id=ge1, shard_id='gate')
+    with pytest.raises(RuntimeError, match='Incomplete'):
+        layer.update_weights()
+    layer.gate_up.clear_dirty()
+
+    # 4) down weight-only (missing scale).
+    layer.down.weight_loader(layer.down.weight, nw2_i8[0], expert_id=ge2, shard_id='down')
+    with pytest.raises(RuntimeError, match='Incomplete'):
+        layer.update_weights()
+    layer.down.clear_dirty()
+
+    # 5) down scale-only (missing weight).
+    layer.down.scale_loader(layer.down.scale, ns2_e8[0], expert_id=ge2, shard_id='down')
+    with pytest.raises(RuntimeError, match='Incomplete'):
+        layer.update_weights()
+    layer.down.clear_dirty()

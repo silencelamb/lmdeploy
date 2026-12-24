@@ -9,8 +9,6 @@ from packaging import version
 import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.envs import blocked_fp8_gemm_backend
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8, deep_gemm_fp8, quant_fp8, quant_fp8_tma
-from lmdeploy.pytorch.kernels.cuda.blocked_gemv_fp8 import DEFAULT_MAX_M as _FP8_B32_GEMV_MAX_M
-from lmdeploy.pytorch.kernels.cuda.blocked_gemv_fp8 import try_fp8_b32_gemv, warmup_fp8_b32_gemv
 from lmdeploy.utils import get_logger
 
 from ..blockedf8_modules import LinearBlockedF8BuildSpec, LinearBlockedF8Impl
@@ -106,10 +104,19 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
                  out_features: int,
                  block_size: int,
                  out_dtype: torch.dtype = torch.bfloat16,
-                 fp8_dtype: torch.dtype = torch.float8_e4m3fn):
+                 fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+                 enable_deterministic: bool = False):
         super().__init__(in_features, out_features, block_size, out_dtype, fp8_dtype)
+        self.enable_deterministic = bool(enable_deterministic)
         self._bf16_weight: torch.Tensor | None = None
         self._needs_refresh: bool = False
+        self._gemv_mod = None
+
+    def _get_gemv_module(self):
+        if self._gemv_mod is None:
+            from lmdeploy.pytorch.kernels.cuda import blocked_gemv_fp8
+            self._gemv_mod = blocked_gemv_fp8
+        return self._gemv_mod
 
     def _dequantize(self, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
         out_features, in_features = weight.shape
@@ -136,9 +143,10 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
         else:
             self._bf16_weight = self._dequantize(weight, scale)
             self._needs_refresh = False
-            if (weight.is_cuda and self.block_size == 32 and self.out_dtype in (None, torch.bfloat16)
+            if (not self.enable_deterministic and weight.is_cuda and self.block_size == 32
+                    and self.out_dtype in (None, torch.bfloat16)
                     and weight.dtype == torch.float8_e4m3fn and scale.dtype == torch.float32):
-                warmup_fp8_b32_gemv(weight.device)
+                self._get_gemv_module().warmup_fp8_b32_gemv(weight.device)
         return weight, scale, bias
 
     def release_weights(self):
@@ -148,11 +156,12 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
         self._bf16_weight = None
 
     def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
-        if (x.size(0) <= _FP8_B32_GEMV_MAX_M and self.block_size == 32
-                and self.out_dtype in (None, torch.bfloat16)):
-            gemv_out = try_fp8_b32_gemv(x, weight, scale)
-            if gemv_out is not None:
-                return gemv_out
+        if not self.enable_deterministic and self.block_size == 32 and self.out_dtype in (None, torch.bfloat16):
+            gemv_mod = self._get_gemv_module()
+            if x.size(0) <= gemv_mod.DEFAULT_MAX_M:
+                gemv_out = gemv_mod.try_fp8_b32_gemv(x, weight, scale)
+                if gemv_out is not None:
+                    return gemv_out
         bf16_weight = self._bf16_weight
         if bf16_weight is None or bf16_weight.device != weight.device or bf16_weight.shape != weight.shape:
             bf16_weight = self._dequantize(weight, scale)
@@ -478,8 +487,7 @@ def _build_linear_blocked_f8(
                     impl_cls = HopperSmallMLinearBlockedF8Impl
         elif _supports_gluon(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = GluonLinearBlockedF8Impl
-        elif (not enable_deterministic
-              and _supports_block32_bf16_dequant(spec.block_size, spec.output_dtype, spec.fp8_dtype)):
+        elif _supports_block32_bf16_dequant(spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = Block32BF16DequantLinearBlockedF8Impl
         else:
             impl_cls = TritonLinearBlockedF8Impl
@@ -503,6 +511,16 @@ def _build_linear_blocked_f8(
         impl_cls = TritonLinearBlockedF8Impl
 
     logger.debug(f'Build LinearBlockedF8 with {impl_cls.__name__}.')
-    impl = impl_cls(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype)
+    if impl_cls is Block32BF16DequantLinearBlockedF8Impl:
+        impl = impl_cls(
+            spec.in_features,
+            spec.out_features,
+            spec.block_size,
+            spec.output_dtype,
+            spec.fp8_dtype,
+            enable_deterministic=enable_deterministic,
+        )
+    else:
+        impl = impl_cls(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype)
     impl.set_scale_fmt(spec.scale_fmt)
     return impl

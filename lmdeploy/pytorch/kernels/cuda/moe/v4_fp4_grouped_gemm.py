@@ -134,7 +134,7 @@ def fused_moe_v4_fp4_ep_normal(
     recv_x: torch.Tensor,
     recv_topk_idx: torch.Tensor,
     recv_topk_weights: torch.Tensor,
-    recv_tokens_per_expert: torch.Tensor,
+    recv_tokens_per_expert: torch.Tensor | list[int] | None,
     w1: torch.Tensor,
     w1_scale: torch.Tensor,
     w2: torch.Tensor,
@@ -144,22 +144,17 @@ def fused_moe_v4_fp4_ep_normal(
     swiglu_limit: float = 0.0,
     group_size: int = 128,
     out_dtype: torch.dtype = torch.bfloat16,
+    m_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Prefill EP: contiguous GEMM x2 on dispatcher-permuted tokens.
-
-    The caller (DeepEPTokenDispatcher) has already all-to-all dispatched
-    and permuted tokens by expert. The returned ``recv_x`` is sorted
-    expert-contiguously, so we can directly quantize + GEMM without
-    ep_scatter/ep_gather.  The caller's combine() will handle unpermute
-    + weight multiply + all-to-all combine.
+    """Prefill EP: contiguous GEMM x2 on expert-contiguous tokens.
 
     Args:
-        recv_x: [recv_tokens, K] BF16, already permuted by expert.
-        recv_topk_idx: [recv_tokens, top_k] global expert IDs (unused here,
-            permute was done by dispatcher).
-        recv_topk_weights: [recv_tokens, top_k] float32 (unused here).
-        recv_tokens_per_expert: [num_local_experts] int64, token count per
-            local expert after permute.
+        recv_x: [M, K] BF16 expert-contiguous tokens (either from ``ep_scatter``
+            with ``m_indices`` or pre-permuted rows matching ``recv_tokens_per_expert``).
+        recv_topk_idx: [recv_tokens, top_k] expert IDs (kept for API compatibility).
+        recv_topk_weights: [recv_tokens, top_k] float32 (kept for API compatibility).
+        recv_tokens_per_expert: [num_local_experts] token count per local expert
+            (Tensor or list[int]), used when ``m_indices`` is not provided.
         w1/w1_scale: FP4 gate_up weights [num_local_experts, ...].
         w2/w2_scale: FP4 down weights [num_local_experts, ...].
         num_local_experts: Number of experts on this rank.
@@ -167,17 +162,24 @@ def fused_moe_v4_fp4_ep_normal(
         swiglu_limit: Clamp value for V4 SwiGLU.
         group_size: Quantization group size.
         out_dtype: Output dtype.
+        m_indices: Optional [M] int32 expert id per row (e.g. from ``ep_scatter``).
     """
+    del recv_topk_idx, recv_topk_weights, expert_offset
     M, K = recv_x.size()
     if M <= 0:
         return recv_x.new_empty(0, w2.size(1), dtype=out_dtype)
 
     N = w1.size(1)
 
-    # Build grouped_layout from recv_tokens_per_expert.
-    # Tokens are already contiguous per expert after dispatcher permute.
-    expert_ids = torch.arange(num_local_experts, device=recv_x.device, dtype=torch.int32)
-    m_indices = torch.repeat_interleave(expert_ids, recv_tokens_per_expert.to(torch.int64), output_size=M)
+    if m_indices is None:
+        if recv_tokens_per_expert is None:
+            return recv_x.new_empty(0, w2.size(1), dtype=out_dtype)
+        if isinstance(recv_tokens_per_expert, torch.Tensor):
+            counts = recv_tokens_per_expert.to(device=recv_x.device, dtype=torch.int64)
+        else:
+            counts = torch.tensor(recv_tokens_per_expert, device=recv_x.device, dtype=torch.int64)
+        expert_ids = torch.arange(num_local_experts, device=recv_x.device, dtype=torch.int32)
+        m_indices = torch.repeat_interleave(expert_ids, counts, output_size=M)
 
     # --- Quantize BF16 tokens to FP8 ---
     input_quant, input_scale = quant_fp8(recv_x, group_size, dtype=torch.float8_e4m3fn, scale_fmt='ue8m0')

@@ -238,13 +238,13 @@ class DeepGemmFusedMoEV4TPImpl(FusedMoEV4FP4Impl):
 
 
 class V4FP4FusedMoENormal:
-    """Prefill EP MoE: dispatch -> scatter -> FP4 GEMM -> gather -> combine."""
+    """Prefill EP MoE: dispatch -> ep_scatter -> FP4 GEMM -> ep_gather -> combine."""
 
     def __init__(self, ep_size, ep_group, num_experts, num_local_experts,
                  hidden_dim, ffn_dim, top_k, swiglu_limit, scale_fmt, out_dtype,
                  num_max_dispatch_tokens_per_rank=128, act_group_size=128,
                  humming_state=None):
-        from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcher
+        from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcherNormal
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
         self.top_k = top_k
@@ -255,44 +255,108 @@ class V4FP4FusedMoENormal:
         self.out_dtype = out_dtype
         self.act_group_size = act_group_size
         self.humming_state = humming_state
-        self.token_dispatcher = DeepEPTokenDispatcher(
+        self.token_dispatcher = DeepEPTokenDispatcherNormal(
             group=ep_group,
             num_experts=num_experts,
             num_local_experts=num_local_experts,
             hidden_size=hidden_dim,
             params_dtype=out_dtype,
             num_max_dispatch_tokens_per_rank=num_max_dispatch_tokens_per_rank,
+            expert_alignment=128,
         )
 
     def forward(self, hidden_states, topk_weights, topk_ids,
                 gate_up_weight, gate_up_scale, down_weight, down_scale,
                 expert_list=None):
+        from lmdeploy.pytorch.kernels.cuda.moe.ep import ep_gather, ep_scatter
+
         topk_weights = topk_weights.to(torch.float32)
         recv_x, recv_topk_idx, recv_topk_weights, recv_tokens_per_expert = \
             self.token_dispatcher.dispatch(hidden_states, topk_ids, topk_weights, expert_list)
 
+        if recv_tokens_per_expert is None:
+            gather_out = recv_x.new_zeros((recv_x.size(0), self.hidden_dim), dtype=self.out_dtype)
+            return self.token_dispatcher.combine(gather_out)
+
+        if isinstance(recv_tokens_per_expert, torch.Tensor):
+            counts_list = [int(c) for c in recv_tokens_per_expert.tolist()]
+        else:
+            counts_list = [int(c) for c in recv_tokens_per_expert]
+
+        all_tokens = sum(counts_list)
+        if all_tokens <= 0 or recv_x.size(0) == 0:
+            gather_out = recv_x.new_zeros((recv_x.size(0), self.hidden_dim), dtype=self.out_dtype)
+            return self.token_dispatcher.combine(gather_out)
+
+        aligned_counts = [((c + 127) // 128) * 128 for c in counts_list]
+        padded_tokens = sum(aligned_counts)
+        device = recv_x.device
+        num_recv_tokens_per_expert_gpu = torch.tensor(
+            aligned_counts,
+            dtype=torch.int32,
+            pin_memory=device.type == 'cuda',
+            device='cpu',
+        ).to(device, non_blocking=device.type == 'cuda')
+
+        expert_start_loc = torch.empty_like(num_recv_tokens_per_expert_gpu)
+        expanded_x = recv_x.new_zeros((padded_tokens, recv_x.size(1)))
+        m_indices = torch.empty((padded_tokens,), dtype=torch.int32, device=device)
+        output_index = torch.empty_like(recv_topk_idx)
+        ep_scatter(
+            recv_x,
+            recv_topk_idx,
+            num_recv_tokens_per_expert_gpu,
+            expert_start_loc,
+            expanded_x,
+            m_indices,
+            output_index,
+        )
+
         if self.humming_state is not None:
-            out = self.humming_state.forward_contiguous(
-                recv_x, recv_tokens_per_expert,
-                gate_up_weight, gate_up_scale, down_weight, down_scale,
+            down_output = self.humming_state.forward_contiguous(
+                expanded_x,
+                num_recv_tokens_per_expert_gpu,
+                gate_up_weight,
+                gate_up_scale,
+                down_weight,
+                down_scale,
                 swiglu_limit=self.swiglu_limit,
                 group_size=self.act_group_size,
                 out_dtype=self.out_dtype,
             )
         else:
             expert_offset = expert_list[0] if expert_list else 0
-            out = fused_moe_v4_fp4_ep_normal(
-                recv_x, recv_topk_idx, recv_topk_weights, recv_tokens_per_expert,
-                gate_up_weight, gate_up_scale, down_weight, down_scale,
+            down_output = fused_moe_v4_fp4_ep_normal(
+                expanded_x,
+                recv_topk_idx,
+                recv_topk_weights,
+                num_recv_tokens_per_expert_gpu,
+                gate_up_weight,
+                gate_up_scale,
+                down_weight,
+                down_scale,
                 num_local_experts=self.num_local_experts,
                 expert_offset=expert_offset,
                 swiglu_limit=self.swiglu_limit,
                 group_size=self.act_group_size,
                 out_dtype=self.out_dtype,
+                m_indices=m_indices,
             )
 
-        out = self.token_dispatcher.combine(out)
-        return out
+        gather_out = recv_x.new_empty((recv_x.size(0), self.hidden_dim), dtype=self.out_dtype)
+        if self.hidden_dim % 1024 == 0:
+            ep_gather(down_output, recv_topk_idx, recv_topk_weights, output_index, gather_out)
+        else:
+            gather_out.zero_()
+            tok_ids, slot_ids = (recv_topk_idx >= 0).nonzero(as_tuple=True)
+            if tok_ids.numel() > 0:
+                src_rows = output_index[tok_ids, slot_ids].to(torch.long)
+                w = recv_topk_weights[tok_ids, slot_ids].to(torch.float32).unsqueeze(-1)
+                acc = torch.zeros((recv_x.size(0), self.hidden_dim), dtype=torch.float32, device=device)
+                acc.index_add_(0, tok_ids, down_output[src_rows].float() * w)
+                gather_out.copy_(acc.to(self.out_dtype))
+
+        return self.token_dispatcher.combine(gather_out)
 
 
 class V4FP4FusedMoELowLatency:
@@ -365,7 +429,7 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
     def __init__(self, ep_size, ep_group, top_k, num_experts, num_local_experts,
                  hidden_dim, ffn_dim, swiglu_limit=0.0, scale_fmt='ue8m0',
                  num_max_dispatch_tokens_per_rank=128, act_group_size=128,
-                 humming_state=None):
+                 humming_state=None, device: torch.device | str | None = None):
         self.ep_size = ep_size
         self.ep_group = ep_group
         self.top_k = top_k
@@ -379,6 +443,7 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
         self._moe_normal = None
         self._moe_low_latency = None
         self._humming = humming_state
+        self.device = torch.device(device) if device is not None else None
         self.set_act_group_size(act_group_size)
 
         try:
@@ -393,8 +458,17 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
         if hasattr(DeepEPBuffer, 'set_explicitly_destroy'):
             DeepEPBuffer.set_explicitly_destroy()
 
-        # Pre-allocate buffer.
-        self.fusedmoe_build(True)
+        # Pre-allocate buffer only when targeting CUDA (safe for CPU/meta init on GPU hosts).
+        if torch.cuda.is_available() and (self.device is None or self.device.type == 'cuda'):
+            self.fusedmoe_build(True)
+
+    @property
+    def _gate_up_repacked(self) -> bool:
+        return self._humming._gate_up_repacked if self._humming is not None else False
+
+    @property
+    def _down_repacked(self) -> bool:
+        return self._humming._down_repacked if self._humming is not None else False
 
     @property
     def _repacked(self) -> bool:
@@ -444,10 +518,31 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
         if self._moe_low_latency is not None:
             self._moe_low_latency.act_group_size = act_group_size
 
+    @staticmethod
+    def _is_dispatcher_alive(moe, *, low_latency_mode: bool) -> bool:
+        if moe is None:
+            return False
+        dispatcher = getattr(moe, 'token_dispatcher', None)
+        if dispatcher is None:
+            return True
+        get_buf = getattr(dispatcher, 'get_buffer', None)
+        buf = get_buf() if callable(get_buf) else getattr(
+            dispatcher,
+            'buffer_low_latency' if low_latency_mode else 'buffer_normal',
+            None,
+        )
+        if buf is None:
+            return False
+        from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPBuffer
+        live_buf = DeepEPBuffer._buffer_common
+        if live_buf is None:
+            live_buf = DeepEPBuffer._buffer_low_latency if low_latency_mode else DeepEPBuffer._buffer_normal
+        return live_buf is not None and buf is live_buf
+
     def fusedmoe_build(self, low_latency_mode=False):
         extra = {'humming_state': self._humming} if self._humming is not None else {}
         if low_latency_mode:
-            if self._moe_low_latency is None:
+            if not self._is_dispatcher_alive(self._moe_low_latency, low_latency_mode=True):
                 self._moe_low_latency = V4FP4FusedMoELowLatency(
                     ep_size=self.ep_size, ep_group=self.ep_group,
                     num_experts=self.num_experts, num_local_experts=self.num_local_experts,
@@ -459,7 +554,7 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
                     act_group_size=self.act_group_size,
                     **extra)
             return self._moe_low_latency
-        if self._moe_normal is None:
+        if not self._is_dispatcher_alive(self._moe_normal, low_latency_mode=False):
             self._moe_normal = V4FP4FusedMoENormal(
                 ep_size=self.ep_size, ep_group=self.ep_group,
                 num_experts=self.num_experts, num_local_experts=self.num_local_experts,
@@ -498,44 +593,53 @@ def _build_fused_moe_v4_fp4(
     enable_deterministic: bool | None = None,
 ) -> FusedMoEV4FP4Impl:
     """Build the CUDA V4 FP4 MoE selected by the current backend policy."""
-    from .v41_mxfp4 import FlashInferV41MXFP4MoEImpl, HummingV41EPGemmState, resolve_v41_moe_backend
+    from lmdeploy.pytorch.nn.moe.v4_fp4 import get_v4_fp4_build_device
 
-    if enable_deterministic is None:
-        enable_deterministic = bool(getattr(get_build_model_context(), 'enable_deterministic', False))
+    target_device = get_v4_fp4_build_device()
+    cuda_device = target_device if (target_device is not None and target_device.type == 'cuda') else None
 
-    dist_ctx = get_dist_manager().current_context()
-    dist_config = getattr(dist_ctx, 'dist_config', None)
-    dp_size = int(getattr(dist_config, 'dp', 1) or 1)
-    attn_tp = int(getattr(dist_config, 'attn_tp', None) or 0)
-    moe_tp = int(getattr(dist_config, 'moe_tp', 1) or 1)
+    if spec.enable_v41_mxfp4:
+        from .v41_mxfp4 import FlashInferV41MXFP4MoEImpl, HummingV41EPGemmState, resolve_v41_moe_backend
 
-    selected = resolve_v41_moe_backend(
-        envs.v41_moe_backend,
-        ep_size=spec.ep_size,
-        dp_size=dp_size,
-        attn_tp=attn_tp,
-        moe_tp=moe_tp,
-        hidden_dim=spec.hidden_dim,
-        ffn_dim=spec.ffn_dim,
-        enable_deterministic=bool(enable_deterministic),
-    )
+        if enable_deterministic is None:
+            enable_deterministic = bool(getattr(get_build_model_context(), 'enable_deterministic', False))
 
-    if selected in ('flashinfer_humming', 'flashinfer_w4a16'):
-        num_local_experts = spec.num_experts // spec.ep_size if spec.ep_size > 1 else spec.num_experts
-        ep_rank = (spec.expert_offset // num_local_experts) if spec.ep_size > 1 else 0
-        return FlashInferV41MXFP4MoEImpl(
-            mode=selected,
-            top_k=spec.top_k,
-            num_experts=spec.num_experts,
-            num_local_experts=num_local_experts,
+        dist_ctx = get_dist_manager().current_context()
+        dist_config = getattr(dist_ctx, 'dist_config', None)
+        dp_size = int(getattr(dist_config, 'dp', 1) or 1)
+        attn_tp = int(getattr(dist_config, 'attn_tp', None) or 0)
+        moe_tp = int(getattr(dist_config, 'moe_tp', 1) or 1)
+
+        selected = resolve_v41_moe_backend(
+            envs.v41_moe_backend,
+            ep_size=spec.ep_size,
+            dp_size=dp_size,
+            attn_tp=attn_tp,
+            moe_tp=moe_tp,
             hidden_dim=spec.hidden_dim,
             ffn_dim=spec.ffn_dim,
-            expert_offset=spec.expert_offset,
-            ep_size=spec.ep_size,
-            ep_rank=ep_rank,
-            swiglu_limit=spec.swiglu_limit,
-            scale_fmt=spec.scale_fmt,
+            enable_deterministic=bool(enable_deterministic),
+            device=cuda_device,
         )
+
+        if selected in ('flashinfer_humming', 'flashinfer_w4a16'):
+            num_local_experts = spec.num_experts // spec.ep_size if spec.ep_size > 1 else spec.num_experts
+            ep_rank = (spec.expert_offset // num_local_experts) if spec.ep_size > 1 else 0
+            return FlashInferV41MXFP4MoEImpl(
+                mode=selected,
+                top_k=spec.top_k,
+                num_experts=spec.num_experts,
+                num_local_experts=num_local_experts,
+                hidden_dim=spec.hidden_dim,
+                ffn_dim=spec.ffn_dim,
+                expert_offset=spec.expert_offset,
+                ep_size=spec.ep_size,
+                ep_rank=ep_rank,
+                swiglu_limit=spec.swiglu_limit,
+                scale_fmt=spec.scale_fmt,
+            )
+    else:
+        selected = 'triton'
 
     if spec.ep_size > 1:
         num_local_experts = spec.num_experts // spec.ep_size
@@ -556,6 +660,7 @@ def _build_fused_moe_v4_fp4(
             scale_fmt=spec.scale_fmt,
             num_max_dispatch_tokens_per_rank=spec.num_max_dispatch_tokens_per_rank,
             humming_state=humming_state,
+            device=target_device,
         )
     return TritonFusedMoEV4FP4TPImpl(
         top_k=spec.top_k,

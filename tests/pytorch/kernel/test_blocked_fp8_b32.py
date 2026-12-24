@@ -210,8 +210,34 @@ def test_block32_backend_selection(monkeypatch):
     monkeypatch.setattr(mod, '_is_sm90', lambda: True)
     monkeypatch.setattr(mod, 'blocked_fp8_gemm_backend', 'auto')
 
-    assert isinstance(mod._build_linear_blocked_f8(spec32), mod.Block32BF16DequantLinearBlockedF8Impl)
-    assert isinstance(mod._build_linear_blocked_f8(spec32, enable_deterministic=True), mod.TritonLinearBlockedF8Impl)
+    impl_auto = mod._build_linear_blocked_f8(spec32)
+    assert isinstance(impl_auto, mod.Block32BF16DequantLinearBlockedF8Impl)
+    assert impl_auto.enable_deterministic is False
+
+    impl_det = mod._build_linear_blocked_f8(spec32, enable_deterministic=True)
+    assert isinstance(impl_det, mod.Block32BF16DequantLinearBlockedF8Impl)
+    assert impl_det.enable_deterministic is True
+
+    # Deterministic Block-32 must skip the M<=4 CUDA GEMV fast path (uniform BF16 GEMM across all M).
+    class FailGemvMod:
+        DEFAULT_MAX_M = 4
+
+        @staticmethod
+        def warmup_fp8_b32_gemv(*a, **kw):
+            raise AssertionError('warmup_fp8_b32_gemv must not run under enable_deterministic=True')
+
+        @staticmethod
+        def try_fp8_b32_gemv(*a, **kw):
+            raise AssertionError('try_fp8_b32_gemv must not run under enable_deterministic=True')
+
+    impl_det._gemv_mod = FailGemvMod()
+    w_d, w_q, _, w_sf32 = _make_block_fp8_weight(64, 64, 32, device='cpu', seed=9)
+    impl_det.update_weights(w_q, w_sf32)
+    x_m1 = torch.randn(1, 64, dtype=torch.bfloat16)
+    x_m8 = torch.randn(8, 64, dtype=torch.bfloat16)
+    y_m1 = impl_det._gemm(x_m1, w_q, w_sf32)
+    y_m8 = impl_det._gemm(x_m8, w_q, w_sf32)
+    assert y_m1.shape == (1, 64) and y_m8.shape == (8, 64)
 
     monkeypatch.setattr(mod, 'blocked_fp8_gemm_backend', 'triton')
     assert isinstance(mod._build_linear_blocked_f8(spec32), mod.TritonLinearBlockedF8Impl)
@@ -542,14 +568,14 @@ def test_fp8_b32_gemv_dispatch_merged_bias_nd_and_fallbacks(monkeypatch, caplog)
             w_cat = torch.cat(w_parts, dim=0)
 
             calls = []
-            orig_try = mod.try_fp8_b32_gemv
+            orig_try = gemv_mod.try_fp8_b32_gemv
 
             def spy(x, w, s, *args, _orig=orig_try, _calls=calls, **kwargs):
                 res = _orig(x, w, s, *args, **kwargs)
                 _calls.append((x.size(0), res is not None))
                 return res
 
-            monkeypatch.setattr(mod, 'try_fp8_b32_gemv', spy)
+            monkeypatch.setattr(gemv_mod, 'try_fp8_b32_gemv', spy)
             for m in (1, 2, 4, 8):
                 x = torch.randn(m, k, dtype=torch.bfloat16, device='cuda')
                 out = merged(x)
@@ -729,6 +755,8 @@ with open(out_file, 'w') as f:
     cache_dir.mkdir()
     barrier_dir.mkdir()
     env = os.environ.copy()
+    env.pop('TORCH_EXTENSIONS_DIR', None)
+    env.pop('XDG_CACHE_HOME', None)
     env['TMPDIR'] = str(cache_dir)
     env['LMDEPLOY_V41_FP8_B32_GEMV'] = '1'
 
@@ -754,8 +782,105 @@ with open(out_file, 'w') as f:
     assert sum(r['builds'] for r in res) == 1, f'Expected exactly 1 load_inline compile, got {res}'
     assert res[0]['sum'] == res[1]['sum']
 
+    # Verify per-user private cache permissions (0o700 dir, owned by current uid).
+    uid = os.getuid()
+    user_root = cache_dir / f'lmdeploy_{uid}'
+    assert user_root.is_dir()
+    assert (user_root.stat().st_mode & 0o777) == 0o700
+    build_dirs = list(user_root.glob('lmdeploy_fp8_b32_gemv_sm*'))
+    assert len(build_dirs) == 1
+    assert (build_dirs[0].stat().st_mode & 0o777) == 0o700
+
+
+def test_fp8_b32_gemv_cache_root_and_security_checks(monkeypatch, tmp_path):
+    import tempfile
+
+    from lmdeploy.pytorch.kernels.cuda import blocked_gemv_fp8 as gemv_mod
+
+    monkeypatch.delenv('TORCH_EXTENSIONS_DIR', raising=False)
+    monkeypatch.delenv('XDG_CACHE_HOME', raising=False)
+    monkeypatch.setattr(tempfile, 'tempdir', None)
+    monkeypatch.setenv('TMPDIR', str(tmp_path))
+    assert gemv_mod._get_cache_root() == str(tmp_path / f'lmdeploy_{os.getuid()}')
+
+    xdg = tmp_path / 'xdg'
+    monkeypatch.setenv('XDG_CACHE_HOME', str(xdg))
+    assert gemv_mod._get_cache_root() == str(xdg / 'lmdeploy')
+
+    ext = tmp_path / 'torch_ext'
+    monkeypatch.setenv('TORCH_EXTENSIONS_DIR', str(ext))
+    assert gemv_mod._get_cache_root() == str(ext / f'lmdeploy_{os.getuid()}')
+
+    # Reject symlinks, group/world-writable files & dirs, and wrong-uid entries before dlopen or chmod.
+    real_f = tmp_path / 'a.so'
+    real_f.write_bytes(b'fake')
+    os.chmod(real_f, 0o700)
+    gemv_mod._verify_owned_file(str(real_f))
+
+    link_f = tmp_path / 'link.so'
+    link_f.symlink_to(real_f)
+    with pytest.raises(PermissionError, match='regular file'):
+        gemv_mod._verify_owned_file(str(link_f))
+
+    for bad_mode in (0o770, 0o777):
+        os.chmod(real_f, bad_mode)
+        with pytest.raises(PermissionError, match='group/world-writable'):
+            gemv_mod._verify_owned_file(str(real_f))
+    os.chmod(real_f, 0o700)
+
+    # Pre-existing group-writable directory must fail verification BEFORE any chmod or _import_so.
+    gw_dir = tmp_path / 'gw_root'
+    gw_dir.mkdir()
+    os.chmod(gw_dir, 0o770)
+    with pytest.raises(PermissionError, match='group/world-writable'):
+        gemv_mod._ensure_private_dir(str(gw_dir))
+    assert (gw_dir.stat().st_mode & 0o777) == 0o770
+
+    # Symlink cache root fails inside _try_load_ready BEFORE reading .ready or importing .so.
+    target_dir = tmp_path / 'real_root'
+    target_dir.mkdir(mode=0o700)
+    bdir = target_dir / 'build'
+    bdir.mkdir(mode=0o700)
+    (bdir / '.ready').write_text('evil.so')
+    (bdir / 'evil.so').write_bytes(b'')
+    os.chmod(bdir / 'evil.so', 0o700)
+    sym_root = tmp_path / 'sym_root'
+    sym_root.symlink_to(target_dir)
+    monkeypatch.setattr(
+        gemv_mod,
+        '_import_so',
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError('_import_so must not run for symlink root')),
+    )
+    with pytest.raises(PermissionError, match='regular directory'):
+        gemv_mod._try_load_ready(str(sym_root), str(sym_root / 'build'), '_fake')
+
+    # Group-writable cache root also fails inside _load_extension BEFORE load_inline or chmod.
+    ext_gw = tmp_path / 'ext_gw'
+    ext_gw.mkdir(mode=0o700)
+    user_root = ext_gw / f'lmdeploy_{os.getuid()}'
+    user_root.mkdir()
+    os.chmod(user_root, 0o770)
+    monkeypatch.setenv('TORCH_EXTENSIONS_DIR', str(ext_gw))
+    monkeypatch.setattr(gemv_mod, '_resolve_arch', lambda dev=None: (9, 0))
+    monkeypatch.setattr(gemv_mod, '_EXT_CACHE', {})
+    monkeypatch.setattr(gemv_mod, '_EXT_FAILED', set())
+    chmod_calls = []
+    orig_chmod = os.chmod
+    monkeypatch.setattr(os, 'chmod', lambda p, m: (chmod_calls.append((p, m)), orig_chmod(p, m)))
+    assert gemv_mod._load_extension('cuda') is None
+    assert chmod_calls == []
+    assert (user_root.stat().st_mode & 0o777) == 0o770
+
+    monkeypatch.setattr(os, 'getuid', lambda: real_f.stat().st_uid + 1)
+    with pytest.raises(PermissionError, match='owned by uid'):
+        gemv_mod._verify_owned_file(str(real_f))
+
 
 @pytest.mark.skipif(not _has_sm90_plus(), reason='Requires CUDA SM90+')
+@pytest.mark.skipif(
+    os.environ.get('LMDEPLOY_RUN_PERF_ASSERTS', '0') != '1',
+    reason='Set LMDEPLOY_RUN_PERF_ASSERTS=1 to run hardware latency assertions',
+)
 @torch.inference_mode()
 def test_fp8_b32_gemv_faster_than_bf16_cold_l2():
     from lmdeploy.pytorch.kernels.cuda.blocked_gemv_fp8 import fp8_b32_gemv, warmup_fp8_b32_gemv
@@ -794,4 +919,3 @@ def test_fp8_b32_gemv_faster_than_bf16_cold_l2():
         t_bf16 = bench_us(lambda: [torch.nn.functional.linear(x, wbs[i]) for i in range(r)])
         t_gemv = bench_us(lambda: [fp8_b32_gemv(x, wqs[i], wss[i], out=ys[i]) for i in range(r)])
         assert t_gemv < t_bf16 * thresh, f'M={m}: expected gemv ({t_gemv:.1f} us) < {thresh} * bf16 ({t_bf16:.1f} us)'
-

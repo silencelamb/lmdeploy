@@ -8,10 +8,10 @@ and no separate split-K reduction kernel).
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import importlib.util
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -19,6 +19,7 @@ from types import ModuleType
 
 import torch
 
+from lmdeploy.pytorch import envs
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -28,6 +29,7 @@ _FALSE_VALUES = frozenset(('0', 'false', 'no', 'off', ''))
 _BLOCK_SIZE = 32
 _MIN_CAPABILITY = (8, 9)
 DEFAULT_MAX_M = 4
+MAX_M = DEFAULT_MAX_M
 
 _THREAD_LOCK = threading.Lock()
 _EXT_CACHE: dict[tuple[int, int], ModuleType] = {}
@@ -65,6 +67,8 @@ __global__ void fp8_b32_gemv_u4_kernel(
     __nv_bfloat16* __restrict__ Y,
     int M, int N, int K) {
   static_assert(32 % RPG == 0, "RPG must divide block size 32");
+  static_assert(WPR == 1 || (32 % (RPG * GPC) == 0),
+                "RPG * GPC must divide block size 32 when using __syncthreads");
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
@@ -213,7 +217,7 @@ static inline int select_cfg(int m, int n, int k) {
   if (m == 1) {
     if (n <= 512 && k >= 4096) return 6;   // WPR=16, RPG=1, GPC=1 (e.g. wkv 512x5120)
     if (n <= 640 && k >= 4096) return 4;   // WPR=8,  RPG=1, GPC=1 (e.g. sh_w13 TP8)
-    if (n <= 1280 && k >= 4096) return 5;  // WPR=8,  RPG=2, GPC=1 (e.g. wq_a, sh_w13 TP4)
+    if (n <= 1280 && k >= 4096) return 5;  // WPR=8,  RPG=2, GPC=1 (e.g. sh_w13 TP4)
     if (n <= 2048 && k >= 4096) return 2;  // WPR=4,  RPG=1, GPC=2 (e.g. fused wq_a_wkv)
     if (n >= 4096 && k >= 4096) return 3;  // WPR=4,  RPG=4, GPC=1 (e.g. engram_wkv)
     if (n <= 5120 && k >= 1280) return 3;  // WPR=4,  RPG=4, GPC=1 (e.g. wq_b TP8, wo_b TP4)
@@ -313,7 +317,81 @@ def _source_hash() -> str:
 
 
 def _get_cache_root() -> str:
-    return tempfile.gettempdir()
+    uid = os.getuid() if hasattr(os, 'getuid') else 0
+    ext_dir = os.environ.get('TORCH_EXTENSIONS_DIR', '').strip()
+    if ext_dir:
+        return os.path.join(ext_dir, f'lmdeploy_{uid}')
+    xdg_cache = os.environ.get('XDG_CACHE_HOME', '').strip()
+    if xdg_cache:
+        return os.path.join(xdg_cache, 'lmdeploy')
+    return os.path.join(tempfile.gettempdir(), f'lmdeploy_{uid}')
+
+
+def _verify_owned_dir(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f'Cache directory is not a regular directory: {path}')
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+        raise PermissionError(f'Cache directory {path} is owned by uid {st.st_uid}, expected {os.getuid()}')
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(f'Cache directory {path} is group/world-writable (mode={oct(st.st_mode)})')
+
+
+def _verify_owned_file(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f'Cache file is not a regular file: {path}')
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+        raise PermissionError(f'Cache file {path} is owned by uid {st.st_uid}, expected {os.getuid()}')
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(f'Cache file {path} is group/world-writable (mode={oct(st.st_mode)})')
+
+
+def _ensure_private_dir(path: str) -> None:
+    parent = os.path.dirname(path)
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    # Verify via lstat BEFORE any permission change, then harden via O_NOFOLLOW fd.
+    _verify_owned_dir(path)
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f'Cache directory is not a regular directory: {path}')
+        if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+            raise PermissionError(f'Cache directory {path} is owned by uid {st.st_uid}, expected {os.getuid()}')
+        if (st.st_mode & 0o022) != 0:
+            raise PermissionError(f'Cache directory {path} is group/world-writable (mode={oct(st.st_mode)})')
+        if (st.st_mode & 0o777) != 0o700 and hasattr(os, 'fchmod'):
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _harden_new_file(path: str, mode: int) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f'Cache file is not a regular file: {path}')
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+        raise PermissionError(f'Cache file {path} is owned by uid {st.st_uid}, expected {os.getuid()}')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise PermissionError(f'Cache file is not a regular file: {path}')
+        if hasattr(os, 'getuid') and fst.st_uid != os.getuid():
+            raise PermissionError(f'Cache file {path} is owned by uid {fst.st_uid}, expected {os.getuid()}')
+        if hasattr(os, 'fchmod'):
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    _verify_owned_file(path)
 
 
 def _get_build_dir_and_name(arch: tuple[int, int]) -> tuple[str, str]:
@@ -324,6 +402,7 @@ def _get_build_dir_and_name(arch: tuple[int, int]) -> tuple[str, str]:
 
 
 def _import_so(ext_name: str, so_path: str) -> ModuleType:
+    _verify_owned_file(so_path)
     spec = importlib.util.spec_from_file_location(ext_name, so_path)
     if spec is None or spec.loader is None:
         raise ImportError(f'Unable to create module spec for {so_path}')
@@ -332,20 +411,27 @@ def _import_so(ext_name: str, so_path: str) -> ModuleType:
     return mod
 
 
-def _try_load_ready(build_dir: str, ext_name: str) -> ModuleType | None:
-    ready_path = os.path.join(build_dir, '.ready')
-    if not os.path.isfile(ready_path):
+def _try_load_ready(cache_root: str, build_dir: str, ext_name: str) -> ModuleType | None:
+    if not os.path.lexists(cache_root):
         return None
+    _verify_owned_dir(cache_root)
+    if not os.path.lexists(build_dir):
+        return None
+    _verify_owned_dir(build_dir)
+    ready_path = os.path.join(build_dir, '.ready')
+    if not os.path.lexists(ready_path):
+        return None
+    _verify_owned_file(ready_path)
     try:
         with open(ready_path, encoding='utf-8') as f:
             so_name = f.read().strip()
-        if not so_name:
+        if not so_name or os.path.basename(so_name) != so_name:
             return None
         so_path = os.path.join(build_dir, so_name)
-        if not os.path.isfile(so_path):
+        if not os.path.lexists(so_path):
             return None
         return _import_so(ext_name, so_path)
-    except OSError:
+    except FileNotFoundError:
         return None
 
 
@@ -364,7 +450,10 @@ def _resolve_arch(device: torch.device | str | int | None = None) -> tuple[int, 
 
 def is_fp8_b32_gemv_enabled() -> bool:
     """Return whether the block-32 FP8 CUDA GEMV fast path is enabled."""
-    return os.environ.get(_ENV_ENABLE, '1').strip().lower() not in _FALSE_VALUES
+    raw = os.environ.get(_ENV_ENABLE)
+    if raw is not None:
+        return raw.strip().lower() not in _FALSE_VALUES
+    return bool(getattr(envs, 'v41_fp8_b32_gemv', True))
 
 
 def _load_extension(device: torch.device | str | int | None = None, *, allow_build: bool = True) -> ModuleType | None:
@@ -386,24 +475,31 @@ def _load_extension(device: torch.device | str | int | None = None, *, allow_bui
         if arch in _EXT_FAILED:
             return None
 
+        cache_root = _get_cache_root()
         build_dir, ext_name = _get_build_dir_and_name(arch)
         try:
-            mod = _try_load_ready(build_dir, ext_name)
+            mod = _try_load_ready(cache_root, build_dir, ext_name)
             if mod is not None:
                 _EXT_CACHE[arch] = mod
                 return mod
 
-            os.makedirs(build_dir, exist_ok=True)
-            lock_path = os.path.join(build_dir, '.lock')
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
             try:
-                try:
-                    os.fchmod(lock_fd, 0o666)
-                except OSError:
-                    pass
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                import fcntl
+            except ImportError:
+                fcntl = None
 
-                mod = _try_load_ready(build_dir, ext_name)
+            _ensure_private_dir(cache_root)
+            _ensure_private_dir(build_dir)
+
+            lock_path = os.path.join(build_dir, '.lock')
+            lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+            lock_fd = os.open(lock_path, lock_flags, 0o600)
+            try:
+                _verify_owned_file(lock_path)
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+                mod = _try_load_ready(cache_root, build_dir, ext_name)
                 if mod is None:
                     from torch.utils.cpp_extension import load_inline
 
@@ -422,24 +518,22 @@ def _load_extension(device: torch.device | str | int | None = None, *, allow_bui
                         with_cuda=True,
                     )
                     so_file = getattr(mod, '__file__', None)
-                    if not so_file or not os.path.isfile(so_file):
+                    if not so_file or not os.path.lexists(so_file):
                         raise RuntimeError(f'load_inline did not produce a shared library for {ext_name}')
-                    try:
-                        os.chmod(so_file, 0o755)
-                    except OSError:
-                        pass
+                    _harden_new_file(so_file, 0o700)
                     ready_path = os.path.join(build_dir, '.ready')
                     tmp_path = f'{ready_path}.tmp.{os.getpid()}.{threading.get_ident()}'
-                    with open(tmp_path, 'w', encoding='utf-8') as f:
+                    tmp_flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+                    fd = os.open(tmp_path, tmp_flags, 0o600)
+                    if hasattr(os, 'fchmod'):
+                        os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as f:
                         f.write(os.path.basename(so_file))
-                    try:
-                        os.chmod(tmp_path, 0o644)
-                    except OSError:
-                        pass
                     os.replace(tmp_path, ready_path)
             finally:
                 try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 finally:
                     os.close(lock_fd)
 

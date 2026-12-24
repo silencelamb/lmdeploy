@@ -1,5 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import contextvars
+from contextlib import contextmanager
+
 import torch
 from torch import nn
 
@@ -12,21 +15,67 @@ from lmdeploy.pytorch.models.patch import get_build_model_context
 from .base import moe_reduce
 from .base import split_size as _split_size
 
+_BUILD_TARGET_DEVICE: contextvars.ContextVar[torch.device | None] = contextvars.ContextVar(
+    '_v4_fp4_build_device', default=None
+)
+
+
+def get_v4_fp4_build_device() -> torch.device | None:
+    """Return the active target device during FusedMoEV4FP4 construction, if any."""
+    return _BUILD_TARGET_DEVICE.get()
+
+
+@contextmanager
+def _v4_fp4_build_device_ctx(device: torch.device):
+    token = _BUILD_TARGET_DEVICE.set(device)
+    try:
+        yield
+    finally:
+        _BUILD_TARGET_DEVICE.reset(token)
+
 _RAW_FP4_DTYPES = (torch.int8, torch.uint8)
 if hasattr(torch, 'float4_e2m1fn_x2'):
     _RAW_FP4_DTYPES = (*_RAW_FP4_DTYPES, torch.float4_e2m1fn_x2)
-_RAW_E8M0_DTYPES = (torch.float8_e8m0fnu, torch.uint8)
+_RAW_E8M0_DTYPES: tuple[torch.dtype, ...] = (torch.uint8,)
+if hasattr(torch, 'float8_e8m0fnu'):
+    _RAW_E8M0_DTYPES = (torch.float8_e8m0fnu, *_RAW_E8M0_DTYPES)
+
+_SHARD_BIT_GATE = 1
+_SHARD_BIT_UP = 2
+_SHARD_BIT_DOWN = 1
+_FULL_MASK_GATE_UP = _SHARD_BIT_GATE | _SHARD_BIT_UP
+_FULL_MASK_DOWN = _SHARD_BIT_DOWN
+
+
+def _require_e8m0_dtype() -> torch.dtype:
+    dtype = getattr(torch, 'float8_e8m0fnu', None)
+    if dtype is None:
+        raise RuntimeError('DeepSeek-V4 FP4 MoE requires PyTorch with torch.float8_e8m0fnu support.')
+    return dtype
+
+
+def _shard_bit(weight_type: str, shard_id: str) -> int:
+    if weight_type == 'gate_up':
+        if shard_id == 'gate':
+            return _SHARD_BIT_GATE
+        if shard_id == 'up':
+            return _SHARD_BIT_UP
+    elif weight_type == 'down' and shard_id == 'down':
+        return _SHARD_BIT_DOWN
+    raise RuntimeError(f'Unsupported shard_id={shard_id} for weight_type={weight_type}')
 
 
 def _copy_raw_or_cast(dst: torch.Tensor, src: torch.Tensor, raw_dtypes: tuple[torch.dtype, ...]):
     """Copy packed 1-byte tensors via uint8 views so raw bit patterns stay exact."""
-    assert dst.shape == src.shape, f'Shape mismatch: target {dst.shape}, loaded {src.shape}'
-    if dst.dtype in raw_dtypes and src.dtype in raw_dtypes:
-        if src.ndim > 0 and src.stride(-1) != 1:
-            src = src.contiguous()
-        dst.view(torch.uint8).copy_(src.view(torch.uint8))
-    else:
-        dst.copy_(src.to(dst.device, dtype=dst.dtype))
+    if dst.dtype not in raw_dtypes or src.dtype not in raw_dtypes:
+        raise TypeError(
+            f'Expected packed MXFP4/E8M0 dtype in {raw_dtypes}, got src={src.dtype}, dst={dst.dtype}.'
+        )
+    if dst.shape != src.shape:
+        raise ValueError(f'Shape mismatch: target {tuple(dst.shape)}, loaded {tuple(src.shape)}')
+    if src.ndim > 0 and src.stride(-1) != 1:
+        src = src.contiguous()
+    dst.view(torch.uint8).copy_(src.view(torch.uint8))
 
 
 class V4ExpertWeights(nn.Module):
@@ -50,14 +99,20 @@ class V4ExpertWeights(nn.Module):
         self.weight_type = weight_type
         self.half_out = out_features // 2
 
+        e8m0_dtype = _require_e8m0_dtype()
         weight = torch.empty((num_local_experts, out_features, in_features // 2), dtype=torch.int8, device=device)
         scale = torch.empty((num_local_experts, out_features, in_features // 32),
-                            dtype=torch.float8_e8m0fnu,
+                            dtype=e8m0_dtype,
                             device=device)
         self._canonical_weight_shape = tuple(weight.shape)
         self._canonical_scale_shape = tuple(scale.shape)
+        self._full_shard_mask = _FULL_MASK_GATE_UP if weight_type == 'gate_up' else _FULL_MASK_DOWN
         self._weight_repacked = False
         self._scale_repacked = False
+        self._layout_reset = False
+        self._dirty_w: list[int] = [0] * num_local_experts
+        self._dirty_s: list[int] = [0] * num_local_experts
+        self._has_dirty = False
         self.register_parameter('weight', nn.Parameter(weight, requires_grad=False))
         self.register_parameter('scale', nn.Parameter(scale, requires_grad=False))
 
@@ -68,19 +123,47 @@ class V4ExpertWeights(nn.Module):
     def _repacked(self) -> bool:
         return self._weight_repacked and self._scale_repacked
 
-    def _reset_if_repacked(self, param: nn.Parameter, *, is_scale: bool):
+    def _prepare_for_write(self, param: nn.Parameter, *, is_scale: bool):
         if is_scale:
-            if not self._scale_repacked:
-                return
-            self._scale_repacked = False
-            canon_shape, canon_dtype = self._canonical_scale_shape, torch.float8_e8m0fnu
+            canon_shape, canon_dtype = self._canonical_scale_shape, _require_e8m0_dtype()
         else:
-            if not self._weight_repacked:
-                return
-            self._weight_repacked = False
             canon_shape, canon_dtype = self._canonical_weight_shape, torch.int8
         if tuple(param.data.shape) != canon_shape or param.data.dtype != canon_dtype:
             param.data = torch.empty(canon_shape, dtype=canon_dtype, device=param.device)
+            self._layout_reset = True
+
+    def clear_dirty(self):
+        self._dirty_w = [0] * self.num_local_experts
+        self._dirty_s = [0] * self.num_local_experts
+        self._has_dirty = False
+        self._layout_reset = False
+
+    def get_dirty_experts(self, *, require_all_if_dirty: bool = False) -> list[int] | None:
+        """Return sorted local expert IDs with complete canonical reload, or None if clean."""
+        full = self._full_shard_mask
+        dirty: list[int] = []
+        incomplete: list[tuple[int, int, int]] = []
+        for local_id, (dw, ds) in enumerate(zip(self._dirty_w, self._dirty_s)):
+            if dw == 0 and ds == 0:
+                continue
+            if dw == full and ds == full:
+                dirty.append(local_id)
+            else:
+                incomplete.append((local_id, dw, ds))
+        if incomplete:
+            raise RuntimeError(
+                f'Incomplete canonical reload for repacked {self.weight_type} expert weights '
+                f'(expected w_mask={full}, s_mask={full}; incomplete (local_id, w_mask, s_mask)={incomplete[:4]}). '
+                'Reload complete weight and scale shards for every modified expert before update_weights().'
+            )
+        if not dirty:
+            return None
+        if (require_all_if_dirty or self._layout_reset) and len(dirty) != self.num_local_experts:
+            raise RuntimeError(
+                f'Partial expert reload ({len(dirty)}/{self.num_local_experts} local experts) is not supported for '
+                f'{self.weight_type} under full-tensor layout transform; reload all local experts.'
+            )
+        return dirty
 
     def _get_local_param(self, param: nn.Parameter, expert_id: int, shard_id: str):
         local_id = expert_id - self.expert_offset
@@ -95,23 +178,47 @@ class V4ExpertWeights(nn.Module):
             return param.data[local_id]
         raise RuntimeError(f'Unsupported shard_id={shard_id} for weight_type={self.weight_type}')
 
+    def _validate_loaded_shard(self, loaded_weight: torch.Tensor, shard_id: str, *, is_scale: bool):
+        raw_dtypes = _RAW_E8M0_DTYPES if is_scale else _RAW_FP4_DTYPES
+        if loaded_weight.dtype not in raw_dtypes:
+            raise TypeError(
+                f'Expected packed MXFP4/E8M0 dtype in {raw_dtypes} for {self.weight_type}.{shard_id}, '
+                f'got {loaded_weight.dtype}.'
+            )
+        rows = self.half_out if self.weight_type == 'gate_up' else self.out_features
+        cols = self.in_features // (32 if is_scale else 2)
+        expected_shape = (rows, cols)
+        if tuple(loaded_weight.shape) != expected_shape:
+            raise ValueError(
+                f'Shape mismatch for {self.weight_type}.{shard_id}: '
+                f'expected {expected_shape}, got {tuple(loaded_weight.shape)}'
+            )
+
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
         local_id = expert_id - self.expert_offset
         if local_id < 0 or local_id >= self.num_local_experts:
             return
-        self._reset_if_repacked(param, is_scale=False)
+        bit = _shard_bit(self.weight_type, shard_id)
+        self._validate_loaded_shard(loaded_weight, shard_id, is_scale=False)
+        self._prepare_for_write(param, is_scale=False)
         param_data = self._get_local_param(param, expert_id, shard_id)
         _copy_raw_or_cast(param_data, loaded_weight, _RAW_FP4_DTYPES)
+        self._dirty_w[local_id] |= bit
+        self._has_dirty = True
 
     def scale_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
         local_id = expert_id - self.expert_offset
         if local_id < 0 or local_id >= self.num_local_experts:
             return
-        self._reset_if_repacked(param, is_scale=True)
+        bit = _shard_bit(self.weight_type, shard_id)
+        self._validate_loaded_shard(loaded_weight, shard_id, is_scale=True)
+        self._prepare_for_write(param, is_scale=True)
         param_data = self._get_local_param(param, expert_id, shard_id)
         _copy_raw_or_cast(param_data, loaded_weight, _RAW_E8M0_DTYPES)
+        self._dirty_s[local_id] |= bit
+        self._has_dirty = True
 
-    def update(self, weight: torch.Tensor, scale: torch.Tensor, *, repacked: bool = False):
+    def update(self, weight: torch.Tensor, scale: torch.Tensor, *, repacked: bool = False, clear_dirty: bool = True):
         if weight is not self.weight:
             weight_loader = self.weight.weight_loader
             weight = nn.Parameter(weight, requires_grad=False)
@@ -124,6 +231,8 @@ class V4ExpertWeights(nn.Module):
             self.register_parameter('scale', scale)
         self._weight_repacked = repacked
         self._scale_repacked = repacked
+        if clear_dirty:
+            self.clear_dirty()
 
 
 class V4ExpertTPWeights(nn.Module):
@@ -151,25 +260,31 @@ class V4ExpertTPWeights(nn.Module):
         self.local_ffn_dim = _split_size(ffn_dim, tp, 128)[rank]
         self.ffn_split_sizes = _split_size(ffn_dim, tp, 128)
 
+        e8m0_dtype = _require_e8m0_dtype()
         if weight_type == 'gate_up':
             weight = torch.empty((num_experts, self.local_ffn_dim * 2, hidden_dim // 2),
                                   dtype=torch.int8, device=device)
             scale = torch.empty((num_experts, self.local_ffn_dim * 2, hidden_dim // 32),
-                                dtype=torch.float8_e8m0fnu,
+                                dtype=e8m0_dtype,
                                 device=device)
         elif weight_type == 'down':
             weight = torch.empty((num_experts, hidden_dim, self.local_ffn_dim // 2),
                                  dtype=torch.int8, device=device)
             scale = torch.empty((num_experts, hidden_dim, self.local_ffn_dim // 32),
-                                dtype=torch.float8_e8m0fnu,
+                                dtype=e8m0_dtype,
                                 device=device)
         else:
             raise RuntimeError(f'Unsupported V4 expert weight_type: {weight_type}')
 
         self._canonical_weight_shape = tuple(weight.shape)
         self._canonical_scale_shape = tuple(scale.shape)
+        self._full_shard_mask = _FULL_MASK_GATE_UP if weight_type == 'gate_up' else _FULL_MASK_DOWN
         self._weight_repacked = False
         self._scale_repacked = False
+        self._layout_reset = False
+        self._dirty_w: list[int] = [0] * num_experts
+        self._dirty_s: list[int] = [0] * num_experts
+        self._has_dirty = False
         self.register_parameter('weight', nn.Parameter(weight, requires_grad=False))
         self.register_parameter('scale', nn.Parameter(scale, requires_grad=False))
         self.weight.weight_loader = self.weight_loader
@@ -179,19 +294,47 @@ class V4ExpertTPWeights(nn.Module):
     def _repacked(self) -> bool:
         return self._weight_repacked and self._scale_repacked
 
-    def _reset_if_repacked(self, param: nn.Parameter, *, is_scale: bool):
+    def _prepare_for_write(self, param: nn.Parameter, *, is_scale: bool):
         if is_scale:
-            if not self._scale_repacked:
-                return
-            self._scale_repacked = False
-            canon_shape, canon_dtype = self._canonical_scale_shape, torch.float8_e8m0fnu
+            canon_shape, canon_dtype = self._canonical_scale_shape, _require_e8m0_dtype()
         else:
-            if not self._weight_repacked:
-                return
-            self._weight_repacked = False
             canon_shape, canon_dtype = self._canonical_weight_shape, torch.int8
         if tuple(param.data.shape) != canon_shape or param.data.dtype != canon_dtype:
             param.data = torch.empty(canon_shape, dtype=canon_dtype, device=param.device)
+            self._layout_reset = True
+
+    def clear_dirty(self):
+        self._dirty_w = [0] * self.num_experts
+        self._dirty_s = [0] * self.num_experts
+        self._has_dirty = False
+        self._layout_reset = False
+
+    def get_dirty_experts(self, *, require_all_if_dirty: bool = False) -> list[int] | None:
+        """Return sorted expert IDs with complete canonical reload, or None if clean."""
+        full = self._full_shard_mask
+        dirty: list[int] = []
+        incomplete: list[tuple[int, int, int]] = []
+        for expert_id, (dw, ds) in enumerate(zip(self._dirty_w, self._dirty_s)):
+            if dw == 0 and ds == 0:
+                continue
+            if dw == full and ds == full:
+                dirty.append(expert_id)
+            else:
+                incomplete.append((expert_id, dw, ds))
+        if incomplete:
+            raise RuntimeError(
+                f'Incomplete canonical reload for repacked {self.weight_type} expert weights '
+                f'(expected w_mask={full}, s_mask={full}; incomplete (expert_id, w_mask, s_mask)={incomplete[:4]}). '
+                'Reload complete weight and scale shards for every modified expert before update_weights().'
+            )
+        if not dirty:
+            return None
+        if (require_all_if_dirty or self._layout_reset) and len(dirty) != self.num_experts:
+            raise RuntimeError(
+                f'Partial expert reload ({len(dirty)}/{self.num_experts} experts) is not supported for '
+                f'{self.weight_type} under full-tensor layout transform; reload all experts.'
+            )
+        return dirty
 
     def _split_loaded_weight(self, loaded_weight: torch.Tensor, dim: int, sizes: list[int]):
         return loaded_weight.split(sizes, dim=dim)[self.rank].contiguous()
@@ -220,19 +363,49 @@ class V4ExpertTPWeights(nn.Module):
             return param.data[expert_id]
         raise RuntimeError(f'Unsupported shard_id={shard_id} for weight_type={self.weight_type}')
 
+    def _validate_loaded_shard(
+        self, loaded_weight: torch.Tensor, expert_id: int, shard_id: str, *, is_scale: bool
+    ):
+        if expert_id < 0 or expert_id >= self.num_experts:
+            raise ValueError(f'expert_id={expert_id} out of range [0, {self.num_experts})')
+        raw_dtypes = _RAW_E8M0_DTYPES if is_scale else _RAW_FP4_DTYPES
+        if loaded_weight.dtype not in raw_dtypes:
+            raise TypeError(
+                f'Expected packed MXFP4/E8M0 dtype in {raw_dtypes} for {self.weight_type}.{shard_id}, '
+                f'got {loaded_weight.dtype}.'
+            )
+        div = 32 if is_scale else 2
+        if self.weight_type == 'gate_up':
+            expected_shape = (self.ffn_dim, self.hidden_dim // div)
+        else:
+            expected_shape = (self.hidden_dim, self.ffn_dim // div)
+        if tuple(loaded_weight.shape) != expected_shape:
+            raise ValueError(
+                f'Shape mismatch for {self.weight_type}.{shard_id}: '
+                f'expected {expected_shape}, got {tuple(loaded_weight.shape)}'
+            )
+
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
-        self._reset_if_repacked(param, is_scale=False)
+        bit = _shard_bit(self.weight_type, shard_id)
+        self._validate_loaded_shard(loaded_weight, expert_id, shard_id, is_scale=False)
         loaded_weight = self._chunk_loaded_weight(loaded_weight, shard_id, is_scale=False)
+        self._prepare_for_write(param, is_scale=False)
         target = self._get_target_slice(param, expert_id, shard_id)
         _copy_raw_or_cast(target, loaded_weight, _RAW_FP4_DTYPES)
+        self._dirty_w[expert_id] |= bit
+        self._has_dirty = True
 
     def scale_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
-        self._reset_if_repacked(param, is_scale=True)
+        bit = _shard_bit(self.weight_type, shard_id)
+        self._validate_loaded_shard(loaded_weight, expert_id, shard_id, is_scale=True)
         loaded_weight = self._chunk_loaded_weight(loaded_weight, shard_id, is_scale=True)
+        self._prepare_for_write(param, is_scale=True)
         target = self._get_target_slice(param, expert_id, shard_id)
         _copy_raw_or_cast(target, loaded_weight, _RAW_E8M0_DTYPES)
+        self._dirty_s[expert_id] |= bit
+        self._has_dirty = True
 
-    def update(self, weight: torch.Tensor, scale: torch.Tensor, *, repacked: bool = False):
+    def update(self, weight: torch.Tensor, scale: torch.Tensor, *, repacked: bool = False, clear_dirty: bool = True):
         if weight is not self.weight:
             weight_loader = self.weight.weight_loader
             weight = nn.Parameter(weight, requires_grad=False)
@@ -245,6 +418,8 @@ class V4ExpertTPWeights(nn.Module):
             self.register_parameter('scale', scale)
         self._weight_repacked = repacked
         self._scale_repacked = repacked
+        if clear_dirty:
+            self.clear_dirty()
 
 
 class FusedMoEV4FP4(nn.Module):
@@ -268,11 +443,12 @@ class FusedMoEV4FP4(nn.Module):
                  top_k: int,
                  swiglu_limit: float = 0.0,
                  device: torch.device | None = None,
-                 act_group_size: int = 128):
+                 act_group_size: int = 128,
+                 enable_v41_mxfp4: bool = False):
         super().__init__()
         if act_group_size not in (32, 128):
             raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
-        device = device or torch.device('cpu')
+        device = torch.device(device) if device is not None else torch.device('cpu')
 
         dist_ctx = get_dist_manager().current_context()
         dist_config = dist_ctx.dist_config
@@ -318,21 +494,23 @@ class FusedMoEV4FP4(nn.Module):
                                         weight_type='down',
                                         device=device)
 
-            self.impl = get_backend().build_op(
-                FusedMoEV4FP4BuildSpec(
-                    top_k=top_k,
-                    num_experts=num_experts,
-                    hidden_dim=hidden_dim,
-                    ffn_dim=ffn_dim,
-                    expert_offset=expert_offset,
-                    swiglu_limit=swiglu_limit,
-                    scale_fmt='ue8m0',
-                    ep_size=self.ep_size,
-                    ep_group=dist_ctx.ep_gpu_group,
-                    num_max_dispatch_tokens_per_rank=build_ctx.deep_ep_max_tokens_per_rank,
-                ),
-                enable_deterministic=build_ctx.enable_deterministic,
-            )
+            with _v4_fp4_build_device_ctx(device):
+                self.impl = get_backend().build_op(
+                    FusedMoEV4FP4BuildSpec(
+                        top_k=top_k,
+                        num_experts=num_experts,
+                        hidden_dim=hidden_dim,
+                        ffn_dim=ffn_dim,
+                        expert_offset=expert_offset,
+                        swiglu_limit=swiglu_limit,
+                        scale_fmt='ue8m0',
+                        ep_size=self.ep_size,
+                        ep_group=dist_ctx.ep_gpu_group,
+                        num_max_dispatch_tokens_per_rank=build_ctx.deep_ep_max_tokens_per_rank,
+                        enable_v41_mxfp4=enable_v41_mxfp4,
+                    ),
+                    enable_deterministic=build_ctx.enable_deterministic,
+                )
         else:
             # TP-only mode: all experts, FFN dim sharded by TP rank.
             self.expert_offset = 0
@@ -349,21 +527,23 @@ class FusedMoEV4FP4(nn.Module):
                                           weight_type='down',
                                           device=device)
 
-            self.impl = get_backend().build_op(
-                FusedMoEV4FP4BuildSpec(
-                    top_k=top_k,
-                    num_experts=num_experts,
-                    hidden_dim=hidden_dim,
-                    ffn_dim=local_ffn_dim,
-                    expert_offset=0,
-                    swiglu_limit=swiglu_limit,
-                    scale_fmt='ue8m0',
-                    ep_size=1,
-                    ep_group=None,
-                    num_max_dispatch_tokens_per_rank=build_ctx.deep_ep_max_tokens_per_rank,
-                ),
-                enable_deterministic=build_ctx.enable_deterministic,
-            )
+            with _v4_fp4_build_device_ctx(device):
+                self.impl = get_backend().build_op(
+                    FusedMoEV4FP4BuildSpec(
+                        top_k=top_k,
+                        num_experts=num_experts,
+                        hidden_dim=hidden_dim,
+                        ffn_dim=local_ffn_dim,
+                        expert_offset=0,
+                        swiglu_limit=swiglu_limit,
+                        scale_fmt='ue8m0',
+                        ep_size=1,
+                        ep_group=None,
+                        num_max_dispatch_tokens_per_rank=build_ctx.deep_ep_max_tokens_per_rank,
+                        enable_v41_mxfp4=enable_v41_mxfp4,
+                    ),
+                    enable_deterministic=build_ctx.enable_deterministic,
+                )
 
         self.act_group_size = act_group_size
         self._requires_ep_all_reduce = bool(getattr(self.impl, 'requires_ep_all_reduce', False))
@@ -371,14 +551,49 @@ class FusedMoEV4FP4(nn.Module):
             self.impl.set_act_group_size(act_group_size)
 
     def update_weights(self):
-        mark_unrepacked = getattr(self.impl, 'mark_unrepacked', None)
-        if mark_unrepacked is not None:
-            mark_unrepacked(gate_up=not self.gate_up._repacked, down=not self.down._repacked)
-        gate_up_weight, gate_up_scale, down_weight, down_scale = self.impl.update_weights(
-            self.gate_up.weight, self.gate_up.scale, self.down.weight, self.down.scale)
-        repacked = bool(getattr(self.impl, '_repacked', False))
-        self.gate_up.update(gate_up_weight, gate_up_scale, repacked=repacked)
-        self.down.update(down_weight, down_scale, repacked=repacked)
+        supports_partial = bool(getattr(self.impl, 'supports_partial_expert_repack', False))
+        gu_dirty = (
+            self.gate_up.get_dirty_experts(require_all_if_dirty=not supports_partial)
+            if self.gate_up._repacked
+            else None
+        )
+        d_dirty = (
+            self.down.get_dirty_experts(require_all_if_dirty=not supports_partial)
+            if self.down._repacked
+            else None
+        )
+
+        if supports_partial:
+            mark_unrepacked = getattr(self.impl, 'mark_unrepacked', None)
+            if mark_unrepacked is not None and (not self.gate_up._repacked or not self.down._repacked):
+                mark_unrepacked(gate_up=not self.gate_up._repacked, down=not self.down._repacked)
+            # Explicit [] tells impl "already repacked, 0 dirty experts"; None tells impl "full repack".
+            gu_arg = None if not self.gate_up._repacked else ([] if gu_dirty is None else gu_dirty)
+            d_arg = None if not self.down._repacked else ([] if d_dirty is None else d_dirty)
+            gate_up_weight, gate_up_scale, down_weight, down_scale = self.impl.update_weights(
+                self.gate_up.weight,
+                self.gate_up.scale,
+                self.down.weight,
+                self.down.scale,
+                gate_up_dirty_experts=gu_arg,
+                down_dirty_experts=d_arg,
+            )
+        else:
+            mark_unrepacked = getattr(self.impl, 'mark_unrepacked', None)
+            if mark_unrepacked is not None:
+                mark_unrepacked(
+                    gate_up=(not self.gate_up._repacked) or (gu_dirty is not None),
+                    down=(not self.down._repacked) or (d_dirty is not None),
+                )
+            gate_up_weight, gate_up_scale, down_weight, down_scale = self.impl.update_weights(
+                self.gate_up.weight, self.gate_up.scale, self.down.weight, self.down.scale)
+
+        default_repacked = bool(getattr(self.impl, '_repacked', False))
+        gate_up_repacked = bool(getattr(self.impl, '_gate_up_repacked', default_repacked))
+        down_repacked = bool(getattr(self.impl, '_down_repacked', default_repacked))
+        deferred = bool(getattr(self.impl, '_needs_repack', False))
+        self.gate_up.update(gate_up_weight, gate_up_scale, repacked=gate_up_repacked, clear_dirty=not deferred)
+        self.down.update(down_weight, down_scale, repacked=down_repacked, clear_dirty=not deferred)
 
     @property
     def needs_post_all_reduce(self) -> bool:
@@ -395,6 +610,7 @@ class FusedMoEV4FP4(nn.Module):
             for mod in (self.gate_up, self.down):
                 mod._weight_repacked = False
                 mod._scale_repacked = False
+                mod.clear_dirty()
 
     def _apply(self, fn, recurse=True):
         """Release transient GPU buffers on offload and restore/repack on return to CUDA."""
@@ -438,6 +654,8 @@ class FusedMoEV4FP4(nn.Module):
         shared_out: torch.Tensor | None = None,
         all_reduce: bool = True,
     ):
+        if (self.gate_up._repacked and self.gate_up._has_dirty) or (self.down._repacked and self.down._has_dirty):
+            raise RuntimeError('Expert weights were modified after repack; call update_weights() before forward().')
         out = self.impl.forward(hidden_states,
                                 topk_weights,
                                 topk_ids,
@@ -457,5 +675,10 @@ class FusedMoEV4FP4(nn.Module):
                     self.attn_tp_group.all_reduce_(out)
                 elif self.ep_group is not None:
                     torch.distributed.all_reduce(out, group=self.ep_group)
+            return out
+        if (self.tp > 1 and self.tp_mode == TPMode.DEFAULT
+                and self.attn_tp_group is not None
+                and self.tp_group is self.attn_tp_group.gpu_group):
+            self.attn_tp_group.all_reduce_(out)
             return out
         return moe_reduce(out, rank=self.tp_rank, tp_mode=self.tp_mode, group=self.tp_group)
