@@ -8,20 +8,24 @@ views (never numeric ``.copy_()`` on ``float8_e8m0fnu``).
 
 Supports two placements:
 - ``gpu``: row-sharded directly into HBM via bounded per-worker CPU staging buffers.
-- ``cpu``: single shared ``/dev/shm`` file mapped across all ranks in ``tp_group``,
-  populated in parallel ``1 / world_size`` row slices and unlinked immediately
-  after all ranks have ``mmap``'d it (auto-reclaimed by the OS even on ``SIGKILL``).
+- ``cpu``: single shared ``/dev/shm`` file mapped across all intra-node ranks sharing the
+  same ``(boot_id, shm_dir.st_dev)`` namespace, populated in parallel ``1 / N_local`` row
+  slices and unlinked immediately after all local ranks have ``mmap``'d it (auto-reclaimed
+  by the OS even on ``SIGKILL``), with a process-level cache across ``sleep(2)`` rebuilds.
 """
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import ctypes.util
+import gc
 import hashlib
 import json
 import mmap
 import os
 import os.path as osp
+import socket
 import struct
 import sys
 import threading
@@ -35,6 +39,7 @@ from urllib.parse import urlsplit
 import torch
 import torch.distributed as dist
 
+from lmdeploy.pytorch import envs
 from lmdeploy.utils import get_logger, get_runai_s3_credentials, get_runai_s3_endpoint
 
 logger = get_logger('lmdeploy')
@@ -55,9 +60,32 @@ _CUDART_LOCK = threading.Lock()
 _CUDART_LOADED = False
 _CUDART_LIB: Any = None
 
+_LOCAL_HOST_CPU_GROUP_LOCK = threading.Lock()
+_LOCAL_HOST_CPU_GROUP_WORLD: Any = None
+_LOCAL_HOST_CPU_GROUP_CACHE: dict[tuple[str, int], Any] = {}
+
+_PERSISTENT_CACHE_LOCK = threading.Lock()
+_PERSISTENT_CPU_SHM_LOCK = _PERSISTENT_CACHE_LOCK
+_PERSISTENT_CPU_SHM_CACHE: dict[tuple[str, str, int, int], tuple[ShmTableHandle, int, int, int]] = {}
+
+
+def _parse_env_bool(raw: str) -> bool:
+    return raw.strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _read_env_setting(attr_name: str, env_var: str, default: Any, parser):
+    """Read an env setting from ``lmdeploy.pytorch.envs`` while honoring runtime ``os.environ`` overrides."""
+    raw = os.getenv(env_var)
+    initial_raw = envs.get_all_envs().get(env_var)
+    if raw != initial_raw:
+        return default if raw is None else parser(raw)
+    if hasattr(envs, attr_name):
+        return getattr(envs, attr_name)
+    return default if raw is None else parser(raw)
+
 
 def _cpu_uva_enabled() -> bool:
-    return os.getenv(_ENGRAM_CPU_UVA_ENV, '1').strip().lower() not in ('0', 'false', 'no', 'off')
+    return bool(_read_env_setting('engram_cpu_uva', _ENGRAM_CPU_UVA_ENV, True, _parse_env_bool))
 
 
 def _load_cudart():
@@ -150,6 +178,14 @@ class ShmTableHandle:
         self._uva_device: torch.device | None = None
         self.uva_weight: torch.Tensor | None = None
         self.uva_scale: torch.Tensor | None = None
+        self._cache_key: tuple[str, str, int, int] | None = None
+        self._in_use: bool = False
+        self._weight_bytes: int = 0
+        self._scale_offset: int = 0
+        self._total_bytes: int = 0
+        self._shm_pg: Any = None
+        self._shm_rank: int = 0
+        self._shm_world_size: int = 1
 
     @property
     def has_uva(self) -> bool:
@@ -172,6 +208,9 @@ class ShmTableHandle:
             return False, 0.0
         if self.has_uva:
             return True, 0.0
+        if self._registered_host_ptr is not None:
+            if not self.unregister_uva():
+                return False, 0.0
         if device is not None and torch.device(device).type != 'cuda':
             return False, 0.0
         if not torch.cuda.is_available():
@@ -242,39 +281,92 @@ class ShmTableHandle:
         self.uva_scale = uva_s
         return True, elapsed
 
-    def close(self) -> None:
-        """Unregister UVA (strictly before ``mm.close()``) and close the mapping (idempotent)."""
+    def unregister_uva(self) -> bool:
+        """Unregister CUDA UVA while keeping the underlying ``mmap`` alive (idempotent).
+
+        Returns ``True`` when unregistered (or already unregistered), and ``False`` if
+        ``cudaHostUnregister`` failed (preserving ``_registered_host_ptr`` for safe retry).
+        """
         self.uva_weight = None
         self.uva_scale = None
         host_ptr = self._registered_host_ptr
         cudart = self._cudart
         uva_dev = self._uva_device
+        if host_ptr is None or cudart is None:
+            self._registered_host_ptr = None
+            self._registered_dev_ptr = None
+            self._cudart = None
+            self._uva_device = None
+            return True
+
+        finalizing = sys is None or sys.is_finalizing()
+        if not finalizing and torch is not None and torch.cuda.is_initialized():
+            try:
+                torch.cuda.synchronize(uva_dev)
+            except Exception:
+                pass
+        try:
+            rc = cudart.cudaHostUnregister(ctypes.c_void_p(host_ptr))
+        except Exception as exc:
+            if not finalizing and logger is not None:
+                logger.warning('Engram cudaHostUnregister raised (%s); keeping registration state intact.', exc)
+            return False
+
+        if rc != 0:
+            if not finalizing and logger is not None:
+                err = cudart.cudaGetErrorString(rc).decode('utf-8', errors='replace')
+                if hasattr(cudart, 'cudaGetLastError'):
+                    cudart.cudaGetLastError()
+                logger.warning(
+                    'Engram cudaHostUnregister failed (rc=%d: %s); keeping registration state intact.',
+                    rc,
+                    err,
+                )
+            return False
+
         self._registered_host_ptr = None
         self._registered_dev_ptr = None
         self._cudart = None
         self._uva_device = None
-        if host_ptr is not None and cudart is not None:
-            finalizing = sys is None or sys.is_finalizing()
-            if not finalizing and torch is not None and torch.cuda.is_initialized():
-                try:
-                    torch.cuda.synchronize(uva_dev)
-                except Exception:
-                    pass
-            try:
-                rc = cudart.cudaHostUnregister(ctypes.c_void_p(host_ptr))
-                if rc != 0 and not finalizing and logger is not None:
-                    err = cudart.cudaGetErrorString(rc).decode('utf-8', errors='replace')
-                    logger.warning('Engram cudaHostUnregister failed (rc=%d: %s).', rc, err)
-            except Exception:
-                pass
+        return True
+
+    def close(self) -> None:
+        """Unregister UVA (strictly before ``mm.close()``) and close the mapping (idempotent)."""
+        if _PERSISTENT_CACHE_LOCK is not None:
+            with _PERSISTENT_CACHE_LOCK:
+                self._in_use = False
+                cache_key = self._cache_key
+                if cache_key is not None:
+                    entry = _PERSISTENT_CPU_SHM_CACHE.get(cache_key)
+                    if entry is not None and entry[0] is self:
+                        _PERSISTENT_CPU_SHM_CACHE.pop(cache_key, None)
+                    self._cache_key = None
+        else:
+            self._in_use = False
+            self._cache_key = None
+
+        finalizing = sys is None or sys.is_finalizing()
+        unreg_ok = self.unregister_uva()
+        if not unreg_ok and not finalizing:
+            if logger is not None:
+                logger.warning('Skipping Engram shm mmap close because cudaHostUnregister failed; retry close() later.')
+            return
+
         mm = self._mm
         self._mm = None
         if mm is not None:
             try:
                 mm.close()
             except BufferError:
-                if logger is not None:
-                    logger.debug('Deferred closing Engram shm mmap because exported tensor views remain.')
+                if gc is not None:
+                    gc.collect()
+                try:
+                    mm.close()
+                except BufferError:
+                    # Keep reference so a subsequent close() or GC finalizer completes closure.
+                    self._mm = mm
+                    if logger is not None:
+                        logger.debug('Deferred closing Engram shm mmap because exported tensor views remain.')
         if not self.unlinked:
             self.unlinked = True
             try:
@@ -287,6 +379,85 @@ class ShmTableHandle:
             self.close()
         except Exception:
             pass
+
+
+def park_persistent_cpu_shm_handle(handle: ShmTableHandle) -> None:
+    """Mark a cached frozen CPU ``ShmTableHandle`` as parked/reusable across ``sleep(2)``."""
+    with _PERSISTENT_CACHE_LOCK:
+        handle._in_use = False
+        key = handle._cache_key
+        if key is not None and handle._mm is not None and not getattr(handle._mm, 'closed', False):
+            if key not in _PERSISTENT_CPU_SHM_CACHE:
+                _PERSISTENT_CPU_SHM_CACHE[key] = (
+                    handle,
+                    handle._weight_bytes,
+                    handle._scale_offset,
+                    handle._total_bytes,
+                )
+
+
+def evict_persistent_cpu_shm_handle(
+    cache_key: tuple[str, str, int, int] | None,
+    handle: ShmTableHandle | None = None,
+) -> None:
+    """Detach ``handle`` from ``_PERSISTENT_CPU_SHM_CACHE`` without closing it (e.g. on online mutation)."""
+    with _PERSISTENT_CACHE_LOCK:
+        key = cache_key or (handle._cache_key if handle is not None else None)
+        if key is not None:
+            entry = _PERSISTENT_CPU_SHM_CACHE.get(key)
+            if entry is not None and (handle is None or entry[0] is handle):
+                _PERSISTENT_CPU_SHM_CACHE.pop(key, None)
+        if handle is not None:
+            handle._cache_key = None
+
+
+def release_persistent_cpu_shm_handle(
+    cache_key: tuple[str, str, int, int] | None,
+    handle: ShmTableHandle | None = None,
+) -> None:
+    """Remove and hard-close a cached CPU ``ShmTableHandle``."""
+    target = handle
+    with _PERSISTENT_CACHE_LOCK:
+        if cache_key is not None:
+            entry = _PERSISTENT_CPU_SHM_CACHE.get(cache_key)
+            if entry is not None:
+                cached_handle = entry[0]
+                if handle is None:
+                    if not cached_handle._in_use:
+                        _PERSISTENT_CPU_SHM_CACHE.pop(cache_key, None)
+                        cached_handle._cache_key = None
+                        target = cached_handle
+                elif cached_handle is handle:
+                    _PERSISTENT_CPU_SHM_CACHE.pop(cache_key, None)
+                    cached_handle._cache_key = None
+        if target is not None:
+            target._cache_key = None
+            target._in_use = False
+    if target is not None:
+        target.close()
+
+
+def clear_persistent_engram_shm_cache(*, include_in_use: bool = False) -> None:
+    """Hard-close cached CPU ``/dev/shm`` Engram table handles (parked-only by default).
+
+    When ``include_in_use=False`` (default), handles actively claimed by a live model
+    (``handle._in_use is True``) are left untouched so releasing one model never closes
+    another live model's mapping. Pass ``include_in_use=True`` only at process teardown.
+    """
+    to_close: list[ShmTableHandle] = []
+    with _PERSISTENT_CACHE_LOCK:
+        for key, entry in list(_PERSISTENT_CPU_SHM_CACHE.items()):
+            handle = entry[0]
+            if include_in_use or not handle._in_use:
+                _PERSISTENT_CPU_SHM_CACHE.pop(key, None)
+                handle._cache_key = None
+                handle._in_use = False
+                to_close.append(handle)
+    for handle in to_close:
+        handle.close()
+
+
+atexit.register(clear_persistent_engram_shm_cache, include_in_use=True)
 
 
 def _validate_shard_name(shard_name: str) -> None:
@@ -508,6 +679,87 @@ def unwrap_dist_group(tp_group, prefer_cpu: bool = False):
     return tp_group, dist.get_world_size(group=tp_group), dist.get_rank(group=tp_group)
 
 
+def _read_host_shm_namespace(shm_dir: str) -> tuple[str, int]:
+    """Identify this rank's host + ``shm_dir`` filesystem namespace ``(boot_id, st_dev)``."""
+    boot_id = ''
+    try:
+        with open('/proc/sys/kernel/random/boot_id', encoding='utf-8') as f:
+            boot_id = f.read().strip()
+    except OSError:
+        boot_id = ''
+    if not boot_id:
+        boot_id = socket.gethostname()
+    os.makedirs(shm_dir, exist_ok=True)
+    st_dev = int(os.stat(shm_dir).st_dev)
+    return (boot_id, st_dev)
+
+
+def _get_world_cpu_group():
+    """Return a full-world Gloo group when available, else ``dist.group.WORLD``."""
+    try:
+        from lmdeploy.pytorch.distributed import get_dist_manager
+        dist_ctx = get_dist_manager().current_context()
+        cpu_pg = getattr(dist_ctx, 'cpu_group', None)
+        if cpu_pg is not None and dist.get_world_size(group=cpu_pg) == dist.get_world_size():
+            return cpu_pg
+    except Exception:
+        pass
+    return dist.group.WORLD
+
+
+def clear_local_host_cpu_group_cache() -> None:
+    """Drop cached intra-node Gloo subgroup references (for tests or dist teardown)."""
+    global _LOCAL_HOST_CPU_GROUP_WORLD
+    with _LOCAL_HOST_CPU_GROUP_LOCK:
+        _LOCAL_HOST_CPU_GROUP_WORLD = None
+        _LOCAL_HOST_CPU_GROUP_CACHE.clear()
+
+
+def get_local_host_cpu_group(shm_dir: str = '/dev/shm', fallback_group=None):
+    """Return a cached intra-node Gloo subgroup for ranks sharing ``(boot_id, shm_dir.st_dev)``.
+
+    Must be called collectively by all global ranks when ``torch.distributed`` is initialized
+    with ``world_size > 1``. Returns ``fallback_group`` when distributed is uninitialized or
+    single-rank.
+    """
+    global _LOCAL_HOST_CPU_GROUP_WORLD
+    if not dist.is_initialized():
+        return fallback_group
+    global_ws = dist.get_world_size()
+    if global_ws <= 1:
+        return fallback_group
+
+    ns_key = _read_host_shm_namespace(shm_dir)
+    world_obj = dist.group.WORLD
+    with _LOCAL_HOST_CPU_GROUP_LOCK:
+        if _LOCAL_HOST_CPU_GROUP_WORLD is not world_obj:
+            _LOCAL_HOST_CPU_GROUP_WORLD = world_obj
+            _LOCAL_HOST_CPU_GROUP_CACHE.clear()
+        cached = _LOCAL_HOST_CPU_GROUP_CACHE.get(ns_key)
+        if cached is not None:
+            try:
+                if dist.get_world_size(group=cached) >= 1:
+                    return cached
+            except Exception:
+                _LOCAL_HOST_CPU_GROUP_CACHE.pop(ns_key, None)
+
+    world_pg = _get_world_cpu_group()
+    gathered: list[tuple[str, int] | None] = [None] * global_ws
+    dist.all_gather_object(gathered, ns_key, group=world_pg)
+
+    groups_by_ns: dict[tuple[str, int], list[int]] = {}
+    for global_rank, key in enumerate(gathered):
+        assert key is not None
+        groups_by_ns.setdefault(key, []).append(global_rank)
+    rank_groups = sorted((sorted(ranks) for ranks in groups_by_ns.values()), key=lambda g: g[0])
+
+    cur_subgroup, _ = dist.new_subgroups_by_enumeration(rank_groups, backend='gloo')
+    with _LOCAL_HOST_CPU_GROUP_LOCK:
+        _LOCAL_HOST_CPU_GROUP_WORLD = world_obj
+        _LOCAL_HOST_CPU_GROUP_CACHE[ns_key] = cur_subgroup
+    return cur_subgroup
+
+
 def _broadcast_run_id(pg, rank: int, world_size: int) -> str:
     if pg is None or world_size <= 1:
         return uuid.uuid4().hex[:12]
@@ -523,9 +775,11 @@ def _resolve_chunk_bytes(chunk_bytes: int | None) -> int:
         if chunk_bytes <= 0:
             raise ValueError(f'chunk_bytes must be positive, got {chunk_bytes}')
         return chunk_bytes
-    env_mb = os.getenv('LMDEPLOY_ENGRAM_CHUNK_MB')
-    if env_mb:
-        return max(1, int(env_mb)) * 1024 * 1024
+    env_mb = _read_env_setting('engram_chunk_mb', 'LMDEPLOY_ENGRAM_CHUNK_MB', None, lambda s: s.strip())
+    if env_mb is not None and env_mb != '':
+        mb_val = int(env_mb)
+        if mb_val > 0:
+            return mb_val * 1024 * 1024
     return _DEFAULT_CHUNK_BYTES
 
 
@@ -703,6 +957,19 @@ def _validate_tensor_loc(loc: TensorLocation, name: str, expected_dtype: str, ex
         raise ValueError(f'Byte-length mismatch for {name}: header says {loc.nbytes}, expected {expected_nbytes}')
 
 
+def _check_shm_free_space(shm_dir: str, shm_name: str, total_bytes: int) -> None:
+    st = os.statvfs(shm_dir)
+    avail_bytes = int(st.f_bavail) * int(st.f_frsize)
+    if avail_bytes < total_bytes:
+        req_gib = total_bytes / (1024**3)
+        avail_gib = avail_bytes / (1024**3)
+        raise RuntimeError(
+            f'Insufficient free space in {shm_dir!r} for Engram table {shm_name}: '
+            f'required {req_gib:.2f} GiB ({total_bytes} bytes), '
+            f'available {avail_gib:.2f} GiB ({avail_bytes} bytes).'
+        )
+
+
 def _open_shared_shm(
     shm_dir: str,
     shm_name: str,
@@ -717,12 +984,28 @@ def _open_shared_shm(
     unlinked = False
     fd = -1
     try:
+        rank0_exc: BaseException | None = None
+        rank0_err: str | None = None
         if rank == 0:
-            fd = os.open(shm_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            created = True
-            os.ftruncate(fd, total_bytes)
+            try:
+                _check_shm_free_space(shm_dir, shm_name, total_bytes)
+                fd = os.open(shm_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                created = True
+                os.ftruncate(fd, total_bytes)
+            except BaseException as exc:
+                if pg is not None and world_size > 1:
+                    rank0_exc = exc
+                    rank0_err = f'{type(exc).__name__}: {exc}'
+                else:
+                    raise
         if pg is not None and world_size > 1:
-            dist.barrier(group=pg)
+            status: list[str | None] = [rank0_err if rank == 0 else None]
+            src = 0 if pg is dist.group.WORLD else dist.get_global_rank(pg, 0)
+            dist.broadcast_object_list(status, src=src, group=pg)
+            if status[0] is not None:
+                if rank0_exc is not None:
+                    raise rank0_exc
+                raise RuntimeError(f'Rank 0 failed to allocate Engram shm {shm_path}: {status[0]}')
         if rank != 0:
             fd = os.open(shm_path, os.O_RDWR)
         mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_WRITE)
@@ -748,6 +1031,131 @@ def _open_shared_shm(
             except FileNotFoundError:
                 pass
         raise
+
+
+def _gather_bool_consensus(flag: bool, pg, world_size: int) -> bool:
+    """Return True iff ``flag`` is True on every rank in ``pg`` (and globally if multi-node)."""
+    agreed = bool(flag)
+    if pg is not None and world_size > 1:
+        gathered: list[bool] = [False] * world_size
+        dist.all_gather_object(gathered, agreed, group=pg)
+        agreed = all(gathered)
+    if dist.is_initialized() and dist.get_world_size() > world_size:
+        global_pg = _get_world_cpu_group()
+        global_ws = dist.get_world_size(group=global_pg)
+        global_gathered: list[bool] = [False] * global_ws
+        dist.all_gather_object(global_gathered, agreed, group=global_pg)
+        agreed = all(global_gathered)
+    return agreed
+
+
+def _uva_device_matches(handle: ShmTableHandle, device: torch.device | str | None) -> bool:
+    if not handle.has_uva or handle._uva_device is None:
+        return False
+    if device is None:
+        if not torch.cuda.is_available():
+            return False
+        return handle._uva_device.index == torch.cuda.current_device()
+    req = torch.device(device)
+    if req.type != 'cuda':
+        return False
+    req_idx = req.index if req.index is not None else (torch.cuda.current_device() if torch.cuda.is_available() else 0)
+    return handle._uva_device.index == req_idx
+
+
+def _check_cuda_free_memory(
+    target_device: torch.device,
+    required_bytes: int,
+    layer_id: int,
+    world_size: int,
+    rank: int,
+) -> None:
+    """Raise ``ValueError`` if ``required_bytes`` cannot fit in free HBM on ``target_device``."""
+    if target_device.type != 'cuda' or not torch.cuda.is_available():
+        return
+    dev_idx = target_device.index if target_device.index is not None else torch.cuda.current_device()
+    free_mem, total_mem = torch.cuda.mem_get_info(dev_idx)
+    try:
+        cached_reusable = max(0, int(torch.cuda.memory_reserved(dev_idx)) - int(torch.cuda.memory_allocated(dev_idx)))
+    except Exception:
+        cached_reusable = 0
+    avail_mem = int(free_mem) + cached_reusable
+    if required_bytes > avail_mem:
+        raise ValueError(
+            f'Engram layer {layer_id} GPU shard ({required_bytes / (1024**3):.2f} GiB for '
+            f'attn_tp={world_size}, rank={rank}) exceeds device {target_device} free memory '
+            f'({avail_mem / (1024**3):.2f} GiB free / {int(total_mem) / (1024**3):.2f} GiB total). '
+            f'Use LMDEPLOY_ENGRAM_PLACEMENT=cpu or increase attn_tp.'
+        )
+
+
+def _register_uva_with_consensus(
+    handle: ShmTableHandle,
+    weight_shape: tuple[int, int],
+    scale_shape: tuple[int, int],
+    scale_offset: int,
+    total_bytes: int,
+    device: torch.device | str | None,
+    pg,
+    rank: int,
+    world_size: int,
+) -> tuple[bool, float, float]:
+    """Coordinate UVA env consensus, fast parked-UVA rebind, or rank-serialized registration."""
+    local_want_uva = _cpu_uva_enabled()
+    want_uva = _gather_bool_consensus(local_want_uva, pg, world_size)
+    if not want_uva:
+        if local_want_uva and (world_size > 1 or (dist.is_initialized() and dist.get_world_size() > 1)):
+            logger.warning(
+                'Engram CPU UVA disabled by cross-rank env consensus on rank %d '
+                '(at least one peer has LMDEPLOY_ENGRAM_CPU_UVA=0).',
+                rank,
+            )
+        if handle.has_uva:
+            handle.unregister_uva()
+        return False, 0.0, 0.0
+
+    # Fast path (0.0s): if every rank already has live parked UVA on the matching CUDA device,
+    # skip cudaHostRegister completely across sleep(2) -> wakeup rebuilds.
+    already_ok = _uva_device_matches(handle, device)
+    if handle.has_uva and not already_ok:
+        handle.unregister_uva()
+    if _gather_bool_consensus(already_ok, pg, world_size):
+        return True, 0.0, 0.0
+
+    uva_ok = False
+    uva_reg_s = 0.0
+    t_uva0 = time.perf_counter()
+    for r in range(world_size):
+        if rank == r:
+            try:
+                uva_ok, uva_reg_s = handle.register_uva(
+                    weight_shape,
+                    scale_shape,
+                    scale_offset,
+                    total_bytes,
+                    device=device,
+                )
+            except Exception as exc:
+                logger.warning('Engram rank %d register_uva raised (%s); falling back to CPU sync gather.', rank, exc)
+                uva_ok = False
+                uva_reg_s = 0.0
+        if pg is not None and world_size > 1:
+            dist.barrier(group=pg)
+    uva_total_s = time.perf_counter() - t_uva0
+
+    # Cross-rank UVA consensus: if ANY rank failed UVA, unregister on all ranks so every rank
+    # agrees on has_uva and never mixes CUDA-graph vs eager execution across collectives.
+    if not _gather_bool_consensus(uva_ok, pg, world_size):
+        if uva_ok or handle.has_uva:
+            logger.warning(
+                'Engram CPU UVA consensus fallback: peer rank failed UVA registration; '
+                'unregistering UVA on rank %d so all ranks agree.',
+                rank,
+            )
+            handle.unregister_uva()
+        uva_ok = False
+
+    return uva_ok, uva_reg_s, uva_total_s
 
 
 def load_engram_weights(
@@ -780,16 +1188,6 @@ def load_engram_weights(
         raise ValueError(f'head_dim ({head_dim}) must be divisible by block_size ({block_size})')
     scale_cols = head_dim // block_size
 
-    workers = _resolve_max_workers(max_workers, runai_config, is_s3=runai_uri is not None)
-    chunk_sz = _resolve_chunk_bytes(chunk_bytes)
-    client = s3_client if (s3_client is not None or runai_uri is None) else build_engram_s3_client(workers)
-
-    locs = resolve_engram_tensor_locs(model_path, (weight_name, scale_name), runai_uri=runai_uri, s3_client=client)
-    w_loc = locs[weight_name]
-    s_loc = locs[scale_name]
-    _validate_tensor_loc(w_loc, weight_name, 'F8_E4M3', (num_embeddings, head_dim))
-    _validate_tensor_loc(s_loc, scale_name, 'F8_E8M0', (num_embeddings, scale_cols))
-
     t_load0 = time.perf_counter()
     if placement == 'gpu':
         _, world_size, rank = unwrap_dist_group(tp_group, prefer_cpu=False)
@@ -799,6 +1197,17 @@ def load_engram_weights(
         vocab_end = vocab_start + part
         valid_end = min(vocab_end, num_embeddings)
         valid_rows = max(0, valid_end - vocab_start)
+        required_bytes = valid_rows * (head_dim + scale_cols)
+        _check_cuda_free_memory(target_device, required_bytes, layer_id, world_size, rank)
+
+        workers = _resolve_max_workers(max_workers, runai_config, is_s3=runai_uri is not None)
+        chunk_sz = _resolve_chunk_bytes(chunk_bytes)
+        client = s3_client if (s3_client is not None or runai_uri is None) else build_engram_s3_client(workers)
+        locs = resolve_engram_tensor_locs(model_path, (weight_name, scale_name), runai_uri=runai_uri, s3_client=client)
+        w_loc = locs[weight_name]
+        s_loc = locs[scale_name]
+        _validate_tensor_loc(w_loc, weight_name, 'F8_E4M3', (num_embeddings, head_dim))
+        _validate_tensor_loc(s_loc, scale_name, 'F8_E8M0', (num_embeddings, scale_cols))
 
         weight_u8 = torch.empty((part, head_dim), dtype=torch.uint8, device=target_device)
         scale_u8 = torch.empty((part, scale_cols), dtype=torch.uint8, device=target_device)
@@ -817,16 +1226,14 @@ def load_engram_weights(
             layer_id,
             rank,
             world_size,
-            (valid_rows * (head_dim + scale_cols)) / (1024**3),
+            required_bytes / (1024**3),
             time.perf_counter() - t_load0,
         )
         return weight_u8, scale_u8, vocab_start, vocab_end, None
 
-    # CPU placement: single shared /dev/shm mapping populated in parallel across ranks.
-    pg, world_size, rank = unwrap_dist_group(tp_group, prefer_cpu=True)
-    part = (num_embeddings + world_size - 1) // world_size
-    row_start = rank * part
-    row_end = min(row_start + part, num_embeddings)
+    # CPU placement: single shared /dev/shm mapping coordinated across the intra-node host CPU group.
+    local_group = get_local_host_cpu_group(shm_dir=shm_dir, fallback_group=tp_group)
+    pg, world_size, rank = unwrap_dist_group(local_group, prefer_cpu=True)
 
     page_size = os.sysconf('SC_PAGE_SIZE')
     weight_bytes = num_embeddings * head_dim
@@ -834,16 +1241,97 @@ def load_engram_weights(
     scale_offset = ((weight_bytes + page_size - 1) // page_size) * page_size
     total_bytes = max(page_size, scale_offset + scale_bytes)
 
-    source_id = runai_uri if runai_uri is not None else osp.realpath(model_path)
+    source_id = runai_uri.rstrip('/') if runai_uri is not None else osp.realpath(model_path)
+    cache_key = (source_id, weight_name, num_embeddings, head_dim)
+
+    # Atomically look up and claim cached CPU /dev/shm handle BEFORE opening S3 or local shard files.
+    cached_handle: ShmTableHandle | None = None
+    with _PERSISTENT_CACHE_LOCK:
+        entry = _PERSISTENT_CPU_SHM_CACHE.get(cache_key)
+        if entry is not None:
+            c_handle, c_w_bytes, c_s_off, c_total = entry
+            if (c_handle._mm is not None and not getattr(c_handle._mm, 'closed', False) and not c_handle._in_use
+                    and c_w_bytes == weight_bytes and c_s_off == scale_offset and c_total == total_bytes):
+                c_handle._in_use = True
+                cached_handle = c_handle
+
+    if pg is not None and world_size > 1:
+        cache_hits: list[bool] = [False] * world_size
+        dist.all_gather_object(cache_hits, cached_handle is not None, group=pg)
+        if not all(cache_hits):
+            if cached_handle is not None:
+                release_persistent_cpu_shm_handle(cache_key, cached_handle)
+                cached_handle = None
+
+    if cached_handle is not None:
+        assert cached_handle._mm is not None
+        cached_handle._shm_pg = pg
+        cached_handle._shm_rank = rank
+        cached_handle._shm_world_size = world_size
+        full_u8: torch.Tensor | None = None
+        weight_u8: torch.Tensor | None = None
+        scale_u8: torch.Tensor | None = None
+        try:
+            full_u8 = torch.frombuffer(cached_handle._mm, dtype=torch.uint8)
+            weight_u8 = full_u8[:weight_bytes].view(num_embeddings, head_dim)
+            scale_u8 = full_u8[scale_offset:scale_offset + scale_bytes].view(num_embeddings, scale_cols)
+            uva_ok, uva_reg_s, uva_total_s = _register_uva_with_consensus(
+                cached_handle,
+                (num_embeddings, head_dim),
+                (num_embeddings, scale_cols),
+                scale_offset,
+                total_bytes,
+                device,
+                pg,
+                rank,
+                world_size,
+            )
+        except BaseException:
+            full_u8 = None
+            weight_u8 = None
+            scale_u8 = None
+            with _PERSISTENT_CACHE_LOCK:
+                cached_handle._in_use = False
+            raise
+        if rank == 0:
+            logger.info(
+                'Reused cached Engram layer %d (cpu shm, %.2f GiB, %d rank(s)) in %.2fs '
+                '(UVA=%s, rank0_reg=%.2fs, all_reg=%.2fs).',
+                layer_id,
+                (weight_bytes + scale_bytes) / (1024**3),
+                world_size,
+                time.perf_counter() - t_load0,
+                uva_ok,
+                uva_reg_s,
+                uva_total_s,
+            )
+        return weight_u8, scale_u8, 0, num_embeddings, cached_handle
+
+    workers = _resolve_max_workers(max_workers, runai_config, is_s3=runai_uri is not None)
+    chunk_sz = _resolve_chunk_bytes(chunk_bytes)
+    client = s3_client if (s3_client is not None or runai_uri is None) else build_engram_s3_client(workers)
+    locs = resolve_engram_tensor_locs(model_path, (weight_name, scale_name), runai_uri=runai_uri, s3_client=client)
+    w_loc = locs[weight_name]
+    s_loc = locs[scale_name]
+    _validate_tensor_loc(w_loc, weight_name, 'F8_E4M3', (num_embeddings, head_dim))
+    _validate_tensor_loc(s_loc, scale_name, 'F8_E8M0', (num_embeddings, scale_cols))
+
+    part = (num_embeddings + world_size - 1) // world_size
+    row_start = rank * part
+    row_end = min(row_start + part, num_embeddings)
+
     ckpt_hash = hashlib.sha256(f'{source_id}\0{weight_name}'.encode()).hexdigest()[:12]
     run_id = _broadcast_run_id(pg, rank, world_size)
     shm_name = f'lmdeploy_v41_engram_{ckpt_hash}_L{layer_id}_{run_id}.bin'
     handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
     assert handle._mm is not None
+    handle._shm_pg = pg
+    handle._shm_rank = rank
+    handle._shm_world_size = world_size
 
-    uva_ok = False
-    uva_reg_s = 0.0
-    uva_total_s = 0.0
+    full_u8 = None
+    weight_u8 = None
+    scale_u8 = None
     try:
         if hasattr(mmap, 'MADV_SEQUENTIAL'):
             try:
@@ -871,23 +1359,42 @@ def load_engram_weights(
 
         # Rank-serialized cudaHostRegister after all rows are faulted and file is unlinked
         # avoids kernel mmap_lock contention across concurrent ranks on the same shm inode.
-        if _cpu_uva_enabled():
-            t_uva0 = time.perf_counter()
-            for r in range(world_size):
-                if rank == r:
-                    uva_ok, uva_reg_s = handle.register_uva(
-                        (num_embeddings, head_dim),
-                        (num_embeddings, scale_cols),
-                        scale_offset,
-                        total_bytes,
-                        device=device,
-                    )
-                if pg is not None and world_size > 1:
-                    dist.barrier(group=pg)
-            uva_total_s = time.perf_counter() - t_uva0
+        uva_ok, uva_reg_s, uva_total_s = _register_uva_with_consensus(
+            handle,
+            (num_embeddings, head_dim),
+            (num_embeddings, scale_cols),
+            scale_offset,
+            total_bytes,
+            device,
+            pg,
+            rank,
+            world_size,
+        )
     except BaseException:
+        # Drop exported mmap tensor views before close() so mm.close() never hits BufferError.
+        full_u8 = None
+        weight_u8 = None
+        scale_u8 = None
         handle.close()
         raise
+
+    handle._weight_bytes = weight_bytes
+    handle._scale_offset = scale_offset
+    handle._total_bytes = total_bytes
+    stale_to_close: ShmTableHandle | None = None
+    with _PERSISTENT_CACHE_LOCK:
+        handle._in_use = True
+        existing = _PERSISTENT_CPU_SHM_CACHE.get(cache_key)
+        if existing is None or existing[0]._mm is None or getattr(existing[0]._mm, 'closed', False):
+            handle._cache_key = cache_key
+            _PERSISTENT_CPU_SHM_CACHE[cache_key] = (handle, weight_bytes, scale_offset, total_bytes)
+        elif not existing[0]._in_use:
+            stale_to_close = existing[0]
+            stale_to_close._cache_key = None
+            handle._cache_key = cache_key
+            _PERSISTENT_CPU_SHM_CACHE[cache_key] = (handle, weight_bytes, scale_offset, total_bytes)
+    if stale_to_close is not None:
+        stale_to_close.close()
 
     if rank == 0:
         logger.info(

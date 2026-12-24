@@ -18,6 +18,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.distributed import DistGroup
 from lmdeploy.pytorch.models.deepseek_v41.engram import (
     EngramHasher,
@@ -27,7 +28,11 @@ from lmdeploy.pytorch.models.deepseek_v41.engram import (
     is_prime,
 )
 from lmdeploy.pytorch.models.deepseek_v41.engram_loader import (
+    _PERSISTENT_CPU_SHM_CACHE,
     build_engram_s3_client,
+    clear_local_host_cpu_group_cache,
+    clear_persistent_engram_shm_cache,
+    get_local_host_cpu_group,
     load_engram_weights,
     resolve_engram_tensor_locs,
     unwrap_dist_group,
@@ -1007,23 +1012,48 @@ def test_shm_handle_close_sleep_wakeup_unregister_order(tmp_path, monkeypatch):
 
     class _SpyMmap:
 
+        @property
+        def closed(self):
+            return real_mm.closed
+
         def close(self):
             order.append('close')
             return real_mm.close()
 
     handle._cudart = _SpyCudart()
     handle._mm = _SpyMmap()
+    # Level-2 sleep keeps UVA registration ALIVE while parked for 0.0s RL wakeup!
     mod.on_sleep(2)
-    assert order == ['unregister', 'close']
-    # Idempotent second close
-    handle.close()
-    assert order == ['unregister', 'close']
+    assert order == []
+    assert handle.has_uva and not real_mm.closed
     assert not mod.store.is_loaded and not mod.store.has_uva
 
-    mod.on_wakeup()
+    # Wakeup rebinds parked UVA in 0.0s: ZERO disk/S3 reads and ZERO cudaHostRegister calls!
+    handle._mm = real_mm
+    with patch(
+            'lmdeploy.pytorch.models.deepseek_v41.engram_loader.resolve_engram_tensor_locs',
+            side_effect=AssertionError('sleep(2) wakeup must hit persistent shm cache with 0 disk/S3 reads'),
+    ), patch.object(
+            handle,
+            'register_uva',
+            side_effect=AssertionError('sleep(2) wakeup must reuse live parked UVA without re-registering'),
+    ):
+        mod.on_wakeup()
     assert mod.store.is_loaded and mod.store.has_uva
+    assert mod.store._shm_handle is handle
     assert torch.equal(mod.store.lookup(idx, out_dtype=torch.bfloat16), ref)
-    mod.store.close()
+
+    # Hard release unregisters UVA strictly before closing mmap (idempotent).
+    order.clear()
+    handle._mm = _SpyMmap()
+    mod.on_release()
+    assert order == ['unregister', 'close']
+    assert real_mm.closed
+    # Idempotent second close / release
+    handle.close()
+    mod.on_release()
+    assert order == ['unregister', 'close']
+    assert not mod.store.is_loaded and not mod.store.has_uva
     torch.cuda.synchronize()
     assert list(shm_dir.iterdir()) == []
 
@@ -1123,6 +1153,835 @@ def test_two_rank_shared_unlinked_shm_uva(tmp_path):
     assert list(shm_dir.iterdir()) == []
 
 
+def test_get_local_host_cpu_group_grouping_and_cache(tmp_path):
+    clear_local_host_cpu_group_cache()
+    fallback = object()
+    with patch('torch.distributed.is_initialized', return_value=False):
+        assert get_local_host_cpu_group(str(tmp_path), fallback_group=fallback) is fallback
+
+    with patch('torch.distributed.is_initialized', return_value=True), \
+            patch('torch.distributed.get_world_size', return_value=1):
+        assert get_local_host_cpu_group(str(tmp_path), fallback_group=fallback) is fallback
+
+    fake_world_1 = object()
+    fake_world_2 = object()
+    fake_pg_1 = object()
+    fake_pg_2 = object()
+    seen_groups: list[list[list[int]]] = []
+    seen_backends: list[str | None] = []
+    gathered_namespaces = [('nodeA', 10), ('nodeB', 20), ('nodeA', 10), ('nodeB', 20)]
+
+    def _fake_all_gather(out_list, obj, group=None):
+        out_list[:] = gathered_namespaces
+
+    def _fake_new_subgroups(rank_groups, backend=None, **kwargs):
+        seen_groups.append(rank_groups)
+        seen_backends.append(backend)
+        pg = fake_pg_1 if len(seen_groups) == 1 else fake_pg_2
+        return pg, [pg]
+
+    def _fake_ws(group=None):
+        return 2 if group in (fake_pg_1, fake_pg_2) else 4
+
+    with patch('torch.distributed.is_initialized', return_value=True), \
+            patch('torch.distributed.get_world_size', side_effect=_fake_ws), \
+            patch('torch.distributed.group', SimpleNamespace(WORLD=fake_world_1)), \
+            patch('lmdeploy.pytorch.models.deepseek_v41.engram_loader._read_host_shm_namespace',
+                  return_value=('nodeA', 10)), \
+            patch('torch.distributed.all_gather_object', side_effect=_fake_all_gather) as mock_ag, \
+            patch('torch.distributed.new_subgroups_by_enumeration', side_effect=_fake_new_subgroups):
+        pg = get_local_host_cpu_group(str(tmp_path), fallback_group=fallback)
+        assert pg is fake_pg_1
+        assert seen_groups == [[[0, 2], [1, 3]]]
+        assert seen_backends == ['gloo']
+        assert mock_ag.call_count == 1
+        # Second call hits cache without running collectives.
+        assert get_local_host_cpu_group(str(tmp_path), fallback_group=fallback) is fake_pg_1
+        assert len(seen_groups) == 1 and mock_ag.call_count == 1
+
+    # New WORLD process group invalidates cache cleanly.
+    with patch('torch.distributed.is_initialized', return_value=True), \
+            patch('torch.distributed.get_world_size', side_effect=_fake_ws), \
+            patch('torch.distributed.group', SimpleNamespace(WORLD=fake_world_2)), \
+            patch('lmdeploy.pytorch.models.deepseek_v41.engram_loader._read_host_shm_namespace',
+                  return_value=('nodeA', 10)), \
+            patch('torch.distributed.all_gather_object', side_effect=_fake_all_gather), \
+            patch('torch.distributed.new_subgroups_by_enumeration', side_effect=_fake_new_subgroups):
+        pg2 = get_local_host_cpu_group(str(tmp_path), fallback_group=fallback)
+        assert pg2 is fake_pg_2
+        assert len(seen_groups) == 2
+    clear_local_host_cpu_group_cache()
 
 
+def test_shm_free_space_check_and_gpu_mem_check(tmp_path):
+    _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    shm_dir = tmp_path / 'shm_space'
+    shm_dir.mkdir()
 
+    fake_vfs = SimpleNamespace(f_bavail=1, f_frsize=512)  # 512 bytes available < table bytes
+    with patch('os.statvfs', return_value=fake_vfs):
+        with pytest.raises(RuntimeError, match='Insufficient free space'):
+            load_engram_weights(
+                str(tmp_path),
+                w_name,
+                s_name,
+                num_embeddings=128,
+                head_dim=64,
+                block_size=32,
+                layer_id=1,
+                placement='cpu',
+                shm_dir=str(shm_dir),
+            )
+    assert list(shm_dir.iterdir()) == []
+
+    # GPU free-memory guard for placement='gpu' (uses mem_get_info free HBM, not just total_memory).
+    with patch('torch.cuda.is_available', return_value=True), \
+            patch('torch.cuda.current_device', return_value=0), \
+            patch('torch.cuda.mem_get_info', return_value=(1024, 140 * 1024**3)), \
+            patch('torch.cuda.memory_reserved', return_value=0), \
+            patch('torch.cuda.memory_allocated', return_value=0):
+        with pytest.raises(ValueError, match='free memory'):
+            load_engram_weights(
+                str(tmp_path),
+                w_name,
+                s_name,
+                num_embeddings=128,
+                head_dim=64,
+                block_size=32,
+                layer_id=1,
+                placement='gpu',
+                device='cuda:0',
+            )
+
+
+def test_parked_uva_rebind_and_unregister_failure_keeps_state(tmp_path, monkeypatch):
+    """CPU-runnable verification of 0s parked-UVA rebind, UVA-off unregister, and unregister rc!=0 state retention."""
+    clear_persistent_engram_shm_cache()
+    _write_synthetic_ckpt(tmp_path, num_rows=64, head_dim=64, layer_id=1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(64, ),
+        primes=(((16, 16), (16, 16)), ),
+        n_heads=2,
+        head_dim=64,
+    )
+    shm_dir = tmp_path / 'shm_uva_cpu'
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+    mod = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cpu', placement='cpu')
+    mod.load_embed_from_source(str(tmp_path), device='cpu', shm_dir=str(shm_dir), chunk_bytes=512)
+    handle = mod.store._shm_handle
+    assert handle is not None and handle._mm is not None
+    raw_mm = handle._mm
+
+    # Attach synthetic live UVA state + spy cudart (works without CUDA hardware).
+    unreg_calls: list[int] = []
+    fail_rc = [0]
+
+    class _FakeCudart:
+
+        def cudaHostUnregister(self, ptr):
+            unreg_calls.append(int(ptr.value))
+            return fail_rc[0]
+
+        def cudaGetErrorString(self, rc):
+            return f'err_{rc}'.encode()
+
+        def cudaGetLastError(self):
+            return 0
+
+    handle._cudart = _FakeCudart()
+    handle._registered_host_ptr = 0x1234000
+    handle._registered_dev_ptr = 0x1234000
+    handle._uva_device = torch.device('cuda:0')
+    handle.uva_weight = torch.empty((64, 64), dtype=torch.uint8)
+    handle.uva_scale = torch.empty((64, 2), dtype=torch.uint8)
+
+    # 1. sleep(2) keeps UVA alive on the parked handle (zero cudaHostUnregister calls!).
+    mod.on_sleep(2)
+    assert unreg_calls == []
+    assert handle.has_uva and handle._registered_host_ptr == 0x1234000
+    assert not raw_mm.closed
+
+    # 2. Cache hit with LMDEPLOY_ENGRAM_CPU_UVA=1 & matching cuda:0 skips register_uva completely (0.0s rebind!).
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    with patch.object(handle, 'register_uva', side_effect=AssertionError('must skip register_uva on parked UVA hit')):
+        lw, ls, _, _, h2 = load_engram_weights(
+            str(tmp_path),
+            w_name,
+            s_name,
+            num_embeddings=64,
+            head_dim=64,
+            block_size=32,
+            layer_id=1,
+            placement='cpu',
+            device='cuda:0',
+            shm_dir=str(shm_dir),
+            chunk_bytes=512,
+        )
+    assert h2 is handle and handle.has_uva and unreg_calls == []
+    mod.store.set_tables(lw, ls, 0, 64, h2)
+    del lw, ls, h2
+
+    # 3. Park again, then wakeup with LMDEPLOY_ENGRAM_CPU_UVA=0 cleanly unregisters parked UVA.
+    mod.on_sleep(2)
+    assert unreg_calls == []
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+    lw2, ls2, _, _, h3 = load_engram_weights(
+        str(tmp_path),
+        w_name,
+        s_name,
+        num_embeddings=64,
+        head_dim=64,
+        block_size=32,
+        layer_id=1,
+        placement='cpu',
+        device='cuda:0',
+        shm_dir=str(shm_dir),
+        chunk_bytes=512,
+    )
+    assert h3 is handle and not handle.has_uva and unreg_calls == [0x1234000]
+    mod.store.set_tables(lw2, ls2, 0, 64, h3)
+    del lw2, ls2, h3
+
+    # 4. If cudaHostUnregister returns non-zero rc, registration state & mmap are kept intact for retry.
+    handle._cudart = _FakeCudart()
+    handle._registered_host_ptr = 0x5678000
+    handle._registered_dev_ptr = 0x5678000
+    handle._uva_device = torch.device('cuda:0')
+    handle.uva_weight = torch.empty((64, 64), dtype=torch.uint8)
+    handle.uva_scale = torch.empty((64, 2), dtype=torch.uint8)
+    fail_rc[0] = 4
+    mod.store.weight = None
+    mod.store.scale = None
+    mod.store.uva_weight = None
+    mod.store.uva_weight_fp8 = None
+    mod.store.uva_scale = None
+    assert handle.unregister_uva() is False
+    assert handle._registered_host_ptr == 0x5678000
+    handle.close()
+    assert not raw_mm.closed and handle._registered_host_ptr == 0x5678000
+
+    # Once cudaHostUnregister succeeds (rc=0), retry close() unregisters and closes mmap cleanly.
+    fail_rc[0] = 0
+    handle.close()
+    assert raw_mm.closed and handle._registered_host_ptr is None
+    mod.on_release()
+    assert len(_PERSISTENT_CPU_SHM_CACHE) == 0
+
+
+def test_persistent_cpu_shm_sleep2_zero_byte_reload_and_release(tmp_path):
+    clear_persistent_engram_shm_cache()
+    w_u8, s_u8, shard0, shard1, _ = _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(128, ),
+        primes=(((32, 32), (32, 32)), ),
+        n_heads=2,
+        head_dim=64,
+    )
+    calls: list[dict] = []
+    file_map = {
+        ('bkt', f'persist/{shard0}'): (tmp_path / shard0).read_bytes(),
+        ('bkt', f'persist/{shard1}'): (tmp_path / shard1).read_bytes(),
+    }
+    client = _make_fake_s3_client(file_map, calls)
+    shm_dir = tmp_path / 'shm_persist'
+    runai_uri = 's3://bkt/persist'
+
+    mod1 = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cpu', placement='cpu')
+    mod1.load_embed_from_source(
+        str(tmp_path),
+        runai_uri=runai_uri,
+        device='cpu',
+        chunk_bytes=512,
+        max_workers=2,
+        shm_dir=str(shm_dir),
+        s3_client=client,
+    )
+    initial_calls = len(calls)
+    assert initial_calls > 4
+    handle1 = mod1.store._shm_handle
+    assert handle1 is not None and handle1._mm is not None
+    raw_mm = handle1._mm
+    cache_key = handle1._cache_key
+    assert cache_key is not None and cache_key in _PERSISTENT_CPU_SHM_CACHE
+
+    # Level-2 sleep parks the handle without closing mmap or losing data.
+    mod1.on_sleep(2)
+    assert not mod1.store.is_loaded
+    assert mod1.store._shm_handle is None
+    assert not raw_mm.closed
+    assert cache_key in _PERSISTENT_CPU_SHM_CACHE
+
+    # Rebuilt model after sleep(2) reuses the cached handle with ZERO S3 calls.
+    mod2 = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cpu', placement='cpu')
+    mod2.load_embed_from_source(
+        str(tmp_path),
+        runai_uri=runai_uri,
+        device='cpu',
+        chunk_bytes=512,
+        max_workers=2,
+        shm_dir=str(shm_dir),
+        s3_client=client,
+    )
+    assert len(calls) == initial_calls
+    assert mod2.store._shm_handle is handle1
+    assert mod2.store.weight is not None and torch.equal(mod2.store.weight, w_u8)
+    assert mod2.store.scale is not None and torch.equal(mod2.store.scale, s_u8)
+
+    # Releasing while sleeping still hard-closes the parked handle and empties the cache.
+    mod2.on_sleep(2)
+    assert not raw_mm.closed
+    mod2.on_release()
+    assert raw_mm.closed
+    assert cache_key not in _PERSISTENT_CPU_SHM_CACHE
+
+    # Verify clear_persistent_engram_shm_cache hard-closes parked handles globally.
+    mod3 = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, 'cpu', placement='cpu')
+    mod3.load_embed_from_source(
+        str(tmp_path),
+        runai_uri=runai_uri,
+        device='cpu',
+        chunk_bytes=512,
+        max_workers=2,
+        shm_dir=str(shm_dir),
+        s3_client=client,
+    )
+    mm3 = mod3.store._shm_handle._mm
+    assert mm3 is not None
+    mod3.on_sleep(2)
+    assert not mm3.closed
+    clear_persistent_engram_shm_cache()
+    assert mm3.closed
+    assert len(_PERSISTENT_CPU_SHM_CACHE) == 0
+    assert list(shm_dir.iterdir()) == []
+
+
+def test_engram_online_update_frozen_and_trainable(tmp_path, monkeypatch):
+    clear_persistent_engram_shm_cache()
+    num_rows, head_dim = 256, 64
+    orig_w_u8, orig_s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(num_rows, ),
+        primes=(((64, 64), (64, 64)), ),
+        n_heads=2,
+        head_dim=head_dim,
+    )
+    dev = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+    shm_dir = tmp_path / 'shm_online'
+    mod_cpu = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+
+    new_w_u8 = torch.full((num_rows, head_dim), 0x38, dtype=torch.uint8)  # 1.0 in E4M3FN
+    new_s_u8 = torch.arange(num_rows, dtype=torch.uint8).unsqueeze(1).expand(num_rows, head_dim // 32).contiguous()
+    new_w_fp8 = new_w_u8.view(torch.float8_e4m3fn)
+    new_s_e8m0 = new_s_u8.view(torch.float8_e8m0fnu)
+
+    # Default frozen=True rejects online updates loudly.
+    monkeypatch.delenv('LMDEPLOY_V41_ENGRAM_FROZEN', raising=False)
+    with pytest.raises(RuntimeError, match='LMDEPLOY_V41_ENGRAM_FROZEN=0'):
+        mod_cpu.load_online_embed_tensor(w_name, new_w_fp8)
+
+    # Unloaded (empty_init=True) store with LMDEPLOY_V41_ENGRAM_FROZEN=0 allocates an owned non-cached table.
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+    with pytest.raises(ValueError, match='Unsupported dtype'):
+        mod_cpu.load_online_embed_tensor(w_name, torch.zeros((num_rows, head_dim), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match='Shape mismatch'):
+        mod_cpu.load_online_embed_tensor(w_name, new_w_fp8[:10])
+    with pytest.raises(ValueError, match='Unsupported Engram embedding tensor name'):
+        mod_cpu.load_online_embed_tensor('layers.1.engram.embed.unknown', new_w_fp8)
+    assert not mod_cpu.store.is_loaded  # validation errors must not allocate!
+
+    # R3-N01: Half-pair unloaded upload (embed.weight only) must leave store.is_loaded == False
+    # until embed.scale is also populated, and reuse the already-allocated partner buffer.
+    mod_cpu.load_online_embed_tensor(w_name, new_w_fp8)
+    assert mod_cpu.store.weight is not None and mod_cpu.store.scale is not None
+    assert not mod_cpu.store.is_loaded
+    with pytest.raises(RuntimeError, match='has not been loaded yet'):
+        mod_cpu.store.lookup(torch.zeros((2, 4), dtype=torch.int64))
+    half_w_ptr = mod_cpu.store.weight.data_ptr()
+    half_s_ptr = mod_cpu.store.scale.data_ptr()
+
+    mod_cpu.load_online_embed_tensor(s_name, new_s_e8m0)
+    assert mod_cpu.store.is_loaded and mod_cpu.store._shm_handle is None and mod_cpu.store._mutated_online
+    assert mod_cpu.store.weight.data_ptr() == half_w_ptr
+    assert mod_cpu.store.scale.data_ptr() == half_s_ptr
+    assert len(_PERSISTENT_CPU_SHM_CACHE) == 0
+    assert torch.equal(mod_cpu.store.weight, new_w_u8)
+    assert torch.equal(mod_cpu.store.scale, new_s_u8)
+    mod_cpu.on_release()
+
+    # Load frozen CPU /dev/shm table, mutate online -> must IMMEDIATELY evict from _PERSISTENT_CPU_SHM_CACHE
+    # and on sleep(2) hard-close so rebuilt models reload fresh checkpoint weights (not stale mutated bytes!).
+    mod_cpu.load_embed_from_source(str(tmp_path), device=dev, shm_dir=str(shm_dir), chunk_bytes=512)
+    assert mod_cpu.store.weight is not None and mod_cpu.store.scale is not None
+    shm_handle = mod_cpu.store._shm_handle
+    assert shm_handle is not None and shm_handle._mm is not None and shm_handle._cache_key in _PERSISTENT_CPU_SHM_CACHE
+    raw_mm = shm_handle._mm
+    orig_cache_key = shm_handle._cache_key
+    w_ptr = mod_cpu.store.weight.data_ptr()
+    s_ptr = mod_cpu.store.scale.data_ptr()
+    with torch.inference_mode():
+        mod_cpu.load_online_embed_tensor(w_name, new_w_fp8.to(dev))
+        mod_cpu.load_online_embed_tensor(s_name, new_s_e8m0.to(dev))
+    assert mod_cpu.store.weight.data_ptr() == w_ptr
+    assert mod_cpu.store.scale.data_ptr() == s_ptr
+    assert orig_cache_key not in _PERSISTENT_CPU_SHM_CACHE
+    assert mod_cpu.store._mutated_online
+    assert torch.equal(mod_cpu.store.weight, new_w_u8)
+    assert torch.equal(mod_cpu.store.scale, new_s_u8)
+    if torch.cuda.is_available() and mod_cpu.store.has_uva:
+        idx = torch.arange(256, dtype=torch.int64, device='cuda:0').view(64, 4)
+        out_f32 = mod_cpu.store.lookup(idx, out_dtype=torch.float32).view(256, head_dim)
+        ref = new_s_e8m0.float().repeat_interleave(32, dim=-1).to('cuda:0')
+        assert torch.equal(out_f32[:255], ref[:255])
+        assert torch.isnan(out_f32[255]).all()
+
+    # Sleep(2) must hard-close the mutated handle instead of parking it; fresh rebuild sees orig checkpoint bytes.
+    mod_cpu.on_sleep(2)
+    assert raw_mm.closed
+    assert orig_cache_key not in _PERSISTENT_CPU_SHM_CACHE
+    mod_rebuilt = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+    mod_rebuilt.load_embed_from_source(str(tmp_path), device=dev, shm_dir=str(shm_dir), chunk_bytes=512)
+    assert torch.equal(mod_rebuilt.store.weight, orig_w_u8)
+    assert torch.equal(mod_rebuilt.store.scale, orig_s_u8)
+    mod_rebuilt.on_release()
+
+    # GPU row-sharded empty_init auto-allocation + uneven shard (padding row at end must be zeroed).
+    num_odd = 101
+    layout_odd = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(num_odd, ),
+        primes=(((25, 25), (25, 26)), ),
+        n_heads=2,
+        head_dim=head_dim,
+    )
+    mod_gpu = V41Engram(1, 0, layout_odd, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='gpu')
+    upd_w = torch.randint(0, 256, (num_odd, head_dim), dtype=torch.uint8)
+    upd_s = torch.arange(num_odd, dtype=torch.uint8).unsqueeze(1).expand(num_odd, head_dim // 32).contiguous()
+    upd_s[-1, :] = 0xFF  # Ensure 0xFF byte survives untouched in valid rows.
+    upd_s[51, :] = 0x00  # Ensure 0x00 byte survives untouched in valid rows.
+    # Unloaded GPU store with attn_tp=(2, rank=1) auto-allocates [51, 102) shard cleanly,
+    # staying is_loaded == False after weight-only upload until scale is also provided (R3-N01).
+    with patch('lmdeploy.pytorch.models.deepseek_v41.engram.get_tp_world_rank', return_value=(2, 1)), \
+            torch.inference_mode():
+        mod_gpu.load_online_embed_tensor(w_name, upd_w.view(torch.float8_e4m3fn))
+        assert not mod_gpu.store.is_loaded
+        gw_ptr = mod_gpu.store.weight.data_ptr()
+        gs_ptr = mod_gpu.store.scale.data_ptr()
+        mod_gpu.load_online_embed_tensor(s_name, upd_s.view(torch.float8_e8m0fnu))
+    assert mod_gpu.store.is_loaded
+    assert mod_gpu.store.vocab_start_idx == 51 and mod_gpu.store.vocab_end_idx == 102
+    assert mod_gpu.store.weight.data_ptr() == gw_ptr
+    assert mod_gpu.store.scale.data_ptr() == gs_ptr
+    assert torch.equal(mod_gpu.store.weight[:50].cpu(), upd_w[51:101])
+    assert torch.equal(mod_gpu.store.scale[:50].cpu(), upd_s[51:101])
+    assert (mod_gpu.store.weight[50:] == 0).all()
+    assert (mod_gpu.store.scale[50:] == 0).all()
+
+    # R3-N06: Online update on sleep(1)-offloaded GPU Engram must raise before touching storage.
+    mod_gpu.on_sleep(1)
+    assert not mod_gpu.store.is_loaded and mod_gpu.store._offloaded_weight is not None
+    offloaded_snap = mod_gpu.store._offloaded_weight.clone()
+    with pytest.raises(RuntimeError, match=r'Cannot update offloaded GPU Engram table during sleep\(1\)'):
+        mod_gpu.load_online_embed_tensor(w_name, upd_w.view(torch.float8_e4m3fn))
+    assert torch.equal(mod_gpu.store._offloaded_weight, offloaded_snap)
+    mod_gpu.on_wakeup()
+    assert mod_gpu.store.is_loaded
+    mod_gpu.on_release()
+
+    # R3-N03: clear_persistent_engram_shm_cache(include_in_use=False) only closes idle parked handles
+    # and never tears down another live model's _in_use=True handle.
+    dir_live = tmp_path / 'ckpt_live'
+    dir_parked = tmp_path / 'ckpt_parked'
+    dir_live.mkdir()
+    dir_parked.mkdir()
+    _write_synthetic_ckpt(dir_live, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    _write_synthetic_ckpt(dir_parked, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    mod_live = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+    mod_parked = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+    mod_live.load_embed_from_source(str(dir_live), device=dev, shm_dir=str(shm_dir), chunk_bytes=512)
+    mod_parked.load_embed_from_source(str(dir_parked), device=dev, shm_dir=str(shm_dir), chunk_bytes=512)
+    h_live = mod_live.store._shm_handle
+    h_parked = mod_parked.store._shm_handle
+    assert h_live is not None and h_live._mm is not None and h_live._cache_key is not None
+    assert h_parked is not None and h_parked._mm is not None and h_parked._cache_key is not None
+    mm_live, mm_parked = h_live._mm, h_parked._mm
+    key_live, key_parked = h_live._cache_key, h_parked._cache_key
+    mod_parked.on_sleep(2)
+    assert not mm_parked.closed and key_parked in _PERSISTENT_CPU_SHM_CACHE
+    clear_persistent_engram_shm_cache()  # default include_in_use=False
+    assert mm_parked.closed and key_parked not in _PERSISTENT_CPU_SHM_CACHE
+    assert not mm_live.closed and key_live in _PERSISTENT_CPU_SHM_CACHE and mod_live.store.is_loaded
+    mod_live.on_release()
+    assert mm_live.closed and key_live not in _PERSISTENT_CPU_SHM_CACHE
+
+    # Also verify envs.v41_engram_frozen attribute override when env var is unset.
+    monkeypatch.delenv('LMDEPLOY_V41_ENGRAM_FROZEN', raising=False)
+    if hasattr(envs, 'v41_engram_frozen'):
+        monkeypatch.setattr(envs, 'v41_engram_frozen', True)
+        with pytest.raises(RuntimeError, match='LMDEPLOY_V41_ENGRAM_FROZEN=0'):
+            mod_gpu.load_online_embed_tensor(w_name, upd_w.view(torch.float8_e4m3fn))
+
+
+def _two_rank_dp_and_consensus_worker(rank: int, port: int, ckpt_dir: str, shm_dir: str, mode: str, out_q):
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    os.environ['MASTER_ADDR'] = '127.0.0.1'
+    os.environ['MASTER_PORT'] = str(port)
+    os.environ['LMDEPLOY_ENGRAM_CPU_UVA'] = '1'
+    try:
+        dist.init_process_group('gloo', rank=rank, world_size=2)
+        clear_local_host_cpu_group_cache()
+        clear_persistent_engram_shm_cache()
+        use_cuda = torch.cuda.is_available()
+        dev = 'cuda:0' if use_cuda else 'cpu'
+        if use_cuda:
+            torch.cuda.set_device(0)
+        w_name, s_name = V41Engram.embed_tensor_names(1)
+
+        if mode == 'dp_shared_and_sleep2':
+            # Simulate DP2+EP2 where attn_tp=1 -> tp_group=None; intra-node Gloo group still shares 1 shm.
+            row_ranges: list[tuple[int, int]] = []
+            from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as el_mod
+            real_make_tasks = el_mod._make_range_tasks
+
+            def _spy_tasks(loc, r_start, r_end, r_bytes, c_bytes):
+                row_ranges.append((r_start, r_end))
+                return real_make_tasks(loc, r_start, r_end, r_bytes, c_bytes)
+
+            layout = EngramLayout(
+                max_ngram_size=3,
+                layer_ids=(1, ),
+                num_embeddings=(128, ),
+                primes=(((32, 32), (32, 32)), ),
+                n_heads=2,
+                head_dim=64,
+            )
+            mod = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+            with patch.object(el_mod, '_make_range_tasks', side_effect=_spy_tasks):
+                mod.load_embed_from_source(
+                    ckpt_dir,
+                    tp_group=None,
+                    device=dev,
+                    chunk_bytes=512,
+                    max_workers=2,
+                    shm_dir=shm_dir,
+                )
+            from safetensors.torch import load_file
+            gt = load_file(osp.join(ckpt_dir, 'model-00002-of-00003.safetensors'))
+            assert mod.store.weight is not None and mod.store.scale is not None
+            w_ok = bool(torch.equal(mod.store.weight, gt[w_name].view(torch.uint8)))
+            s_ok = bool(torch.equal(mod.store.scale, gt[s_name].view(torch.uint8)))
+            expected_slice = (0, 64) if rank == 0 else (64, 128)
+            slice_ok = row_ranges == [expected_slice, expected_slice]
+            handle_id_1 = id(mod.store._shm_handle)
+            uva_1 = mod.store.has_uva
+
+            # Sleep(2) -> rebuilt model reloads in 0 bytes across both ranks.
+            mod.on_sleep(2)
+            mod2 = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+            with patch.object(
+                    el_mod,
+                    'resolve_engram_tensor_locs',
+                    side_effect=AssertionError('must hit persistent cache on wakeup'),
+            ):
+                mod2.load_embed_from_source(
+                    ckpt_dir,
+                    tp_group=None,
+                    device=dev,
+                    chunk_bytes=512,
+                    max_workers=2,
+                    shm_dir=shm_dir,
+                )
+            reused_ok = id(mod2.store._shm_handle) == handle_id_1 and mod2.store.has_uva == uva_1
+            mod2.on_release()
+            dist.barrier()
+            out_q.put({
+                'rank': rank,
+                'ok': w_ok and s_ok and slice_ok and reused_ok and os.listdir(shm_dir) == [],
+                'slice_ok': slice_ok,
+                'reused_ok': reused_ok,
+                'uva_1': uva_1,
+            })
+
+        elif mode == 'uva_consensus_fallback':
+            from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as el_mod
+            fake_rt = SimpleNamespace(
+                cudaHostRegister=lambda ptr, sz, flg: 2,
+                cudaGetErrorString=lambda rc: b'out of memory',
+                cudaGetLastError=lambda: 0,
+            )
+            cm = (patch.object(el_mod, '_load_cudart', return_value=fake_rt)
+                  if rank == 1 else patch.object(el_mod, '_cpu_uva_enabled', return_value=True))
+            with cm:
+                lw, ls, _, _, handle = load_engram_weights(
+                    ckpt_dir,
+                    w_name,
+                    s_name,
+                    num_embeddings=128,
+                    head_dim=64,
+                    block_size=32,
+                    layer_id=1,
+                    placement='cpu',
+                    device=dev,
+                    tp_group=None,
+                    chunk_bytes=512,
+                    max_workers=2,
+                    shm_dir=shm_dir,
+                )
+            assert handle is not None
+            has_uva = handle.has_uva
+            del lw, ls
+            handle.close()
+            dist.barrier()
+            out_q.put({'rank': rank, 'ok': not has_uva, 'has_uva': has_uva})
+
+        elif mode == 'statvfs_broadcast_error':
+            import contextlib
+
+            fake_vfs = SimpleNamespace(f_bavail=1, f_frsize=512)
+            cm = patch('os.statvfs', return_value=fake_vfs) if rank == 0 else contextlib.nullcontext()
+            got_err = ''
+            try:
+                with cm:
+                    load_engram_weights(
+                        ckpt_dir,
+                        w_name,
+                        s_name,
+                        num_embeddings=128,
+                        head_dim=64,
+                        block_size=32,
+                        layer_id=1,
+                        placement='cpu',
+                        device='cpu',
+                        tp_group=None,
+                        chunk_bytes=512,
+                        max_workers=2,
+                        shm_dir=shm_dir,
+                    )
+            except RuntimeError as exc:
+                got_err = str(exc)
+            out_q.put({'rank': rank, 'ok': 'Insufficient free space' in got_err, 'err': got_err})
+
+        elif mode == 'uva_env_mismatch_consensus':
+            # Rank 0 enables UVA while rank 1 disables it; both must agree UVA=False without deadlocking.
+            os.environ['LMDEPLOY_ENGRAM_CPU_UVA'] = '1' if rank == 0 else '0'
+            lw, ls, _, _, handle = load_engram_weights(
+                ckpt_dir,
+                w_name,
+                s_name,
+                num_embeddings=128,
+                head_dim=64,
+                block_size=32,
+                layer_id=1,
+                placement='cpu',
+                device=dev,
+                tp_group=None,
+                chunk_bytes=512,
+                max_workers=2,
+                shm_dir=shm_dir,
+            )
+            assert handle is not None
+            has_uva = handle.has_uva
+            del lw, ls
+            handle.close()
+            dist.barrier()
+            out_q.put({'rank': rank, 'ok': not has_uva, 'has_uva': has_uva})
+
+        elif mode == 'online_cpu_shm_single_writer':
+            # Two intra-node ranks share one /dev/shm mmap; unfrozen online update must be rank-0 single-writer
+            # surrounded by barriers, and immediately evict from _PERSISTENT_CPU_SHM_CACHE.
+            os.environ['LMDEPLOY_V41_ENGRAM_FROZEN'] = '0'
+            layout = EngramLayout(
+                max_ngram_size=3,
+                layer_ids=(1, ),
+                num_embeddings=(128, ),
+                primes=(((32, 32), (32, 32)), ),
+                n_heads=2,
+                head_dim=64,
+            )
+            mod = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+            mod.load_embed_from_source(
+                ckpt_dir,
+                tp_group=None,
+                device=dev,
+                chunk_bytes=512,
+                max_workers=2,
+                shm_dir=shm_dir,
+            )
+            handle = mod.store._shm_handle
+            assert handle is not None and handle._mm is not None
+            raw_mm = handle._mm
+            # Rank 0 writes 0x38; rank 1 supplies distinct 0x11 to verify ONLY rank 0 writes into shared shm!
+            val = 0x38 if rank == 0 else 0x11
+            upd_w = torch.full((128, 64), val, dtype=torch.uint8).view(torch.float8_e4m3fn)
+            upd_s = torch.full((128, 2), 127 if rank == 0 else 99, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            mod.load_online_embed_tensor(w_name, upd_w)
+            mod.load_online_embed_tensor(s_name, upd_s)
+            assert mod.store.weight is not None and mod.store.scale is not None
+            saw_r0_w = bool((mod.store.weight == 0x38).all())
+            saw_r0_s = bool((mod.store.scale == 127).all())
+            evicted = len(_PERSISTENT_CPU_SHM_CACHE) == 0
+            # Sleep(2) must close mutated handle rather than parking it.
+            mod.on_sleep(2)
+            closed_ok = raw_mm.closed and len(_PERSISTENT_CPU_SHM_CACHE) == 0
+            dist.barrier()
+            out_q.put({
+                'rank': rank,
+                'ok': saw_r0_w and saw_r0_s and evicted and closed_ok,
+                'saw_r0_w': saw_r0_w,
+                'saw_r0_s': saw_r0_s,
+                'evicted': evicted,
+                'closed_ok': closed_ok,
+            })
+
+        elif mode == 'online_cpu_shm_validation_abort':
+            # R3-N02: Rank 1 fails validation while rank 0 passes; both raise consistently without hanging
+            # and the shared /dev/shm table stays untouched.
+            os.environ['LMDEPLOY_V41_ENGRAM_FROZEN'] = '0'
+            layout = EngramLayout(
+                max_ngram_size=3,
+                layer_ids=(1, ),
+                num_embeddings=(128, ),
+                primes=(((32, 32), (32, 32)), ),
+                n_heads=2,
+                head_dim=64,
+            )
+            mod = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+            mod.load_embed_from_source(
+                ckpt_dir,
+                tp_group=None,
+                device=dev,
+                chunk_bytes=512,
+                max_workers=2,
+                shm_dir=shm_dir,
+            )
+            assert mod.store.weight is not None
+            before = mod.store.weight.clone()
+            bad_or_good = (torch.full((128, 64), 0x38, dtype=torch.uint8).view(torch.float8_e4m3fn)
+                           if rank == 0 else torch.zeros((10, 64), dtype=torch.uint8).view(torch.float8_e4m3fn))
+            err_msg = ''
+            try:
+                mod.load_online_embed_tensor(w_name, bad_or_good)
+            except RuntimeError as exc:
+                err_msg = str(exc)
+            unchanged = bool(torch.equal(mod.store.weight, before))
+            mod.on_release()
+            dist.barrier()
+            out_q.put({
+                'rank': rank,
+                'ok': 'aborted before shared shm write' in err_msg and unchanged,
+                'err': err_msg,
+                'unchanged': unchanged,
+            })
+
+        elif mode == 'online_cpu_shm_write_failure_broadcast':
+            # R3-N02: Rank 0 fails during copy_() into shared /dev/shm; both ranks raise RuntimeError
+            # consistently without hanging and mark store.is_loaded == False.
+            os.environ['LMDEPLOY_V41_ENGRAM_FROZEN'] = '0'
+            layout = EngramLayout(
+                max_ngram_size=3,
+                layer_ids=(1, ),
+                num_embeddings=(128, ),
+                primes=(((32, 32), (32, 32)), ),
+                n_heads=2,
+                head_dim=64,
+            )
+            mod = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
+            mod.load_embed_from_source(
+                ckpt_dir,
+                tp_group=None,
+                device=dev,
+                chunk_bytes=512,
+                max_workers=2,
+                shm_dir=shm_dir,
+            )
+            upd_w = torch.full((128, 64), 0x38, dtype=torch.uint8).view(torch.float8_e4m3fn)
+
+            class _FailingDst:
+
+                def is_inference(self):
+                    return False
+
+                def copy_(self, src):
+                    raise OSError('simulated rank-0 shm write failure')
+
+            if rank == 0:
+                real_w = mod.store.weight
+                mod.store.weight = _FailingDst()  # type: ignore[assignment]
+            err_msg = ''
+            try:
+                mod.load_online_embed_tensor(w_name, upd_w)
+            except RuntimeError as exc:
+                err_msg = str(exc)
+            finally:
+                if rank == 0:
+                    mod.store.weight = real_w
+            unloaded_after_fail = not mod.store.is_loaded
+            mod.on_release()
+            dist.barrier()
+            out_q.put({
+                'rank': rank,
+                'ok': 'shared shm write failed' in err_msg and unloaded_after_fail,
+                'err': err_msg,
+                'unloaded_after_fail': unloaded_after_fail,
+            })
+    except Exception as exc:
+        import traceback
+        out_q.put({'rank': rank, 'ok': False, 'err': f'{exc}\n{traceback.format_exc()}'})
+    finally:
+        clear_persistent_engram_shm_cache(include_in_use=True)
+        clear_local_host_cpu_group_cache()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    'mode',
+    [
+        'dp_shared_and_sleep2',
+        'uva_consensus_fallback',
+        'statvfs_broadcast_error',
+        'uva_env_mismatch_consensus',
+        'online_cpu_shm_single_writer',
+        'online_cpu_shm_validation_abort',
+        'online_cpu_shm_write_failure_broadcast',
+    ],
+)
+def test_two_rank_dp_shared_shm_and_uva_consensus(tmp_path, mode: str):
+    if not torch.distributed.is_gloo_available():
+        pytest.skip('Requires torch.distributed gloo')
+    if mode == 'uva_consensus_fallback' and not torch.cuda.is_available():
+        pytest.skip('Requires CUDA for UVA consensus test')
+    _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
+    shm_dir = tmp_path / f'shm_{mode}'
+    shm_dir.mkdir()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context('spawn')
+    q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_two_rank_dp_and_consensus_worker, args=(r, port, str(tmp_path), str(shm_dir), mode, q))
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    res = sorted((q.get(timeout=60) for _ in range(2)), key=lambda d: d['rank'])
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+    assert all(r['ok'] for r in res), res
+    assert list(shm_dir.iterdir()) == []

@@ -11,14 +11,26 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as torch_dist
 from torch import nn
 
 import lmdeploy.pytorch.distributed as dist
-from lmdeploy.pytorch.distributed import get_tp_world_rank
+from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.nn.linear import build_linear
 from lmdeploy.utils import get_logger
 
-from .engram_loader import ShmTableHandle, load_engram_weights, unwrap_dist_group
+from .engram_loader import (
+    ShmTableHandle,
+    _check_cuda_free_memory,
+    _parse_env_bool,
+    _read_env_setting,
+    evict_persistent_cpu_shm_handle,
+    load_engram_weights,
+    park_persistent_cpu_shm_handle,
+    release_persistent_cpu_shm_handle,
+    unwrap_dist_group,
+)
+from .engram_loader import clear_persistent_engram_shm_cache as clear_persistent_engram_shm_cache
 
 try:
     import triton
@@ -484,14 +496,27 @@ class EngramHasher(nn.Module):
 
 
 def _resolve_placement(placement: str, world_size: int) -> str:
-    resolved = placement.lower()
+    resolved = placement.strip().lower()
     if resolved == 'auto':
-        resolved = os.getenv('LMDEPLOY_ENGRAM_PLACEMENT', 'auto').lower()
+        env_val = _read_env_setting(
+            'engram_placement',
+            'LMDEPLOY_ENGRAM_PLACEMENT',
+            'auto',
+            lambda s: s.strip().lower(),
+        )
+        resolved = str(env_val).strip().lower()
     if resolved == 'auto':
         return 'cpu' if world_size < 8 else 'gpu'
     if resolved not in ('cpu', 'gpu'):
         raise ValueError(f'Invalid Engram placement {placement!r}; expected auto, cpu, or gpu')
     return resolved
+
+
+resolve_engram_placement = _resolve_placement
+
+
+def _engram_frozen_enabled() -> bool:
+    return bool(_read_env_setting('v41_engram_frozen', 'LMDEPLOY_V41_ENGRAM_FROZEN', True, _parse_env_bool))
 
 
 def _dequant_fp8_e8m0_cpu(w_u8: torch.Tensor, s_u8: torch.Tensor, block_size: int,
@@ -525,12 +550,19 @@ class EngramTableStore:
 
         self.weight: torch.Tensor | None = None
         self.scale: torch.Tensor | None = None
+        self._weight_populated: bool = False
+        self._scale_populated: bool = False
         self.uva_weight: torch.Tensor | None = None
         self.uva_weight_fp8: torch.Tensor | None = None
         self.uva_scale: torch.Tensor | None = None
         self.vocab_start_idx: int = 0
         self.vocab_end_idx: int = 0
         self._shm_handle: ShmTableHandle | None = None
+        self._persistent_cache_key: tuple[str, str, int, int] | None = None
+        self._mutated_online: bool = False
+        self._shm_pg: Any = None
+        self._shm_rank: int = 0
+        self._shm_world_size: int = 1
         self._pin_idx: torch.Tensor | None = None
         self._pin_w: torch.Tensor | None = None
         self._pin_s: torch.Tensor | None = None
@@ -542,7 +574,8 @@ class EngramTableStore:
 
     @property
     def is_loaded(self) -> bool:
-        return self.weight is not None and self.scale is not None
+        return (self.weight is not None and self.scale is not None and self._weight_populated
+                and self._scale_populated)
 
     @property
     def has_uva(self) -> bool:
@@ -555,13 +588,33 @@ class EngramTableStore:
         vocab_start_idx: int,
         vocab_end_idx: int,
         shm_handle: ShmTableHandle | None = None,
+        *,
+        weight_populated: bool = True,
+        scale_populated: bool = True,
     ) -> None:
-        self.close()
+        if self._shm_handle is not shm_handle:
+            self.close()
+        else:
+            self.weight = None
+            self.scale = None
+            self._weight_populated = False
+            self._scale_populated = False
+            self.uva_weight = None
+            self.uva_weight_fp8 = None
+            self.uva_scale = None
+            self.clear_scratch()
         self.weight = weight_u8
         self.scale = scale_u8
+        self._weight_populated = bool(weight_populated)
+        self._scale_populated = bool(scale_populated)
         self.vocab_start_idx = vocab_start_idx
         self.vocab_end_idx = vocab_end_idx
         self._shm_handle = shm_handle
+        self._persistent_cache_key = shm_handle._cache_key if shm_handle is not None else None
+        self._mutated_online = False
+        self._shm_pg = shm_handle._shm_pg if shm_handle is not None else None
+        self._shm_rank = shm_handle._shm_rank if shm_handle is not None else 0
+        self._shm_world_size = shm_handle._shm_world_size if shm_handle is not None else 1
         if shm_handle is not None and shm_handle.has_uva:
             assert shm_handle.uva_weight is not None and shm_handle.uva_scale is not None
             self.uva_weight = shm_handle.uva_weight
@@ -751,7 +804,31 @@ class EngramTableStore:
         self.clear_scratch()
         if self.placement == 'cpu':
             if level >= 2:
-                self.close()
+                # Clear all exported mmap views BEFORE detaching handle (no BufferError).
+                self.weight = None
+                self.scale = None
+                self._weight_populated = False
+                self._scale_populated = False
+                self.uva_weight = None
+                self.uva_weight_fp8 = None
+                self.uva_scale = None
+                handle = self._shm_handle
+                self._shm_handle = None
+                mutated = self._mutated_online
+                self._mutated_online = False
+                self._shm_pg = None
+                self._shm_rank = 0
+                self._shm_world_size = 1
+                if handle is not None:
+                    if (not mutated and handle._cache_key is not None and handle._mm is not None
+                            and not getattr(handle._mm, 'closed', False)):
+                        # Keep handle's CUDA UVA registration ALIVE while parked for 0.0s RL wakeup!
+                        self._persistent_cache_key = handle._cache_key
+                        park_persistent_cpu_shm_handle(handle)
+                    else:
+                        if handle._cache_key is not None and self._persistent_cache_key == handle._cache_key:
+                            self._persistent_cache_key = None
+                        release_persistent_cpu_shm_handle(handle._cache_key, handle)
             return
         # GPU placement.
         if level == 1:
@@ -762,6 +839,8 @@ class EngramTableStore:
                 self._offloaded_scale = self.scale.to('cpu', copy=True)
                 self.weight = None
                 self.scale = None
+                self._weight_populated = False
+                self._scale_populated = False
         else:
             self._offloaded_weight = None
             self._offloaded_scale = None
@@ -772,6 +851,8 @@ class EngramTableStore:
             assert self._offloaded_scale is not None
             self.weight = self._offloaded_weight.to(self.device)
             self.scale = self._offloaded_scale.to(self.device)
+            self._weight_populated = True
+            self._scale_populated = True
             self._offloaded_weight = None
             self._offloaded_scale = None
             return
@@ -781,14 +862,48 @@ class EngramTableStore:
     def close(self) -> None:
         self.weight = None
         self.scale = None
+        self._weight_populated = False
+        self._scale_populated = False
         self.uva_weight = None
         self.uva_weight_fp8 = None
         self.uva_scale = None
+        self._mutated_online = False
+        self._shm_pg = None
+        self._shm_rank = 0
+        self._shm_world_size = 1
         self.clear_scratch()
         handle = self._shm_handle
         self._shm_handle = None
         if handle is not None:
-            handle.close()
+            cache_key = handle._cache_key
+            if cache_key is not None and self._persistent_cache_key == cache_key:
+                self._persistent_cache_key = None
+            release_persistent_cpu_shm_handle(cache_key, handle)
+
+    def on_release(self) -> None:
+        """Hard-close all GPU/offloaded/persistent ``/dev/shm`` Engram resources."""
+        self.weight = None
+        self.scale = None
+        self._weight_populated = False
+        self._scale_populated = False
+        self.uva_weight = None
+        self.uva_weight_fp8 = None
+        self.uva_scale = None
+        self._offloaded_weight = None
+        self._offloaded_scale = None
+        self._mutated_online = False
+        self._shm_pg = None
+        self._shm_rank = 0
+        self._shm_world_size = 1
+        self.clear_scratch()
+        handle = self._shm_handle
+        self._shm_handle = None
+        cache_key = self._persistent_cache_key
+        self._persistent_cache_key = None
+        if handle is not None:
+            release_persistent_cpu_shm_handle(handle._cache_key or cache_key, handle)
+        elif cache_key is not None:
+            release_persistent_cpu_shm_handle(cache_key, None)
 
 
 class V41Engram(nn.Module):
@@ -896,6 +1011,205 @@ class V41Engram(nn.Module):
 
     def on_wakeup(self) -> None:
         self.store.on_wakeup()
+
+    def on_release(self) -> None:
+        """Hard-release all GPU/offloaded/cached ``/dev/shm`` Engram resources."""
+        self.store.on_release()
+
+    def _validate_online_embed_inputs(self, name: str, tensor: torch.Tensor) -> tuple[bool, torch.Tensor]:
+        """Validate online Engram update preconditions and return ``(is_weight, raw_uint8_view)``."""
+        if _engram_frozen_enabled():
+            raise RuntimeError(
+                'DeepSeek-V4.1 Engram embedding tables are frozen during online weight updates; '
+                'set LMDEPLOY_V41_ENGRAM_FROZEN=0 to allow online Engram updates.'
+            )
+        if self.store._offloaded_weight is not None or self.store._offloaded_scale is not None:
+            raise RuntimeError(
+                'Cannot update offloaded GPU Engram table during sleep(1); call wakeup(["weights"]) first.'
+            )
+        if name.endswith('.weight') or name == 'weight':
+            is_weight = True
+            allowed_dtypes: tuple[torch.dtype, ...] = (torch.float8_e4m3fn, torch.uint8)
+            expected_shape = (self.store.num_embeddings, self.store.head_dim)
+        elif name.endswith('.scale') or name == 'scale':
+            is_weight = False
+            allowed_dtypes = ((torch.float8_e8m0fnu, torch.uint8)
+                              if hasattr(torch, 'float8_e8m0fnu') else (torch.uint8, ))
+            expected_shape = (self.store.num_embeddings, self.store.head_dim // self.store.block_size)
+        else:
+            raise ValueError(f'Unsupported Engram embedding tensor name: {name!r}')
+
+        if tensor.dtype not in allowed_dtypes:
+            kind = 'weight' if is_weight else 'scale'
+            raise ValueError(
+                f'Unsupported dtype {tensor.dtype} for online Engram {kind} {name!r}; '
+                f'expected one of {allowed_dtypes}.'
+            )
+        if tuple(tensor.shape) != expected_shape:
+            raise ValueError(
+                f'Shape mismatch for online Engram tensor {name!r}: '
+                f'got {tuple(tensor.shape)}, expected {expected_shape}.'
+            )
+
+        # Always view as raw uint8 before any slicing/copy so float8_e8m0fnu bytes are never cast numerically.
+        raw = tensor.detach()
+        try:
+            src_u8 = raw.view(torch.uint8)
+        except RuntimeError:
+            src_u8 = raw.contiguous().view(torch.uint8)
+        return is_weight, src_u8
+
+    def load_online_embed_tensor(self, name: str, tensor: torch.Tensor) -> None:
+        """Apply (or reject when frozen) an online Engram embedding update in-place via raw ``uint8``."""
+        shm_pg = self.store._shm_pg
+        shm_ws = self.store._shm_world_size
+        shm_rank = self.store._shm_rank
+        shared_cpu_shm = (self.store.placement == 'cpu' and self.store._shm_handle is not None and shm_pg is not None
+                          and shm_ws > 1)
+
+        if shared_cpu_shm:
+            # Exchange pre-write validation across shm_pg BEFORE rank 0 writes so a failing rank
+            # never leaves peers hung on a barrier.
+            is_weight = False
+            src_u8: torch.Tensor | None = None
+            local_err: str | None = None
+            try:
+                is_weight, src_u8 = self._validate_online_embed_inputs(name, tensor)
+                if self.store.has_uva and torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
+            except Exception as exc:
+                local_err = f'rank {shm_rank}: {type(exc).__name__}: {exc}'
+
+            pre_status: list[tuple[bool, str | None]] = [(False, None)] * shm_ws
+            torch_dist.all_gather_object(pre_status, (local_err is None, local_err), group=shm_pg)
+            if not all(ok for ok, _ in pre_status):
+                errs = [msg for ok, msg in pre_status if not ok and msg]
+                raise RuntimeError(f'Online Engram update aborted before shared shm write: {"; ".join(errs)}')
+
+            assert src_u8 is not None
+            dst_u8 = self.store.weight if is_weight else self.store.scale
+            assert dst_u8 is not None
+
+            self.store._mutated_online = True
+            evict_persistent_cpu_shm_handle(self.store._persistent_cache_key, self.store._shm_handle)
+            self.store._persistent_cache_key = None
+
+            write_err: str | None = None
+            if shm_rank == 0:
+                try:
+                    src_cpu = src_u8 if src_u8.device.type == 'cpu' else src_u8.to('cpu')
+                    with torch.inference_mode(dst_u8.is_inference()), torch.no_grad():
+                        dst_u8.copy_(src_cpu)
+                except Exception as exc:
+                    write_err = f'rank 0 write failed: {type(exc).__name__}: {exc}'
+
+            post_status: list[tuple[bool, str | None]] = [(False, None)] * shm_ws
+            torch_dist.all_gather_object(post_status, (write_err is None, write_err), group=shm_pg)
+            if not all(ok for ok, _ in post_status):
+                if is_weight:
+                    self.store._weight_populated = False
+                else:
+                    self.store._scale_populated = False
+                errs = [msg for ok, msg in post_status if not ok and msg]
+                raise RuntimeError(f'Online Engram shared shm write failed: {"; ".join(errs)}')
+
+            if is_weight:
+                self.store._weight_populated = True
+            else:
+                self.store._scale_populated = True
+            return
+
+        is_weight, src_u8 = self._validate_online_embed_inputs(name, tensor)
+
+        # Allocate an owned non-cached table if empty_init=True or sleep(2)+RELOAD_ON_WAKEUP=0
+        # left the store buffers unallocated. Keep both halves marked unpopulated until written
+        # so sending only embed.weight without embed.scale leaves store.is_loaded == False.
+        if self.store.weight is None or self.store.scale is None:
+            scale_cols = self.store.head_dim // self.store.block_size
+            if self.store.placement == 'gpu':
+                if self._tp_group is not None:
+                    _, world_size, rank = unwrap_dist_group(self._tp_group, prefer_cpu=False)
+                else:
+                    world_size, rank = get_tp_world_rank('attn')
+                    if world_size > 1:
+                        try:
+                            self._tp_group = get_dist_manager().current_context().tp_group
+                        except Exception:
+                            pass
+                part = (self.store.num_embeddings + world_size - 1) // world_size
+                v_start = rank * part
+                v_end = v_start + part
+                valid_end = min(v_end, self.store.num_embeddings)
+                valid_rows = max(0, valid_end - v_start)
+                target_dev = self.store.device if self.store.device.type != 'meta' else self.q_weight.device
+                if target_dev.type == 'meta':
+                    target_dev = (torch.device('cuda', torch.cuda.current_device())
+                                  if torch.cuda.is_available() else torch.device('cpu'))
+                _check_cuda_free_memory(
+                    target_dev,
+                    valid_rows * (self.store.head_dim + scale_cols),
+                    self.layer_id,
+                    world_size,
+                    rank,
+                )
+                self.store.device = target_dev
+                w_buf = torch.zeros((part, self.store.head_dim), dtype=torch.uint8, device=target_dev)
+                s_buf = torch.zeros((part, scale_cols), dtype=torch.uint8, device=target_dev)
+                self.store.set_tables(
+                    w_buf,
+                    s_buf,
+                    v_start,
+                    v_end,
+                    shm_handle=None,
+                    weight_populated=False,
+                    scale_populated=False,
+                )
+            else:
+                w_buf = torch.zeros((self.store.num_embeddings, self.store.head_dim), dtype=torch.uint8, device='cpu')
+                s_buf = torch.zeros((self.store.num_embeddings, scale_cols), dtype=torch.uint8, device='cpu')
+                self.store.set_tables(
+                    w_buf,
+                    s_buf,
+                    0,
+                    self.store.num_embeddings,
+                    shm_handle=None,
+                    weight_populated=False,
+                    scale_populated=False,
+                )
+
+        dst_u8 = self.store.weight if is_weight else self.store.scale
+        assert dst_u8 is not None
+
+        # Mark mutated and immediately evict from the frozen persistent /dev/shm cache so
+        # mutated weights are never served to future sleep(2) rebuilds.
+        self.store._mutated_online = True
+        if self.store._shm_handle is not None or self.store._persistent_cache_key is not None:
+            evict_persistent_cpu_shm_handle(self.store._persistent_cache_key, self.store._shm_handle)
+            self.store._persistent_cache_key = None
+
+        if self.store.placement == 'cpu':
+            if self.store.has_uva and torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+            src_cpu = src_u8 if src_u8.device.type == 'cpu' else src_u8.to('cpu')
+            with torch.inference_mode(dst_u8.is_inference()), torch.no_grad():
+                dst_u8.copy_(src_cpu)
+        else:
+            v_start = self.store.vocab_start_idx
+            valid_end = min(self.store.vocab_end_idx, self.store.num_embeddings)
+            valid_rows = max(0, valid_end - v_start)
+            with torch.inference_mode(dst_u8.is_inference()), torch.no_grad():
+                if valid_rows > 0:
+                    src_slice = src_u8[v_start:valid_end]
+                    if src_slice.device != dst_u8.device:
+                        src_slice = src_slice.to(dst_u8.device, non_blocking=False)
+                    dst_u8[:valid_rows].copy_(src_slice)
+                if valid_rows < dst_u8.shape[0]:
+                    dst_u8[valid_rows:].zero_()
+
+        if is_weight:
+            self.store._weight_populated = True
+        else:
+            self.store._scale_populated = True
 
     def prefetch_local(
         self,
