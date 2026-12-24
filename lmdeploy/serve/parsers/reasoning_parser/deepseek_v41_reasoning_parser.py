@@ -4,7 +4,12 @@ from .reasoning_parser import ReasoningParser, ReasoningParserManager
 
 @ReasoningParserManager.register_module('deepseek-v41')
 class DeepSeekV41ReasoningParser(ReasoningParser):
-    """Reasoning parser for DeepSeek-V4.1 thinking mode."""
+    """Reasoning parser for DeepSeek-V4.1 thinking mode.
+
+    Keeps ``token_id_terminals = ()`` (same as ``deepseek-v3``/``v32``/``v4``): the DeepSeek-V4.1 tokenizer defines
+    ``normalizer = Sequence([])`` and ``normalized = True`` on ``<think>``/``</think>``, which
+    :func:`lmdeploy.serve.parsers.token_id_scanner.build_token_profile` explicitly rejects.
+    """
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -15,4 +20,8 @@ class DeepSeekV41ReasoningParser(ReasoningParser):
     def starts_in_reasoning_mode(self) -> bool:
         if self.thinking_mode is not None:
             return self.thinking_mode == 'thinking'
-        return self.thinking is True or self.enable_thinking is True
+        if self.thinking is not None:
+            return bool(self.thinking)
+        if self.enable_thinking is not None:
+            return bool(self.enable_thinking)
+        return False

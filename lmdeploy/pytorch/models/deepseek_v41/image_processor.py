@@ -337,9 +337,53 @@ class V41ImageProcessor:
         self,
         prompt_tokens: Sequence[int],
         processed_images: Sequence[ProcessedV41Image],
+        *,
+        expanded: bool = False,
     ) -> tuple[list[int], list[int], list[tuple[int, int]], list[ImageInput]]:
-        """Expand single ``image_token_id`` placeholders into full image spans with delimiter types."""
+        """Expand single ``image_token_id`` placeholders, or validate pre-expanded spans."""
         image_token_id = self.image_token_id
+        if expanded:
+            if processed_images and not self.vision_enabled:
+                raise ValueError(
+                    'The model config has no vision tower (num_hidden_layers == 0) but the prompt contains images'
+                )
+            tokens = [int(tok) for tok in prompt_tokens]
+            n = len(tokens)
+            token_types = [TEXT] * n
+            offsets: list[tuple[int, int]] = []
+            image_inputs: list[ImageInput] = []
+            cursor = 0
+            for idx, item in enumerate(processed_images):
+                while cursor < n and tokens[cursor] != image_token_id:
+                    cursor += 1
+                if cursor >= n:
+                    raise ValueError(
+                        f'image_tokens_expanded: expected {len(processed_images)} image spans, '
+                        f'but found only {idx} in input_ids.'
+                    )
+                start = cursor
+                end = start + item.num_tokens
+                if end > n or any(tokens[pos] != image_token_id for pos in range(start, end)):
+                    actual_end = start
+                    while actual_end < n and tokens[actual_end] == image_token_id:
+                        actual_end += 1
+                    raise ValueError(
+                        f'image_tokens_expanded: image[{idx}] at offset {start} expected {item.num_tokens} '
+                        f'image tokens, got {actual_end - start} consecutive tokens.'
+                    )
+                image_inputs.append(ImageInput(start, item.pixel_values, item.n_vit_h, item.n_vit_w, item.token_types))
+                token_types[start:end] = item.token_types.tolist()
+                offsets.append((start, end))
+                cursor = end
+            for pos in range(cursor, n):
+                if tokens[pos] == image_token_id:
+                    extra = sum(1 for tok in tokens[cursor:] if tok == image_token_id)
+                    raise ValueError(
+                        f'image_tokens_expanded: found {extra} unexpected image token(s) '
+                        f'starting at offset {pos} after {len(processed_images)} image(s).'
+                    )
+            return tokens, token_types, offsets, image_inputs
+
         num_placeholders = sum(1 for tok in prompt_tokens if tok == image_token_id)
         if num_placeholders != len(processed_images):
             raise ValueError(f'Found {num_placeholders} image tokens but got {len(processed_images)} images')
@@ -348,10 +392,10 @@ class V41ImageProcessor:
                 'The model config has no vision tower (num_hidden_layers == 0) but the prompt contains images'
             )
 
-        tokens: list[int] = []
-        token_types: list[int] = []
-        offsets: list[tuple[int, int]] = []
-        image_inputs: list[ImageInput] = []
+        tokens = []
+        token_types = []
+        offsets = []
+        image_inputs = []
         image_iter = iter(processed_images)
         for tok in prompt_tokens:
             if tok != image_token_id:

@@ -674,6 +674,8 @@ class DeepseekV4ChatTemplate(BaseChatTemplate):
 class DeepseekV41ChatTemplate(BaseChatTemplate):
     """Chat template of DeepSeek-V4.1 models."""
 
+    preserves_content_parts = True
+
     def __init__(self, eoa='<｜end▁of▁sentence｜>', stop_words=None, **kwargs):
         if stop_words is None:
             stop_words = ['<｜end▁of▁sentence｜>']
@@ -683,28 +685,90 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
         messages = [{'role': 'user', 'content': prompt}]
         return self.messages2prompt(messages, sequence_start, **kwargs)
 
+    @staticmethod
+    def _strip_heavy_image_data(blocks):
+        out = []
+        changed = False
+        for block in blocks:
+            if not isinstance(block, dict):
+                out.append(block)
+                continue
+            btype = block.get('type')
+            if btype == 'image' and 'data' in block and block['data'] and not isinstance(block['data'], str):
+                shallow = dict(block)
+                shallow['data'] = '#image'
+                out.append(shallow)
+                changed = True
+            elif btype == 'tool_result' and isinstance(block.get('content'), list):
+                nested, nested_changed = DeepseekV41ChatTemplate._strip_heavy_image_data(block['content'])
+                if nested_changed:
+                    shallow = dict(block)
+                    shallow['content'] = nested
+                    out.append(shallow)
+                    changed = True
+                else:
+                    out.append(block)
+            else:
+                out.append(block)
+        return (out if changed else blocks), changed
+
+    @classmethod
+    def _prepare_messages_for_encoding(cls, messages, *, strip_image_data: bool):
+        prepared = []
+        for msg in messages:
+            shallow = None
+            if msg.get('role') == 'developer':
+                shallow = dict(msg)
+                shallow['role'] = 'system'
+            if strip_image_data:
+                cur = shallow if shallow is not None else msg
+                if isinstance(cur.get('content'), list):
+                    stripped, changed = cls._strip_heavy_image_data(cur['content'])
+                    if changed:
+                        shallow = dict(cur) if shallow is None else shallow
+                        shallow['content'] = stripped
+                if isinstance(cur.get('content_blocks'), list):
+                    stripped, changed = cls._strip_heavy_image_data(cur['content_blocks'])
+                    if changed:
+                        shallow = dict(cur) if shallow is None else shallow
+                        shallow['content_blocks'] = stripped
+            prepared.append(shallow if shallow is not None else msg)
+        return prepared
+
     def messages2prompt(self, messages, sequence_start=True, **kwargs):
         from lmdeploy.deepseek_v41_encoding import REASONING_EFFORT_ALIASES, encode_messages
 
         if isinstance(messages, str):
             messages = [{'role': 'user', 'content': messages}]
 
+        return_multi_modal_data = kwargs.pop('return_multi_modal_data', False)
+        messages = self._prepare_messages_for_encoding(messages, strip_image_data=not return_multi_modal_data)
+
         tools = DeepseekV4ChatTemplate._normalize_tools(kwargs.pop('tools', None))
-        messages = self._with_tools(messages, tools) if tools else list(messages)
+        if tools:
+            messages = self._with_tools(messages, tools)
+
+        # Auto-enable prefill continuation on a trailing assistant turn unless the caller set wo_eos explicitly.
+        if messages and messages[-1].get('role') == 'assistant' and 'wo_eos' not in messages[-1]:
+            messages[-1] = {**messages[-1], 'wo_eos': True}
 
         reasoning_effort = kwargs.pop('reasoning_effort', None)
         if isinstance(reasoning_effort, str) and reasoning_effort in REASONING_EFFORT_ALIASES:
             reasoning_effort = REASONING_EFFORT_ALIASES[reasoning_effort]
 
         thinking_mode = kwargs.pop('thinking_mode', None)
-        thinking = kwargs.pop('thinking', False)
-        enable_thinking = kwargs.pop('enable_thinking', False)
+        thinking = kwargs.pop('thinking', None)
+        enable_thinking = kwargs.pop('enable_thinking', None)
         if thinking_mode is None:
-            thinking_mode = 'thinking' if (thinking or enable_thinking) else 'chat'
+            if thinking is not None:
+                thinking_mode = 'thinking' if thinking else 'chat'
+            elif enable_thinking is not None:
+                thinking_mode = 'thinking' if enable_thinking else 'chat'
+            else:
+                thinking_mode = 'chat'
 
         drop_thinking = kwargs.pop('drop_thinking', True)
         context = kwargs.pop('context', None)
-        return_multi_modal_data = kwargs.pop('return_multi_modal_data', False)
         return encode_messages(
             messages,
             thinking_mode=thinking_mode,

@@ -146,10 +146,10 @@ def _strip_input_spans(value: Any) -> Any:
     return value
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count: int) -> tuple[Any, dict[str, int]]:
     # Both counts are part of the cache key, so vocabulary additions invalidate the snapshot.
-    # Keep only two backend copies; do not attach caches to caller-owned tokenizer objects.
+    # Keep up to eight backend copies (engine, VL, adapter tokenizers); never mutate caller-owned tokenizers.
     data = json.loads(backend.to_str())
     special_ids = {token['content']: token['id'] for token in data['added_tokens']}
     data['added_tokens'] = []
@@ -610,12 +610,11 @@ def render_reasoning_effort(
     """Render the V4.1 numeric reasoning effort prefix (thinking mode, index 0 only)."""
     if effort is None:
         effort = DEFAULT_REASONING_EFFORT
-    assert (
-        type(effort) is int and 1 <= effort <= 100
-    ) or effort in REASONING_EFFORT_MAPPINGS, (
-        'Invalid reasoning effort for deepseek_v41: '
-        f'{effort}, should be int within [1,100] or {list(REASONING_EFFORT_MAPPINGS)}'
-    )
+    if not ((type(effort) is int and 1 <= effort <= 100) or effort in REASONING_EFFORT_MAPPINGS):
+        raise ValueError(
+            'Invalid reasoning effort for deepseek_v41: '
+            f'{effort}, should be int within [1,100] or {list(REASONING_EFFORT_MAPPINGS)}'
+        )
     if type(effort) is str:
         effort = REASONING_EFFORT_MAPPINGS[effort]
     if index == 0 and thinking_mode == 'thinking':

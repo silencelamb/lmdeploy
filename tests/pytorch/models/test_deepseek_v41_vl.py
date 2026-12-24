@@ -281,6 +281,430 @@ class TestDeepseekV41VLRegistrationAndManifest:
         DeepseekV41ForCausalLM._reject_image_inputs(empty_ctx, {})
         assert DeepseekV41ForCausalLM._extract_vision_items(empty_ctx, None, None) is None
 
+    def test_out_of_order_tool_result_images_and_no_pil_deepcopy(self, monkeypatch):
+        from lmdeploy.deepseek_v41_encoding import IMAGE_PLACEHOLDER
+        from lmdeploy.model import DeepseekV41ChatTemplate
+        from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor
+        from lmdeploy.vl.model.deepseek_v41 import DeepSeekV41VisionModel
+        from tests.test_lmdeploy.test_deepseek_v41_encoding import _make_mock_tokenizer
+
+        cfg = _make_tiny_vl_config()
+        mock_tok = _make_mock_tokenizer()
+        mock_tok.backend_tokenizer._added[IMAGE_PLACEHOLDER] = cfg.image_token_id
+
+        vm = DeepSeekV41VisionModel.__new__(DeepSeekV41VisionModel)
+        vm.hf_config = cfg
+        vm.backend = 'pytorch'
+        vm.mm_feature_dtype = None
+        vm.image_processor = V41ImageProcessor.from_config(cfg, dtype=torch.bfloat16)
+        vm.tokenizer = mock_tok
+        vm.image_token = IMAGE_PLACEHOLDER
+        vm.image_token_id = cfg.image_token_id
+
+        # Three distinct sizes & solid RGB colors so pixel_values and grid shapes uniquely identify each image.
+        img_hist = Image.new('RGB', (20, 20), color=(0, 255, 0))
+        img_a = Image.new('RGB', (24, 12), color=(255, 0, 0))
+        img_b = Image.new('RGB', (12, 28), color=(0, 0, 255))
+
+        def _forbid_deepcopy(self, memo):
+            raise AssertionError('PIL.Image must not be deepcopied during prompt encoding or VL preprocessing')
+
+        monkeypatch.setattr(Image.Image, '__deepcopy__', _forbid_deepcopy, raising=False)
+
+        history = [
+            {
+                'role': 'user',
+                'content': [
+                    {'type': 'text', 'text': 'history'},
+                    {'type': 'image', 'data': img_hist},
+                ],
+            },
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [
+                    {'id': 'call_a', 'type': 'function', 'function': {'name': 'fn_a', 'arguments': '{}'}},
+                    {'id': 'call_b', 'type': 'function', 'function': {'name': 'fn_b', 'arguments': '{}'}},
+                ],
+            },
+        ]
+        tool_msgs_reversed = history + [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_b',
+                'content': [{'type': 'text', 'text': 'result B'}, {'type': 'image', 'data': img_b}],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_a',
+                'content': [{'type': 'text', 'text': 'result A'}, {'type': 'image', 'data': img_a}],
+            },
+        ]
+        content_blocks_reversed = history + [
+            {
+                'role': 'user',
+                'content_blocks': [
+                    {
+                        'type': 'tool_result',
+                        'tool_use_id': 'call_b',
+                        'content': [{'type': 'text', 'text': 'result B'}, {'type': 'image', 'data': img_b}],
+                    },
+                    {
+                        'type': 'tool_result',
+                        'tool_use_id': 'call_a',
+                        'content': [{'type': 'text', 'text': 'result A'}, {'type': 'image', 'data': img_a}],
+                    },
+                ],
+            }
+        ]
+
+        expected_processed = vm.image_processor.process_images([img_hist, img_a, img_b], dtype=torch.bfloat16)
+        tmpl = DeepseekV41ChatTemplate()
+
+        for msgs in (tool_msgs_reversed, content_blocks_reversed):
+            prompt = tmpl.messages2prompt(msgs, thinking_mode='chat')
+            assert prompt.index('result A') < prompt.index('result B')
+            res = vm.preprocess(msgs, prompt)
+            mm = res['multimodal']
+            ids = res['input_ids']
+            assert len(mm) == 3
+            for item, exp in zip(mm, expected_processed):
+                assert torch.equal(item['pixel_values'], exp.pixel_values)
+                assert torch.equal(item['image_grid_thw'], exp.image_grid_thw)
+                start, end = item['offset']
+                assert end - start == exp.num_tokens
+                assert ids[start:end] == [cfg.image_token_id] * exp.num_tokens
+            # Verify caller's messages were not mutated (still hold original PIL images).
+            assert msgs[0]['content'][1]['data'] is img_hist
+
+    def test_expanded_image_tokens_5336_roundtrip_and_validation(self):
+        import asyncio
+
+        from lmdeploy.deepseek_v41_encoding import IMAGE_PLACEHOLDER
+        from lmdeploy.model import DeepseekV41ChatTemplate
+        from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor
+        from lmdeploy.serve.processors.multimodal import MultimodalProcessor
+        from lmdeploy.vl.model.deepseek_v41 import DeepSeekV41VisionModel
+        from tests.test_lmdeploy.test_deepseek_v41_encoding import _make_mock_tokenizer
+
+        assert DeepSeekV41VisionModel.supports_expanded_image_tokens is True
+
+        cfg = _make_tiny_vl_config()
+        vm = DeepSeekV41VisionModel.__new__(DeepSeekV41VisionModel)
+        vm.hf_config = cfg
+        vm.backend = 'pytorch'
+        vm.mm_feature_dtype = None
+        vm.image_processor = V41ImageProcessor.from_config(cfg, dtype=torch.bfloat16)
+        vm.tokenizer = _make_mock_tokenizer()
+        vm.image_token = IMAGE_PLACEHOLDER
+        vm.image_token_id = cfg.image_token_id
+
+        img1 = Image.new('RGB', (24, 16), color=(200, 10, 10))
+        img2 = Image.new('RGB', (16, 28), color=(10, 10, 200))
+        p1, p2 = vm.image_processor.process_images([img1, img2], dtype=torch.bfloat16)
+        n1, n2 = p1.num_tokens, p2.num_tokens
+        assert n1 != n2
+
+        # 1. Single image round-trip.
+        msgs1 = [{'role': 'user', 'content': [{'type': 'image', 'data': img1}]}]
+        res1 = vm.preprocess(msgs1, [10, cfg.image_token_id, 20])
+        raw_msgs1 = [
+            {
+                'role': 'user',
+                'content': [{'type': 'text', 'text': res1['input_ids']}, {'type': 'image', 'data': img1}],
+            }
+        ]
+        exp1 = vm.preprocess(raw_msgs1, res1['input_ids'], image_tokens_expanded=True)
+        assert exp1['input_ids'] == res1['input_ids']
+        assert exp1['multimodal'][0]['offset'] == res1['multimodal'][0]['offset'] == (1, 1 + n1)
+        assert torch.equal(exp1['multimodal'][0]['pixel_values'], res1['multimodal'][0]['pixel_values'])
+        assert torch.equal(exp1['multimodal'][0]['token_types'], res1['multimodal'][0]['token_types'])
+        assert exp1['multimodal'][0]['content_hash'] == res1['multimodal'][0]['content_hash']
+
+        # 2. Multiple separated images round-trip.
+        msgs2 = [{'role': 'user', 'content': [{'type': 'image', 'data': img1}, {'type': 'image', 'data': img2}]}]
+        res2 = vm.preprocess(msgs2, [10, cfg.image_token_id, 11, cfg.image_token_id, 12])
+        raw_msgs2 = [
+            {
+                'role': 'user',
+                'content': [
+                    {'type': 'text', 'text': res2['input_ids']},
+                    {'type': 'image', 'data': img1},
+                    {'type': 'image', 'data': img2},
+                ],
+            }
+        ]
+        exp2 = vm.preprocess(raw_msgs2, res2['input_ids'], image_tokens_expanded=True)
+        assert exp2['input_ids'] == res2['input_ids']
+        assert [m['offset'] for m in exp2['multimodal']] == [(1, 1 + n1), (2 + n1, 2 + n1 + n2)]
+        assert torch.equal(exp2['multimodal'][0]['pixel_values'], p1.pixel_values)
+        assert torch.equal(exp2['multimodal'][1]['pixel_values'], p2.pixel_values)
+
+        # 3. Adjacent images forming a single contiguous run of n1 + n2 image_token_id tokens.
+        res_adj = vm.preprocess(msgs2, [10, cfg.image_token_id, cfg.image_token_id, 12])
+        assert res_adj['input_ids'] == [10] + [cfg.image_token_id] * (n1 + n2) + [12]
+        raw_msgs_adj = [
+            {
+                'role': 'user',
+                'content': [
+                    {'type': 'text', 'text': res_adj['input_ids']},
+                    {'type': 'image', 'data': img1},
+                    {'type': 'image', 'data': img2},
+                ],
+            }
+        ]
+        exp_adj = vm.preprocess(raw_msgs_adj, res_adj['input_ids'], image_tokens_expanded=True)
+        assert exp_adj['input_ids'] == res_adj['input_ids']
+        assert [m['offset'] for m in exp_adj['multimodal']] == [(1, 1 + n1), (1 + n1, 1 + n1 + n2)]
+        assert torch.equal(exp_adj['multimodal'][0]['pixel_values'], p1.pixel_values)
+        assert torch.equal(exp_adj['multimodal'][1]['pixel_values'], p2.pixel_values)
+
+        # 4. End-to-end through MultimodalProcessor._get_multimodal_prompt_input with image_tokens_expanded=True.
+        class _FakeVLEncoder:
+            _uses_new_preprocess = True
+            model = vm
+
+            async def preprocess(
+                self, messages, input_prompt, mm_processor_kwargs=None, *, image_tokens_expanded=False
+            ):
+                return vm.preprocess(
+                    messages,
+                    input_prompt,
+                    mm_processor_kwargs,
+                    image_tokens_expanded=image_tokens_expanded,
+                )
+
+        processor = MultimodalProcessor(
+            tokenizer=vm.tokenizer,
+            chat_template=DeepseekV41ChatTemplate(),
+            vl_encoder=_FakeVLEncoder(),
+            backend='pytorch',
+        )
+        mp_msgs = [
+            {
+                'role': 'user',
+                'content': [
+                    {'type': 'text', 'text': res_adj['input_ids']},
+                    {'type': 'image_data', 'image_data': {'data': img1}},
+                    {'type': 'image_data', 'image_data': {'data': img2}},
+                ],
+            }
+        ]
+        mp_res = asyncio.run(
+            processor.get_prompt_input(prompt=mp_msgs, do_preprocess=True, image_tokens_expanded=True)
+        )
+        assert mp_res['input_ids'] == res_adj['input_ids']
+        assert [m['offset'] for m in mp_res['multimodal']] == [(1, 1 + n1), (1 + n1, 1 + n1 + n2)]
+
+        # 5. Mismatched expanded token layouts must raise ValueError.
+        tid = cfg.image_token_id
+        for bad_ids, imgs in [
+            ([10] + [tid] * (n1 - 1) + [20], [img1]),  # too short
+            ([10] + [tid] * (n1 + 1) + [20], [img1]),  # extra trailing image token
+            ([10] + [tid] * n1 + [11, tid], [img1]),  # extra image token later
+            ([10] + [tid] * (n1 - 1) + [99, tid] + [20], [img1]),  # split run shorter than n1
+            ([10] + [tid] * n1 + [20], [img1, img2]),  # missing second image span
+            ([10] + [tid] * (n1 + n2 + 1) + [20], [img1, img2]),  # contiguous run too long
+        ]:
+            bad_content = [{'type': 'text', 'text': bad_ids}] + [{'type': 'image', 'data': im} for im in imgs]
+            bad_msgs = [{'role': 'user', 'content': bad_content}]
+            with pytest.raises(ValueError, match='image_tokens_expanded'):
+                vm.preprocess(bad_msgs, bad_ids, image_tokens_expanded=True)
+
+        with pytest.raises(ValueError, match='image_tokens_expanded'):
+            vm.preprocess(msgs1, 'plain string prompt', image_tokens_expanded=True)
+        with pytest.raises(ValueError, match='image_tokens_expanded'):
+            vm.preprocess(
+                [{'role': 'user', 'content': [{'type': 'text', 'text': [10, 20]}]}],
+                [10, 20],
+                image_tokens_expanded=True,
+            )
+
+        no_vis_proc = V41ImageProcessor(vision_enabled=False, image_token_id=tid)
+        with pytest.raises(ValueError, match='no vision tower'):
+            no_vis_proc.build_token_layout([10] + [tid] * n1 + [20], [p1], expanded=True)
+
+    def test_context_tool_result_images_and_tool_content_blocks_precedence(self, monkeypatch):
+        from lmdeploy.deepseek_v41_encoding import IMAGE_PLACEHOLDER
+        from lmdeploy.model import DeepseekV41ChatTemplate
+        from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor
+        from lmdeploy.vl.model.deepseek_v41 import DeepSeekV41VisionModel
+        from tests.test_lmdeploy.test_deepseek_v41_encoding import _make_mock_tokenizer
+
+        cfg = _make_tiny_vl_config()
+        mock_tok = _make_mock_tokenizer()
+        mock_tok.backend_tokenizer._added[IMAGE_PLACEHOLDER] = cfg.image_token_id
+
+        vm = DeepSeekV41VisionModel.__new__(DeepSeekV41VisionModel)
+        vm.hf_config = cfg
+        vm.backend = 'pytorch'
+        vm.mm_feature_dtype = None
+        vm.image_processor = V41ImageProcessor.from_config(cfg, dtype=torch.bfloat16)
+        vm.tokenizer = mock_tok
+        vm.image_token = IMAGE_PLACEHOLDER
+        vm.image_token_id = cfg.image_token_id
+
+        # Identical dimensions (16x16) so token counts match either way; only exact pixels distinguish A vs B.
+        img_ctx = Image.new('RGB', (16, 16), color=(0, 255, 0))
+        img_a = Image.new('RGB', (16, 16), color=(255, 0, 0))
+        img_b = Image.new('RGB', (16, 16), color=(0, 0, 255))
+        exp_a, exp_b = vm.image_processor.process_images([img_a, img_b], dtype=torch.bfloat16)
+
+        def _forbid_deepcopy(self, memo):
+            raise AssertionError('PIL.Image must not be deepcopied during context/tool VL preprocessing')
+
+        monkeypatch.setattr(Image.Image, '__deepcopy__', _forbid_deepcopy, raising=False)
+
+        context_for_prompt = [
+            {'role': 'user', 'content': [{'type': 'text', 'text': 'hist'}, {'type': 'image_url', 'image_url': {'url': 'hist.png'}}]},  # noqa: E501
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [
+                    {'id': 'call_a', 'type': 'function', 'function': {'name': 'fn_a', 'arguments': '{}'}},
+                    {'id': 'call_b', 'type': 'function', 'function': {'name': 'fn_b', 'arguments': '{}'}},
+                ],
+            },
+        ]
+        context_with_pil = [
+            {'role': 'user', 'content': [{'type': 'text', 'text': 'hist'}, {'type': 'image', 'data': img_ctx}]},
+            context_for_prompt[1],
+        ]
+        # Reversed tool results in current turn (call order lives only in `context`).
+        messages = [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_b',
+                'content': [{'type': 'text', 'text': 'result B'}, {'type': 'image', 'data': img_b}],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_a',
+                'content': [{'type': 'text', 'text': 'result A'}, {'type': 'image', 'data': img_a}],
+            },
+        ]
+        tmpl = DeepseekV41ChatTemplate()
+
+        # Path 1: explicit mm_processor_kwargs={'context': context} (even with PIL image in context, zero deepcopy!).
+        prompt_direct = tmpl.messages2prompt(messages, context=context_for_prompt, thinking_mode='chat')
+        assert prompt_direct.index('result A') < prompt_direct.index('result B')
+        res_direct = vm.preprocess(messages, prompt_direct, mm_processor_kwargs={'context': context_with_pil})
+        assert len(res_direct['multimodal']) == 2
+        assert torch.equal(res_direct['multimodal'][0]['pixel_values'], exp_a.pixel_values)
+        assert torch.equal(res_direct['multimodal'][1]['pixel_values'], exp_b.pixel_values)
+
+        # Path 2: get_input_prompt(..., chat_template_kwargs={'context': context}) carries shadow context.
+        prompt_via_hook = vm.get_input_prompt(
+            messages, tmpl, chat_template_kwargs={'context': context_for_prompt, 'thinking_mode': 'chat'}
+        )
+        res_via_hook = vm.preprocess(messages, prompt_via_hook)
+        assert len(res_via_hook['multimodal']) == 2
+        assert torch.equal(res_via_hook['multimodal'][0]['pixel_values'], exp_a.pixel_values)
+        assert torch.equal(res_via_hook['multimodal'][1]['pixel_values'], exp_b.pixel_values)
+
+        # Matching mm_processor_kwargs.context with chat_template_kwargs.context succeeds.
+        res_matching = vm.preprocess(messages, prompt_via_hook, mm_processor_kwargs={'context': context_with_pil})
+        assert torch.equal(res_matching['multimodal'][0]['pixel_values'], exp_a.pixel_values)
+        assert torch.equal(res_matching['multimodal'][1]['pixel_values'], exp_b.pixel_values)
+
+        # Conflicting mm_processor_kwargs.context vs chat_template_kwargs.context must raise ValueError (R3-N04).
+        reversed_context = [
+            context_with_pil[0],
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [
+                    {'id': 'call_b', 'type': 'function', 'function': {'name': 'fn_b', 'arguments': '{}'}},
+                    {'id': 'call_a', 'type': 'function', 'function': {'name': 'fn_a', 'arguments': '{}'}},
+                ],
+            },
+        ]
+        with pytest.raises(ValueError, match='Conflicting context'):
+            vm.preprocess(messages, prompt_via_hook, mm_processor_kwargs={'context': reversed_context})
+        with pytest.raises(ValueError, match='Conflicting context'):
+            vm.preprocess(messages, prompt_via_hook, mm_processor_kwargs={'context': []})
+        prompt_no_ctx = vm.get_input_prompt(messages, tmpl, chat_template_kwargs={'thinking_mode': 'chat'})
+        with pytest.raises(ValueError, match='Conflicting context'):
+            vm.preprocess(messages, prompt_no_ctx, mm_processor_kwargs={'context': reversed_context})
+
+        # Tool message precedence matches merge_tool_messages: non-empty content_blocks wins over list content,
+        # while str content wins over content_blocks.
+        both_lists = [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_a',
+                'content': [{'type': 'text', 'text': 'from content'}, {'type': 'image', 'data': img_b}],
+                'content_blocks': [{'type': 'text', 'text': 'from blocks'}, {'type': 'image', 'data': img_a}],
+            }
+        ]
+        p_both = tmpl.messages2prompt(both_lists, thinking_mode='chat')
+        assert 'from blocks' in p_both and 'from content' not in p_both
+        res_both = vm.preprocess(both_lists, p_both)
+        assert len(res_both['multimodal']) == 1
+        assert torch.equal(res_both['multimodal'][0]['pixel_values'], exp_a.pixel_values)
+
+        str_wins = [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_a',
+                'content': 'plain text wins',
+                'content_blocks': [{'type': 'image', 'data': img_a}],
+            }
+        ]
+        p_str = tmpl.messages2prompt(str_wins, thinking_mode='chat')
+        res_str = vm.preprocess(str_wins, p_str)
+        assert res_str['multimodal'] == []
+
+    def test_vl_preprocess_rejects_unparsed_media_urls_n04(self):
+        import io
+
+        from lmdeploy.deepseek_v41_encoding import IMAGE_PLACEHOLDER
+        from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor
+        from lmdeploy.vl.model.deepseek_v41 import DeepSeekV41VisionModel
+        from tests.test_lmdeploy.test_deepseek_v41_encoding import _make_mock_tokenizer
+
+        cfg = _make_tiny_vl_config()
+        vm = DeepSeekV41VisionModel.__new__(DeepSeekV41VisionModel)
+        vm.hf_config = cfg
+        vm.backend = 'pytorch'
+        vm.mm_feature_dtype = None
+        vm.image_processor = V41ImageProcessor.from_config(cfg, dtype=torch.bfloat16)
+        vm.tokenizer = _make_mock_tokenizer()
+        vm.image_token = IMAGE_PLACEHOLDER
+        vm.image_token_id = cfg.image_token_id
+
+        bad_cases = [
+            [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': 'https://evil.example/a.png'}}]}],
+            [{'role': 'user', 'content': [{'type': 'image', 'url': '/etc/passwd'}]}],
+            [{'role': 'user', 'content': [{'type': 'image', 'source': {'url': 'https://evil.example/a.png'}}]}],
+            [{'role': 'user', 'content': [{'type': 'image', 'data': 'https://evil.example/a.png'}]}],
+            [{'role': 'user', 'content': [{'type': 'image', 'data': None}]}],
+            [
+                {
+                    'role': 'user',
+                    'content_blocks': [
+                        {
+                            'type': 'tool_result',
+                            'tool_use_id': 'c1',
+                            'content': [{'type': 'image_url', 'image_url': {'url': '/etc/passwd'}}],
+                        }
+                    ],
+                }
+            ],
+        ]
+        for bad_msgs in bad_cases:
+            with pytest.raises(ValueError, match='pre-loaded'):
+                vm.preprocess(bad_msgs, [10, cfg.image_token_id, 20])
+
+        # Raw PNG bytes are accepted alongside PIL.Image.Image.
+        buf = io.BytesIO()
+        Image.new('RGB', (16, 16), color=(12, 34, 56)).save(buf, format='PNG')
+        res_bytes = vm.preprocess(
+            [{'role': 'user', 'content': [{'type': 'image', 'data': buf.getvalue()}]}],
+            [10, cfg.image_token_id, 20],
+        )
+        assert len(res_bytes['multimodal']) == 1
+
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
 class TestDeepseekV41VLForward:
