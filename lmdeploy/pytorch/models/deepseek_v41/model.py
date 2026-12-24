@@ -24,6 +24,7 @@ from lmdeploy.pytorch.configurations.deepseek_v41 import (
 )
 from lmdeploy.pytorch.consts import (
     V4_PACKED_TOKEN_DIM,
+    V41_BLOCK_SIZE,
     V41_COMPRESS_STATE_R2_CACHE_NAME,
     V41_COMPRESSED_KV_R1_CACHE_NAME,
     V41_COMPRESSED_KV_R2_CACHE_NAME,
@@ -76,6 +77,7 @@ from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 
 from .engram import EngramHasher, EngramLayout, V41Engram
+from .engram_loader import clear_persistent_engram_shm_cache
 from .image_processor import image_token_types, llm_grid
 from .vision import (
     VL_DELIMITER_KEYS,
@@ -105,6 +107,7 @@ _STACKED_SHARED_EXPERT_MAPPING = (
 # matching the default candidate window) so graphs never size index buffers to
 # num_gpu_blocks (~320K blocks on 4x H200 due to V4.1's 1,790 B/tok KV footprint).
 _V41_CUDAGRAPH_MIN_BLOCK_BUCKET = 256
+_DENSE_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 @contextmanager
@@ -175,7 +178,7 @@ def _dequantize_wo_a_shard(
 
 def _resolve_engram_placement() -> str:
     """Resolve Engram placement from ``LMDEPLOY_ENGRAM_PLACEMENT`` (auto|cpu|gpu)."""
-    raw = os.environ.get('LMDEPLOY_ENGRAM_PLACEMENT', 'auto').strip().lower()
+    raw = os.environ.get('LMDEPLOY_ENGRAM_PLACEMENT', envs.engram_placement).strip().lower()
     if raw not in ('auto', 'cpu', 'gpu'):
         raise ValueError(f'Invalid LMDEPLOY_ENGRAM_PLACEMENT={raw!r}; expected auto, cpu, or gpu.')
     if raw == 'auto':
@@ -400,6 +403,7 @@ class V41Compressor(nn.Module):
         self.register_buffer('_wgate_hi', None, persistent=False)
         self.register_buffer('_wgate_lo', None, persistent=False)
         self.router_gemm: RouterGemm | None = None
+        self._can_use_router_gemm = False
         if compress_ratio == 1:
             self.wkv = build_colwise_linear(args.dim, args.head_dim, False, dtype=dtype, device=device, is_tp=False)
             self.wgate = None
@@ -411,21 +415,27 @@ class V41Compressor(nn.Module):
             self.wgate = build_colwise_linear(
                 args.dim, args.head_dim, False, dtype=torch.float32, device=device, is_tp=False
             )
-            if not self.enable_deterministic:
-                self.router_gemm = RouterGemm(out_dtype=torch.float32)
+            self._ensure_router_gemm(device)
         else:
             raise ValueError(f'V41Compressor requires compress_ratio in (1, 2), got {compress_ratio}.')
-        self._can_use_router_gemm = self.router_gemm is not None and bool(
-            getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False)
-        )
+
+    def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
+        if self.compress_ratio != 2 or self.enable_deterministic:
+            return False
+        if self.router_gemm is None:
+            if not torch.cuda.is_available() or device is None or torch.device(device).type != 'cuda':
+                return False
+            self.router_gemm = RouterGemm(out_dtype=torch.float32)
+            self._can_use_router_gemm = bool(getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False))
+        return self._can_use_router_gemm
 
     def update_weights(self) -> None:
         """Cache BF16x2 splits of ratio-2 FP32 weights for Hopper/Blackwell BF16->FP32 GEMM."""
         if (
             self.compress_ratio != 2
             or self.enable_deterministic
-            or not self._can_use_router_gemm
             or self.wkv.weight.device.type != 'cuda'
+            or not self._ensure_router_gemm(self.wkv.weight.device)
         ):
             self._wkv_hi = self._wkv_lo = self._wgate_hi = self._wgate_lo = None
             return
@@ -449,13 +459,14 @@ class V41Compressor(nn.Module):
 
         if (
             not self.enable_deterministic
-            and self.router_gemm is not None
             and self._wkv_hi is not None
             and self._wgate_hi is not None
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.numel() > 0
             and self._wkv_hi.device == x.device
+            and self._ensure_router_gemm(x.device)
+            and self.router_gemm is not None
         ):
             x_2d = x.reshape(-1, x.size(-1))
             kv = self.router_gemm(x_2d, self._wkv_hi)
@@ -538,6 +549,7 @@ class V41Indexer(nn.Module):
             uses_candidates=self.uses_candidates,
             candidate_topk_blocks=args.candidate_topk_blocks,
             candidate_block_size=args.candidate_block_size,
+            deterministic=get_build_model_context().enable_deterministic,
         )
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
@@ -663,7 +675,6 @@ class V41Attention(nn.Module):
             device=device,
             is_tp=True,
             quant_config=quant_config,
-            dp_disable_tp=True,
             prefix=f'layers.{layer_id}.attn.wq_b',
         )
         self.kv_norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
@@ -871,19 +882,28 @@ class V41Gate(nn.Module):
         self.bias_vl = nn.Parameter(
             torch.empty(args.n_routed_experts, dtype=torch.float32, device=device), requires_grad=False
         )
-        self.router_gemm = RouterGemm(out_dtype=torch.float32) if not self.enable_deterministic else None
-        self._can_use_router_gemm = self.router_gemm is not None and bool(
-            getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False)
-        )
+        self.router_gemm: RouterGemm | None = None
+        self._can_use_router_gemm = False
+        self._ensure_router_gemm(device)
         self.register_buffer('_weight_hi', None, persistent=False)
         self.register_buffer('_weight_lo', None, persistent=False)
+
+    def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
+        if self.enable_deterministic:
+            return False
+        if self.router_gemm is None:
+            if not torch.cuda.is_available() or device is None or torch.device(device).type != 'cuda':
+                return False
+            self.router_gemm = RouterGemm(out_dtype=torch.float32)
+            self._can_use_router_gemm = bool(getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False))
+        return self._can_use_router_gemm
 
     def update_weights(self) -> None:
         """Cache BF16x2 split only when ``weight`` is non-BF16 (BF16 runs ``RouterGemm`` directly)."""
         if (
             self.enable_deterministic
-            or not self._can_use_router_gemm
             or self.weight.device.type != 'cuda'
+            or not self._ensure_router_gemm(self.weight.device)
             or self.weight.dtype == torch.bfloat16
         ):
             self._weight_hi = None
@@ -903,12 +923,12 @@ class V41Gate(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
             not self.enable_deterministic
-            and self._can_use_router_gemm
-            and self.router_gemm is not None
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.dim() == 2
             and x.numel() > 0
+            and self._ensure_router_gemm(x.device)
+            and self.router_gemm is not None
         ):
             if self.weight.dtype == torch.bfloat16:
                 logits = self.router_gemm(x, self.weight)
@@ -1059,13 +1079,15 @@ class V41MoE(nn.Module):
             args.n_routed_experts,
             args.n_activated_experts,
             swiglu_limit=args.swiglu_limit,
+            enable_v41_mxfp4=True,
             device=device,
         )
         dist_cfg = get_dist_manager().current_config()
         attn_tp, _ = get_tp_world_rank('attn')
         self._fuse_shared_ar = _can_fuse_shared_all_reduce(self.experts, attn_tp, dist_cfg)
         self._gate_ids_dtype = (
-            torch.int32 if type(self.experts.impl).__name__ == 'FlashInferV41MXFP4MoEImpl' else torch.int64
+            torch.int32 if getattr(getattr(self.experts, 'impl', None), 'prefers_int32_topk_ids', False)
+            else torch.int64
         )
         self.shared_experts = V41SharedExpert(
             config,
@@ -1157,9 +1179,11 @@ class V41Block(nn.Module):
         self.register_buffer('_hc_attn_fn_lo', None, persistent=False)
         self.register_buffer('_hc_ffn_fn_hi', None, persistent=False)
         self.register_buffer('_hc_ffn_fn_lo', None, persistent=False)
+        self._updated_since_load = False
 
     def update_weights(self) -> None:
         """Cache BF16x2 splits of ``hc_{attn,ffn}_fn`` for fast prefill mHC (``M > 128``)."""
+        self._updated_since_load = True
         if self.enable_deterministic or self.hc_attn_fn.device.type != 'cuda':
             self._hc_attn_fn_hi = self._hc_attn_fn_lo = None
             self._hc_ffn_fn_hi = self._hc_ffn_fn_lo = None
@@ -1503,11 +1527,23 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             for layer_idx in range(args.n_layers)
         ])
         self.norm = RMSNorm(args.dim, args.norm_eps, dtype=self.dtype, device=self.device)
+        fp32_head_env = (
+            envs.env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
+            if 'LMDEPLOY_V41_FP32_LM_HEAD' in os.environ
+            else envs.v41_fp32_lm_head
+        )
+        use_fp32_lm_head = bool(
+            getattr(build_ctx, 'fp32_lm_head', False)
+            or getattr(config, 'fp32_lm_head', False)
+            or getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
+            or fp32_head_env
+        )
+        head_dtype = torch.float32 if use_fp32_lm_head else self.dtype
         self.head = self.build_lm_head(
             args.dim,
             args.vocab_size,
             bias=False,
-            dtype=self.dtype,
+            dtype=head_dtype,
             device=self.device,
         )
         if self.has_vision:
@@ -1538,8 +1574,14 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._has_r2_layers = any(r == 2 for r in args.compress_ratios)
         self._load_buffers: dict[str, torch.Tensor] = {}
         self._loaded_checkpoint_keys: set[str] = set()
+        self._auto_quantized_scale_keys: set[str] = set()
         self._loaded_external_keys: set[str] = set()
         self._has_completed_initial_load: bool = False
+        self._initial_load_completed_this_update: bool = False
+        self._in_online_weight_update: bool = False
+        self._external_weights_ctx: dict[str, Any] | None = None
+        self._cache_config: Any = None
+        self._any_rank_return_routed_experts: bool = bool(self.enable_return_routed_experts)
         self.register_buffer('_l0_hc_attn_fn_sum', None, persistent=False)
         self._shifted_mhc_warmed = False
         self._engram_stream: torch.cuda.Stream | None = None
@@ -1564,6 +1606,43 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             layer.ffn.shared_experts.enable_deterministic = flag
             if layer.attn.compressor is not None:
                 layer.attn.compressor.enable_deterministic = flag
+            if layer.attn.indexer is not None:
+                layer.attn.indexer.runner.deterministic = flag
+
+    def set_external_weights_context(self, ctx: dict[str, Any] | None) -> None:
+        """Store external checkpoint source metadata (used for ``empty_init`` / level-2 Engram loads)."""
+        self._external_weights_ctx = dict(ctx) if ctx is not None else None
+        if ctx and ctx.get('model_path') and not getattr(self.config, '_model_path', None):
+            self.config._model_path = ctx['model_path']
+
+    def set_global_return_routed_experts(self, enabled: bool) -> None:
+        """Record whether ANY TP/EP rank collects routed experts (keeps replay collective-consistent)."""
+        self._any_rank_return_routed_experts = bool(enabled) or bool(self.enable_return_routed_experts)
+
+    def set_cache_config(self, cache_config: Any) -> None:
+        """Store active cache configuration so warmup variants see ``num_gpu_blocks`` before ``StepContext``."""
+        self._cache_config = cache_config
+
+    def begin_weight_update(self) -> None:
+        """Enter online weight-update mode (idempotent across buckets until finalized)."""
+        if not self._in_online_weight_update:
+            self._in_online_weight_update = True
+            self._initial_load_completed_this_update = False
+            self._load_buffers.clear()
+            if not self._has_completed_initial_load:
+                self._loaded_checkpoint_keys.clear()
+                self._auto_quantized_scale_keys.clear()
+
+    def abort_weight_update(self) -> None:
+        """Discard in-flight online weight-update state after a mid-bucket, finalize, or vote failure."""
+        self._in_online_weight_update = False
+        self._load_buffers.clear()
+        if self._initial_load_completed_this_update:
+            self._has_completed_initial_load = False
+            self._initial_load_completed_this_update = False
+        if not self._has_completed_initial_load:
+            self._loaded_checkpoint_keys.clear()
+            self._auto_quantized_scale_keys.clear()
 
     def _resolve_model_path(self, model_path: str | None = None) -> str | None:
         if model_path:
@@ -1706,21 +1785,36 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         attn_metadata: Any = None,
         max_gpu_blocks: int | None = None,
         block_size: int | None = None,
+        cudagraph_block_bucket: int | None = None,
     ) -> int:
         """Compute a power-of-two paged block-table width bucket for decode CUDA graphs."""
-        cache_cfg = None if context is None else getattr(context, 'cache_config', None)
+        cache_cfg = (None if context is None else getattr(context, 'cache_config', None)) or self._cache_config
         bs = block_size if block_size is not None else getattr(cache_cfg, 'block_size', None)
-        bs = int(bs) if bs is not None and int(bs) > 0 else 64
+        bs = int(bs) if bs is not None and int(bs) > 0 else V41_BLOCK_SIZE
 
         max_pos_blocks = max(1, (self.args.max_position_embeddings + bs - 1) // bs)
+        session_len = getattr(cache_cfg, 'session_len', None) or getattr(cache_cfg, 'max_session_len', None)
+        if session_len is not None and int(session_len) > 0:
+            max_pos_blocks = min(max_pos_blocks, max(1, (int(session_len) + bs - 1) // bs))
         gpu_blocks = max_gpu_blocks if max_gpu_blocks is not None else getattr(cache_cfg, 'num_gpu_blocks', None)
         cap = min(max_pos_blocks, int(gpu_blocks)) if gpu_blocks is not None and int(gpu_blocks) > 0 else max_pos_blocks
+
+        if cudagraph_block_bucket is not None:
+            cur_blocks = max(1, int(cudagraph_block_bucket))
+            target = max(_V41_CUDAGRAPH_MIN_BLOCK_BUCKET, cur_blocks)
+            bucket = 1 << (target - 1).bit_length()
+            return max(1, min(bucket, cap))
 
         dp_meta = None if context is None else getattr(context, 'dp_meta', None)
         if dp_meta is not None:
             # All DP ranks must select the same graph key (including dummy ranks).
+            # Warmup leaves dp_meta.max_kv_seqlen unset -> default to the base bucket instead of full cap.
             dp_max_kv = getattr(dp_meta, 'max_kv_seqlen', None)
-            cur_blocks = (int(dp_max_kv) + bs - 1) // bs if dp_max_kv is not None and int(dp_max_kv) > 0 else cap
+            cur_blocks = (
+                (int(dp_max_kv) + bs - 1) // bs
+                if dp_max_kv is not None and int(dp_max_kv) > 0
+                else _V41_CUDAGRAPH_MIN_BLOCK_BUCKET
+            )
         else:
             bo = getattr(attn_metadata, 'block_offsets', None)
             if bo is None and context is not None:
@@ -1733,6 +1827,38 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         target = max(_V41_CUDAGRAPH_MIN_BLOCK_BUCKET, cur_blocks)
         bucket = 1 << (target - 1).bit_length()
         return max(cur_blocks, min(bucket, cap))
+
+    def get_decode_warmup_variants(self) -> tuple[dict[str, int], ...]:
+        """Pre-capture decode CUDA graph block-table buckets up to ``v41_cudagraph_warmup_max_len``."""
+        context = self.ctx_mgr.current_context()
+        cache_cfg = (None if context is None else getattr(context, 'cache_config', None)) or self._cache_config
+        bs_raw = getattr(cache_cfg, 'block_size', None)
+        bs = int(bs_raw) if bs_raw is not None and int(bs_raw) > 0 else V41_BLOCK_SIZE
+        warmup_max_len = (
+            max(0, envs.env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 32768))
+            if 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
+            else int(envs.v41_cudagraph_warmup_max_len)
+        )
+        max_pos_blocks = max(1, (self.args.max_position_embeddings + bs - 1) // bs)
+        if cache_cfg is not None:
+            session_len = getattr(cache_cfg, 'session_len', None) or getattr(cache_cfg, 'max_session_len', None)
+            if session_len is not None and int(session_len) > 0:
+                max_pos_blocks = min(max_pos_blocks, max(1, (int(session_len) + bs - 1) // bs))
+            gpu_blocks = getattr(cache_cfg, 'num_gpu_blocks', None)
+            if gpu_blocks is not None and int(gpu_blocks) > 0:
+                max_pos_blocks = min(max_pos_blocks, int(gpu_blocks))
+        if warmup_max_len <= 0:
+            return ({},)
+        target_cap = min(max_pos_blocks, max(1, (warmup_max_len + bs - 1) // bs))
+        min_bucket = min(_V41_CUDAGRAPH_MIN_BLOCK_BUCKET, max_pos_blocks)
+        buckets: list[int] = [min_bucket]
+        cur = _V41_CUDAGRAPH_MIN_BLOCK_BUCKET
+        while cur < target_cap:
+            cur *= 2
+            b = min(cur, max_pos_blocks)
+            if b > buckets[-1]:
+                buckets.append(b)
+        return tuple({'cudagraph_block_bucket': b} for b in buckets)
 
     def support_cuda_graph(
         self,
@@ -1767,7 +1893,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     def get_cudagraph_extra_key(self, **kwargs) -> tuple:
         """Key decode CUDA graphs by paged block-table bucket width."""
         context = self.ctx_mgr.current_context()
-        return (self._cudagraph_block_bucket(context, attn_metadata=kwargs.get('attn_metadata')), )
+        return (
+            self._cudagraph_block_bucket(
+                context,
+                attn_metadata=kwargs.get('attn_metadata'),
+                cudagraph_block_bucket=kwargs.get('cudagraph_block_bucket'),
+            ),
+        )
 
     def make_buffers_cudagraph(
         self,
@@ -1786,6 +1918,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             attn_metadata=attn_metadata,
             max_gpu_blocks=graph_meta.num_blocks,
             block_size=graph_meta.block_size,
+            cudagraph_block_bucket=kwargs.get('cudagraph_block_bucket'),
         )
         if bucket < graph_meta.num_blocks:
             graph_meta.num_blocks = bucket
@@ -1857,11 +1990,19 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return None
         if v41_meta.q_seqlens.is_cuda and torch.cuda.is_current_stream_capturing():
             return None
-        if self.enable_return_routed_experts or self.enable_deterministic:
+        if self.enable_return_routed_experts or self._any_rank_return_routed_experts or self.enable_deterministic:
             return None
         if self._has_target_aux_hidden_states or bool(getattr(self, 'target_aux_hidden_state_layers', ())):
             return None
         if getattr(context, 'require_all_logits', False) or getattr(context, 'has_logits_indices', False):
+            return None
+        if getattr(context, 'is_chunk', False) and not getattr(context, 'is_last_chunk', True):
+            return None
+        cache_cfg = getattr(context, 'cache_config', None)
+        if getattr(cache_cfg, 'enable_prefix_caching', False):
+            return None
+        kv_transfer = getattr(cache_cfg, 'kv_transfer_config', None)
+        if kv_transfer is not None and getattr(kv_transfer, 'kv_connector', None) == 'MooncakeStoreConnector':
             return None
         if getattr(context, 'dp_meta', None) is not None or getattr(context, 'enable_microbatch', False):
             return None
@@ -1907,13 +2048,26 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         assert cut is not None
         return cut, rows, replay_meta
 
-    def _refresh_derived_weights(self) -> None:
-        """Refresh all cached derived buffers after initial load or online RL updates."""
+    def _refresh_derived_weights(self, *, skip_children: bool = False) -> None:
+        """Refresh cached derived buffers after initial load or online RL updates."""
         self._refresh_l0_hc_presum()
+        if skip_children:
+            return
         for layer in self.layers:
             layer.update_weights()
             layer.ffn.gate.update_weights()
-            for proj in (layer.attn.wq_a_wkv, layer.ffn.shared_experts.w13, layer.ffn.shared_experts.w2):
+            projs: list[Any] = [
+                layer.attn.wq_a_wkv,
+                layer.attn.wq_b,
+                layer.attn.wo_b,
+                layer.ffn.shared_experts.w13,
+                layer.ffn.shared_experts.w2,
+            ]
+            if layer.attn.indexer is not None:
+                projs.append(layer.attn.indexer.wq_b)
+            if layer.engram is not None:
+                projs.append(layer.engram.wkv)
+            for proj in projs:
                 updater = getattr(proj, 'update_weights', None)
                 if updater is not None:
                     updater()
@@ -1925,11 +2079,17 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     def update_weights(self):
         if getattr(self.config, 'tie_word_embeddings', False):
             self.head.weight = self.embed.weight
-        self._refresh_derived_weights()
+        # Child modules are visited individually by model_weight_loader.process_weights_after_loading;
+        # avoid re-running their update_weights() here (standalone process_weights_after_loading()
+        # still refreshes all children when _updated_since_load is False).
+        self._refresh_l0_hc_presum()
 
     def on_sleep(self, level: int = 1) -> None:
         if level >= 2:
             self._load_buffers.clear()
+            self._auto_quantized_scale_keys.clear()
+            self._in_online_weight_update = False
+            self._initial_load_completed_this_update = False
         if self.vision is not None:
             self.vision.clear_cache()
         for layer in self.layers:
@@ -1940,6 +2100,23 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         for layer in self.layers:
             if layer.engram is not None:
                 layer.engram.on_wakeup()
+
+    def on_release(self) -> None:
+        """Hard-release model resources including persistent CPU /dev/shm Engram mappings."""
+        self._load_buffers.clear()
+        self._auto_quantized_scale_keys.clear()
+        self._in_online_weight_update = False
+        self._initial_load_completed_this_update = False
+        if self.vision is not None:
+            self.vision.clear_cache()
+        for layer in self.layers:
+            if layer.engram is not None:
+                on_rel = getattr(layer.engram, 'on_release', None)
+                if on_rel is not None:
+                    on_rel()
+                else:
+                    layer.engram.on_sleep(2)
+        clear_persistent_engram_shm_cache()
 
     @staticmethod
     def _has_multimodal_values(input_multimodals: Any) -> bool:
@@ -2096,6 +2273,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             raise RuntimeError('DeepSeek-V4.1 requires state_ids to provide stable cache slots.')
 
         context = self.ctx_mgr.current_context()
+        kwargs.pop('cudagraph_block_bucket', None)
         vision_items: list[_V41VisionSpan] | None = kwargs.pop('vision_items', None)
         image_mask: torch.Tensor | None = kwargs.pop('image_mask', None)
         if not self.has_vision:
@@ -2610,47 +2788,178 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             loaded = loaded | self._loaded_external_keys
         return expected - loaded
 
-    def process_weights_after_loading(self) -> None:
-        """Verify weight pairing/completeness and prepare shifted mHC + Engram stream."""
-        if self._load_buffers:
-            raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
-        if self._loaded_checkpoint_keys and not self._has_completed_initial_load:
-            missing = self.get_missing_checkpoint_weights(include_external=False)
-            if missing:
-                sample = sorted(missing)[:10]
-                raise RuntimeError(
-                    f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
-                )
-            self._has_completed_initial_load = True
-        self._refresh_derived_weights()
-        if len(self.layers) == 0:
+    @staticmethod
+    def _has_external_engram_source(model_path: str | None, runai_uri: str | None) -> bool:
+        if runai_uri:
+            return True
+        if not model_path or not os.path.isdir(model_path):
+            return False
+        if os.path.isfile(os.path.join(model_path, 'model.safetensors.index.json')):
+            return True
+        if os.path.isfile(os.path.join(model_path, 'model.safetensors')):
+            return True
+        return any(name.endswith('.safetensors') for name in os.listdir(model_path))
+
+    def _maybe_autoload_engram(self) -> None:
+        """Single-rank fallback to auto-load frozen external Engram tables during finalization.
+
+        Multi-rank engines must load external weights at build/wakeup time (outside
+        ``process_weights_after_loading``) so no distributed collective can race a peer's
+        manifest/finalization failure.
+        """
+        if self.engram_layout is None or len(self.layers) == 0:
+            return
+        if not any(layer.engram is not None and not layer.engram.store.is_loaded for layer in self.layers):
+            return
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            return
+        allow_autoload = (
+            envs.env_to_bool('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', True)
+            if 'LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT' in os.environ
+            else bool(envs.engram_load_on_empty_init)
+        )
+        if not allow_autoload:
             return
         dev = self.layers[0].hc_attn_fn.device
-        if dev.type != 'cuda':
+        if dev.type == 'meta':
             return
-        args = self.args
-        if (
-            not self.enable_deterministic
-            and not self._shifted_mhc_warmed
-            and can_use_shifted_mhc_5120(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
-        ):
-            warmup_shifted_mhc_5120(dev, rms_norm_eps=args.norm_eps, hc_eps=args.hc_eps)
-            self._shifted_mhc_warmed = True
-        if self.engram_layout is not None:
-            self._ensure_engram_stream(dev)
+        ext_ctx = self._external_weights_ctx or {}
+        model_path = ext_ctx.get('model_path') or self._resolve_model_path()
+        runai_uri = ext_ctx.get('runai_uri')
+        runai_config = ext_ctx.get('runai_config')
+        if not model_path or not self._has_external_engram_source(model_path, runai_uri):
+            return
+        if self.engram_hasher is None and not _has_tokenizer_json(model_path):
+            return
+        self.load_external_weights(model_path, runai_uri=runai_uri, device=dev, runai_config=runai_config)
+
+    def validate_external_weights_ready(self) -> None:
+        """Verify Engram hasher and external embedding stores are loaded before serving."""
+        if self.engram_layout is None or len(self.layers) == 0:
+            return
+        if self.layers[0].hc_attn_fn.device.type == 'meta':
+            return
+        missing_layers = [
+            layer.layer_id
+            for layer in self.layers
+            if layer.engram is not None and not layer.engram.store.is_loaded
+        ]
+        if missing_layers:
+            raise RuntimeError(
+                f'DeepSeek-V4.1 external Engram weights are not loaded for layer(s) {missing_layers}; '
+                'ensure load_external_weights() ran before finalizing weights.'
+            )
+        if self.engram_hasher is None:
+            model_path = self._resolve_model_path()
+            if _has_tokenizer_json(model_path):
+                self._init_engram_hasher(model_path, device=self.layers[0].hc_attn_fn.device)
+            else:
+                raise RuntimeError(
+                    'DeepSeek-V4.1 Engram hasher is not initialized; '
+                    'tokenizer.json is required via config._model_path or load_external_weights().'
+                )
+
+    def process_weights_after_loading(self) -> None:
+        """Verify weight pairing/completeness and prepare shifted mHC + Engram stream."""
+        try:
+            if self._load_buffers:
+                raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
+            validating_initial = not self._has_completed_initial_load and (
+                bool(self._loaded_checkpoint_keys) or self._in_online_weight_update
+            )
+            if validating_initial:
+                missing = self.get_missing_checkpoint_weights(include_external=False)
+                if missing:
+                    sample = sorted(missing)[:10]
+                    raise RuntimeError(
+                        f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
+                    )
+            children_updated = bool(self.layers) and all(layer._updated_since_load for layer in self.layers)
+            self._refresh_derived_weights(skip_children=children_updated)
+            for layer in self.layers:
+                layer._updated_since_load = False
+            if validating_initial:
+                self._maybe_autoload_engram()
+                self.validate_external_weights_ready()
+                self._has_completed_initial_load = True
+                if self._in_online_weight_update:
+                    self._initial_load_completed_this_update = True
+                self._auto_quantized_scale_keys.clear()
+            elif self._in_online_weight_update:
+                self.validate_external_weights_ready()
+            if len(self.layers) == 0:
+                return
+            dev = self.layers[0].hc_attn_fn.device
+            if dev.type != 'cuda':
+                return
+            args = self.args
+            if (
+                not self.enable_deterministic
+                and not self._shifted_mhc_warmed
+                and can_use_shifted_mhc_5120(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
+            ):
+                warmup_shifted_mhc_5120(dev, rms_norm_eps=args.norm_eps, hc_eps=args.hc_eps)
+                self._shifted_mhc_warmed = True
+            if self.engram_layout is not None:
+                self._ensure_engram_stream(dev)
+        finally:
+            self._in_online_weight_update = False
+
+    def _maybe_mark_auto_quantized_scale(self, name: str, weight: torch.Tensor, param: nn.Parameter) -> None:
+        """Track synthesized ``.scale`` keys for BF16 auto-quant and invalidate them if overwritten by raw FP8."""
+        if not self._is_quantized() or not name.endswith('.weight') or weight.device.type == 'meta':
+            return
+        if param.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+            return
+        scale_name = name[:-7] + '.scale'
+        if weight.dtype in _DENSE_FLOAT_DTYPES:
+            self._loaded_checkpoint_keys.add(scale_name)
+            self._auto_quantized_scale_keys.add(scale_name)
+        elif weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and scale_name in self._auto_quantized_scale_keys:
+            self._auto_quantized_scale_keys.discard(scale_name)
+            self._loaded_checkpoint_keys.discard(scale_name)
 
     def _load_wo_a(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
         o_groups = self.args.o_groups
-        if not self._is_quantized():
+        direct_dense = (
+            not self._is_quantized()
+            or (
+                name.endswith('.weight')
+                and weight.dtype in _DENSE_FLOAT_DTYPES
+                and weight.device.type != 'meta'
+                and weight.ndim == 2
+            )
+        )
+        if direct_dense:
             if not name.endswith('.weight') or name not in params_dict:
                 raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-            grouped = weight.view(o_groups, -1, weight.size(-1)).transpose(-1, -2)
-            load_weight(params_dict[name], grouped)
+            param = params_dict[name]
+            expected_shape = (o_groups * param.size(2), param.size(1))
+            if weight.device.type != 'meta' and tuple(weight.shape) != expected_shape:
+                raise ValueError(
+                    f'Invalid dense wo_a weight shape for {name}: '
+                    f'expected {expected_shape}, got {tuple(weight.shape)}.'
+                )
+            if self._is_quantized():
+                scale_name = name[:-7] + '.scale'
+                if scale_name in self._load_buffers:
+                    raise ValueError(
+                        f'Conflicting dense wo_a weight {name} received after pending scale {scale_name}.'
+                    )
+                self._loaded_checkpoint_keys.add(scale_name)
+                self._auto_quantized_scale_keys.add(scale_name)
+            grouped = weight.view(o_groups, param.size(2), param.size(1)).transpose(-1, -2)
+            load_weight(param, grouped)
             return
 
         if name.endswith('.weight'):
+            if weight.device.type != 'meta' and weight.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+                raise ValueError(f'Unsupported quantized wo_a weight dtype {weight.dtype} for {name}.')
             weight_name = name
             scale_name = name[:-7] + '.scale'
+            if scale_name in self._auto_quantized_scale_keys:
+                self._auto_quantized_scale_keys.discard(scale_name)
+                self._loaded_checkpoint_keys.discard(scale_name)
         elif name.endswith('.scale'):
             scale_name = name
             weight_name = name[:-6] + '.weight'
@@ -2667,9 +2976,14 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return
         partner = self._load_buffers.pop(partner_name)
         w_tensor, s_tensor = (weight, partner) if name == weight_name else (partner, weight)
-        dequantized = _dequantize_wo_a_shard(w_tensor, s_tensor, world_size=1, rank=0)
-        grouped = dequantized.view(o_groups, -1, dequantized.size(-1)).transpose(-1, -2)
-        load_weight(params_dict[weight_name], grouped)
+        world_size, rank = get_tp_world_rank('attn')
+        dequantized = _dequantize_wo_a_shard(w_tensor, s_tensor, world_size=world_size, rank=rank)
+        local_groups = o_groups // world_size
+        grouped = dequantized.view(local_groups, -1, dequantized.size(-1)).transpose(-1, -2)
+        if world_size == 1:
+            load_weight(params_dict[weight_name], grouped)
+        else:
+            params_dict[weight_name].data.copy_(grouped)
 
     def _load_weights_attn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
         if '.wo_a.' in name:
@@ -2681,11 +2995,15 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 mapped = target_name.replace(shard_name, param_name)
                 if mapped not in params_dict:
                     raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                load_weight(params_dict[mapped], weight, shard_id=shard_id)
+                param = params_dict[mapped]
+                load_weight(param, weight, shard_id=shard_id)
+                self._maybe_mark_auto_quantized_scale(name, weight, param)
                 return
         if target_name not in params_dict:
             raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-        load_weight(params_dict[target_name], weight)
+        param = params_dict[target_name]
+        load_weight(param, weight)
+        self._maybe_mark_auto_quantized_scale(name, weight, param)
 
     def _load_weights_ffn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
         if '.shared_experts.' in name:
@@ -2695,11 +3013,15 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     mapped = target_name.replace(shard_name, param_name)
                     if mapped not in params_dict:
                         raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                    load_weight(params_dict[mapped], weight, shard_id=shard_id)
+                    param = params_dict[mapped]
+                    load_weight(param, weight, shard_id=shard_id)
+                    self._maybe_mark_auto_quantized_scale(name, weight, param)
                     return
             if target_name not in params_dict:
                 raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-            load_weight(params_dict[target_name], weight)
+            param = params_dict[target_name]
+            load_weight(param, weight)
+            self._maybe_mark_auto_quantized_scale(name, weight, param)
             return
 
         mapped_expert = _map_v41_expert_param_name(name)
@@ -2718,12 +3040,28 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
         if target_name not in params_dict:
             raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-        load_weight(params_dict[target_name], weight)
+        param = params_dict[target_name]
+        load_weight(param, weight)
+        self._maybe_mark_auto_quantized_scale(name, weight, param)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         """Strictly load Pass-1 checkpoint weights (no ``model.`` prefix)."""
+        for layer in self.layers:
+            layer._updated_since_load = False
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
+            if name in self._engram_embed_names:
+                if not self._in_online_weight_update:
+                    continue
+                match = _LAYER_PREFIX_RE.match(name)
+                if match is None:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                layer = self.layers[int(match.group(1))]
+                if layer.engram is None:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                layer.engram.load_online_embed_tensor(name, loaded_weight)
+                self._loaded_external_keys.add(name)
+                continue
             if self.is_unused_checkpoint_weight(name):
                 continue
             if name.startswith(_VISION_PREFIXES) or name in _IMAGE_EXACT_KEYS:
@@ -2741,3 +3079,4 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
                 load_weight(params_dict[name], loaded_weight)
             self._loaded_checkpoint_keys.add(name)
+            self._auto_quantized_scale_keys.discard(name)

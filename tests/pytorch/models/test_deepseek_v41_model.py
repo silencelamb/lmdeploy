@@ -257,10 +257,12 @@ class TestDeepseekV41ConfigAndBuilder:
         assert cache_cfg.window_size == -1
 
         # Verify ModelConfig.from_pretrained resolves DeepseekV41ModelConfigBuilder and dtype=bf16.
-        mc_pre = ModelConfig.from_pretrained(str(META_DIR), dtype='auto')
+        dev_type = 'cuda' if HAS_CUDA else 'cpu'
+        mc_pre = ModelConfig.from_pretrained(str(META_DIR), dtype='auto', device_type=dev_type)
         assert mc_pre.use_standard_kv_cache is False
         assert mc_pre.block_size == 64
-        assert mc_pre.dtype == torch.bfloat16
+        if HAS_CUDA:
+            assert mc_pre.dtype == torch.bfloat16
 
     def test_module_map_registration(self):
         from lmdeploy.pytorch.models.module_map import MODULE_MAP
@@ -295,7 +297,9 @@ class TestDeepseekV41CacheCollectionAndManifest:
         from lmdeploy.pytorch.models.patch import build_model_context
 
         hf_config = config_from_pretrained(str(META_CONFIG))
-        model_cfg = ModelConfig.from_hf_config(hf_config, model_path=str(META_DIR))
+        model_cfg = ModelConfig.from_hf_config(
+            hf_config, model_path=str(META_DIR), device_type='cuda' if HAS_CUDA else 'cpu'
+        )
         bm_ctx = _build_ctx_for_config(hf_config)
         ctx_mgr = StepContextManager(bm_ctx)
 
@@ -2453,7 +2457,7 @@ class TestDeepseekV41C8dPerf:
             (1, 4, 4, 1, True, True, True, False, 1, 0),   # TP4+EP4 FlashInfer
             (1, 8, 8, 1, True, True, True, False, 1, 0),   # TP8+EP8 FlashInfer
             (1, 4, 4, 1, False, True, False, True, 0, 0),  # TP4+EP4 Triton/DeepEP
-            (1, 1, 4, 4, False, True, True, False, 0, 1),  # TP4+EP1
+            (1, 1, 4, 4, False, True, True, False, 1, 0),  # TP4+EP1 (P3-3: uses attn_tp_group.all_reduce_)
             (4, 4, 1, 1, False, False, False, False, 0, 0),  # DP4+EP4
             (4, 8, 2, 1, False, True, False, True, 0, 0),  # TP2+DP4+EP8
             (1, 1, 1, 1, False, False, False, False, 0, 0),  # TP1
@@ -2867,7 +2871,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             (False, None, True, True),
             (False, '1', False, True),
             (False, '0', True, False),
-            (True, '1', True, False),
+            (True, '1', True, True),
         ],
     )
     def test_level2_wakeup_reloads_external_weights_and_partial_bucket_flag(
@@ -2895,7 +2899,11 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
                 super().__init__()
                 self.weight = torch.nn.Parameter(torch.empty(0, device='meta'))
                 self._has_completed_initial_load = False
+                self._in_online_weight_update = False
                 self.loaded_names: list[str] = []
+
+            def begin_weight_update(self):
+                self._in_online_weight_update = True
 
             def load_external_weights(self, model_path, runai_uri=None, device=None, runai_config=None):
                 events.append(('load_ext', in_ctx['active'], model_path, runai_uri, device, runai_config))
@@ -2916,9 +2924,8 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         agent.memdecode_agent = None
         agent.patched_model = SimpleNamespace(get_model=lambda: _RebuiltModel())
         agent.spec_agent = SimpleNamespace(get_model=lambda: None, cache_config=object())
-        agent.cache_config = object()
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.misc_config = SimpleNamespace(empty_init=initial_empty)
-        agent._initial_empty_init = initial_empty
         agent._cache_plan_block_nbytes = (64, 0)
         agent.model_path = '/fallback/ckpt'
         agent.backend_config = SimpleNamespace(model_loader_extra_config={'concurrency': 4})
@@ -2958,12 +2965,14 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         else:
             assert events == ['build_model', 'build_cache_plans', 'build_graph_runner']
 
-        # _load_updated_weight_bucket disables strict initial missing-key check for partial RL updates.
+        # _load_updated_weight_bucket calls begin_weight_update() WITHOUT bypassing initial-load completeness!
         assert rebuilt._has_completed_initial_load is False
+        assert rebuilt._in_online_weight_update is False
         agent._check_rl_store_weights_update = lambda: None
         agent._split_updated_weights = lambda w: (w, [])
         agent._load_updated_weight_bucket([('layers.0.ffn.gate.weight', torch.empty(1))], 'update_weights_from_ipc')
-        assert rebuilt._has_completed_initial_load is True
+        assert rebuilt._has_completed_initial_load is False
+        assert rebuilt._in_online_weight_update is True
         assert rebuilt.loaded_names == ['layers.0.ffn.gate.weight']
 
     @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
@@ -3225,3 +3234,684 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             assert torch.equal(attn.wq_a_wkv.weight[cfg.q_lora_rank:], old_wkv_param)
             assert not torch.equal(qa_after, qa_before)
             torch.testing.assert_close(kv_after.float(), kv_before.float(), atol=1e-2, rtol=1e-2)
+
+    def test_lazy_init_hf_config_envs_and_cpu_meta_safe_init(self, monkeypatch):
+        """A01, A04, A06, A10: lazy __init__, tie_word_embeddings roundtrip, envs registration, CPU/meta RouterGemm."""
+        import subprocess
+        import sys
+
+        from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
+        from lmdeploy.pytorch import envs
+        from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder, update_cache_config
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
+
+        # A01: importing image_processor must not pull deepseek_v41.model or flash_mla/tilelang.
+        code = (
+            "import sys; "
+            "from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor; "
+            "assert 'lmdeploy.pytorch.models.deepseek_v41.model' not in sys.modules; "
+            "assert 'flash_mla' not in sys.modules and 'tilelang' not in sys.modules"
+        )
+        res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, res.stderr
+
+        # A10: tie_word_embeddings kwarg & to_dict() roundtrip must not raise TypeError.
+        cfg_t = DeepseekV41Config(tie_word_embeddings=True)
+        assert cfg_t.tie_word_embeddings is True
+        assert cfg_t.text_config.tie_word_embeddings is True
+        cfg_rt = DeepseekV41Config(**cfg_t.to_dict())
+        assert cfg_rt.tie_word_embeddings is True
+
+        # A06: centralized V4.1/Engram env attributes exist in envs.py.
+        for attr in (
+            'v41_fp8_b32_gemv',
+            'v41_fp32_lm_head',
+            'v41_engram_frozen',
+            'v41_cudagraph_warmup_max_len',
+            'engram_placement',
+            'engram_cpu_uva',
+            'engram_chunk_mb',
+            'engram_reload_on_wakeup',
+            'engram_load_on_empty_init',
+        ):
+            assert hasattr(envs, attr), f'Missing envs.{attr}'
+
+        # Configurations: prefix_cache_block_aligned, dynamic engram history width (skipped when no Engram), fp32 head.
+        cfg_no_eng = _make_tiny_v41_config(num_layers=4, quantized=False)
+        cfg_no_eng.engram_layer_ids = []
+        cfg_no_eng.text_config.engram_layer_ids = []
+        mcfg_no_eng = DeepseekV41ModelConfigBuilder.build(cfg_no_eng)
+        spec_names = {s.name for s in mcfg_no_eng.state_cache_specs}
+        assert 'v41_engram_history' not in spec_names
+        assert mcfg_no_eng.fp32_lm_head is False
+
+        monkeypatch.setenv('LMDEPLOY_V41_FP32_LM_HEAD', '1')
+        cfg_eng5 = _make_engram_v41_config(engram_layer_ids=[1])
+        cfg_eng5.text_config.engram_max_ngram_size = 5
+        mcfg_eng5 = DeepseekV41ModelConfigBuilder.build(cfg_eng5)
+        specs5 = {s.name: s for s in mcfg_eng5.state_cache_specs}
+        assert specs5['v41_engram_history'].shape == (4,)
+        assert mcfg_eng5.fp32_lm_head is True
+
+        from types import SimpleNamespace
+
+        cc = SimpleNamespace(block_size=16, kernel_block_size=16, window_size=128, prefix_cache_block_aligned=False)
+        update_cache_config(cc)
+        assert cc.block_size == 64 and cc.kernel_block_size == 64 and cc.window_size == -1
+        assert cc.prefix_cache_block_aligned is True
+
+        # A04: CPU/meta init never calls torch.cuda.current_device() even when CUDA is unavailable.
+        monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+        bm_ctx = _build_ctx_for_config(cfg_no_eng, enable_return_routed_experts=False)
+        with build_model_context(bm_ctx):
+            m_meta = DeepseekV41ForCausalLM(cfg_no_eng, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='meta')
+        assert m_meta.head.weight.dtype == torch.float32
+        assert m_meta.layers[0].ffn.gate.router_gemm is None
+        assert m_meta.layers[1].attn.compressor.router_gemm is None
+
+    def test_replay_guards_r12_chunk_prefix_mooncake_and_cudagraph_warmup_variants(self, monkeypatch):
+        """R12, C03, C05: replay guards for global R3, non-final chunks, prefix cache, Mooncake; warmup variants."""
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch import envs
+        from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
+
+        cfg = _make_tiny_v41_config(num_layers=6, quantized=False)
+        cfg.compress_ratios = [0, 2, 1, 1, 1, 1]
+        cfg.text_config.compress_ratios = [0, 2, 1, 1, 1, 1]
+        cfg.kv_source_layer_ids = [1, 2]
+        cfg.text_config.kv_source_layer_ids = [1, 2]
+        cfg.index_source_layer_ids = [1, 2, 3, 4, 5]
+        cfg.text_config.index_source_layer_ids = [1, 2, 3, 4, 5]
+        cfg.sliding_window = 128
+        cfg.text_config.sliding_window = 128
+
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False)
+        ctx_mgr = StepContextManager(bm_ctx)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, ctx_mgr, dtype=torch.bfloat16, device='cpu')
+
+        monkeypatch.setattr(envs, 'v41_decoder_replay', True)
+        monkeypatch.setattr(envs, 'v41_decoder_replay_min_dropped', 64)
+
+        q = torch.tensor([256], dtype=torch.int32)
+        kv = torch.tensor([256], dtype=torch.int32)
+        bo = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
+        slot = torch.tensor([0], dtype=torch.long)
+        attn_m = SimpleNamespace(
+            q_seqlens=q,
+            kv_seqlens=kv,
+            cu_seqlens_q=torch.tensor([0, 256], dtype=torch.int32),
+            block_offsets=bo,
+        )
+        step_m = SimpleNamespace(
+            is_decoding=False,
+            cache_config=SimpleNamespace(block_size=64),
+            max_q_seqlen=256,
+            max_kv_seqlen=256,
+            sum_kv_seqlen=256,
+            q_start_loc=torch.tensor([0], dtype=torch.int32),
+        )
+        meta = V41AttentionMetadata.from_step_context(attn_m, step_m, window_size=128, slot=slot)
+
+        def _ctx(**kw):
+            cc = SimpleNamespace(
+                enable_prefix_caching=kw.pop('enable_prefix_caching', False),
+                kv_transfer_config=kw.pop('kv_transfer_config', None),
+                block_size=64,
+                num_gpu_blocks=2048,
+                session_len=kw.pop('session_len', None),
+            )
+            return SimpleNamespace(
+                require_all_logits=False,
+                has_logits_indices=False,
+                dp_meta=kw.pop('dp_meta', None),
+                enable_microbatch=False,
+                is_chunk=kw.pop('is_chunk', False),
+                is_last_chunk=kw.pop('is_last_chunk', False),
+                cache_config=cc,
+                block_offsets=bo,
+            )
+
+        # Baseline normal prefill enables replay.
+        assert model._build_decoder_replay_plan(_ctx(), meta, slot, 1) is not None
+        # Final chunk also enables replay; non-final chunk disables replay.
+        assert model._build_decoder_replay_plan(_ctx(is_chunk=True, is_last_chunk=True), meta, slot, 1) is not None
+        assert model._build_decoder_replay_plan(_ctx(is_chunk=True, is_last_chunk=False), meta, slot, 1) is None
+        # Prefix caching and Mooncake Store disable replay.
+        assert model._build_decoder_replay_plan(_ctx(enable_prefix_caching=True), meta, slot, 1) is None
+        mc = SimpleNamespace(kv_connector='MooncakeStoreConnector')
+        assert model._build_decoder_replay_plan(_ctx(kv_transfer_config=mc), meta, slot, 1) is None
+        # R12: non-output rank (enable_return_routed_experts=False) still disables replay when global R3 is active.
+        assert model.enable_return_routed_experts is False
+        model.set_global_return_routed_experts(True)
+        assert model._build_decoder_replay_plan(_ctx(), meta, slot, 1) is None
+        model.set_global_return_routed_experts(False)
+
+        # C05: DP warmup with dp_meta.max_kv_seqlen=None uses base bucket (256), not full cap (2048).
+        dp_ctx = _ctx(dp_meta=SimpleNamespace(max_kv_seqlen=None, dp_is_decoding=True))
+        assert model._cudagraph_block_bucket(dp_ctx) == 256
+        # session_len caps bucket width.
+        sess_ctx = _ctx(session_len=8192)
+        assert model._cudagraph_block_bucket(sess_ctx, cudagraph_block_bucket=512) == 128
+        # get_decode_warmup_variants respects LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN.
+        monkeypatch.setenv('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', '32768')
+        assert model.get_decode_warmup_variants() == (
+            {'cudagraph_block_bucket': 256},
+            {'cudagraph_block_bucket': 512},
+        )
+        monkeypatch.setenv('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', '65536')
+        assert model.get_decode_warmup_variants() == (
+            {'cudagraph_block_bucket': 256},
+            {'cudagraph_block_bucket': 512},
+            {'cudagraph_block_bucket': 1024},
+        )
+
+    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    def test_wo_a_bf16_online_tp_shard_and_single_child_refresh_and_fp32_head(self, monkeypatch):
+        """R18, P3-1, C07, R14: BF16 wo_a direct load, TP-sliced FP8 wo_a, 1x child update_weights, fp32_lm_head."""
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
+        from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+        device = torch.device('cuda:0')
+        cfg = _make_tiny_v41_config(num_layers=2, quantized=True)
+        cfg.fp32_lm_head = True
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device=device)
+
+        assert model.head.weight.dtype == torch.float32
+        h = torch.randn(1, 2, cfg.hidden_size, dtype=torch.bfloat16, device=device)
+        with torch.no_grad():
+            model.norm.weight.fill_(1.0)
+            model.head.weight.normal_(0.0, 0.05)
+        assert model.get_logits(h).dtype == torch.float32
+
+        # R18: BF16 wo_a.weight loads directly on a quantized model without waiting for .scale.
+        wo_out = cfg.o_groups * cfg.o_lora_rank
+        wo_in = cfg.num_attention_heads * cfg.head_dim // cfg.o_groups
+        bf16_wo = torch.randn(wo_out, wo_in, dtype=torch.bfloat16, device=device)
+        model._has_completed_initial_load = True
+        model.begin_weight_update()
+        model.load_weights([('layers.0.attn.wo_a.weight', bf16_wo)])
+        assert not model._load_buffers
+        expected_grouped = bf16_wo.view(cfg.o_groups, cfg.o_lora_rank, wo_in).transpose(-1, -2)
+        assert torch.equal(model.layers[0].attn.wo_a.weight, expected_grouped)
+
+        # P3-1: FP8 wo_a under attn_tp=2 slices before dequantizing and loads local shard directly.
+        w_fp8 = (torch.randn(wo_out, wo_in, device=device) * 0.5).to(torch.float8_e4m3fn)
+        s_e8m0 = torch.full((wo_out // 32, wo_in // 32), 124, dtype=torch.uint8, device=device).view(
+            torch.float8_e8m0fnu
+        )
+        local_param = torch.nn.Parameter(
+            torch.empty((cfg.o_groups // 2, wo_in, cfg.o_lora_rank), dtype=torch.bfloat16, device=device),
+            requires_grad=False,
+        )
+        monkeypatch.setattr(v41_model_mod, 'get_tp_world_rank', lambda _kind: (2, 1))
+        model._load_wo_a('layers.0.attn.wo_a.weight', w_fp8, {'layers.0.attn.wo_a.weight': local_param})
+        model._load_wo_a('layers.0.attn.wo_a.scale', s_e8m0, {'layers.0.attn.wo_a.weight': local_param})
+        ref_shard = v41_model_mod._dequantize_wo_a_shard(w_fp8, s_e8m0, world_size=2, rank=1)
+        ref_grouped = ref_shard.view(cfg.o_groups // 2, cfg.o_lora_rank, wo_in).transpose(-1, -2)
+        assert torch.equal(local_param.data, ref_grouped)
+
+        # C07: model_weight_loader.process_weights_after_loading invokes child update_weights() exactly once (not 3x).
+        calls = {'block0': 0, 'wq_a_wkv': 0, 'wq_b': 0}
+        orig_blk_upd = model.layers[0].update_weights
+        orig_qa_upd = model.layers[0].attn.wq_a_wkv.update_weights
+        orig_qb_upd = model.layers[0].attn.wq_b.update_weights
+
+        def _count_blk():
+            calls['block0'] += 1
+            return orig_blk_upd()
+
+        def _count_qa():
+            calls['wq_a_wkv'] += 1
+            return orig_qa_upd()
+
+        def _count_qb():
+            calls['wq_b'] += 1
+            return orig_qb_upd()
+
+        monkeypatch.setattr(model.layers[0], 'update_weights', _count_blk)
+        monkeypatch.setattr(model.layers[0].attn.wq_a_wkv, 'update_weights', _count_qa)
+        monkeypatch.setattr(model.layers[0].attn.wq_b, 'update_weights', _count_qb)
+        process_weights_after_loading(model)
+        assert calls == {'block0': 1, 'wq_a_wkv': 1, 'wq_b': 1}
+
+        # Standalone model.process_weights_after_loading() also refreshes wq_b (P1-6).
+        calls['block0'] = calls['wq_a_wkv'] = calls['wq_b'] = 0
+        model.process_weights_after_loading()
+        assert calls == {'block0': 1, 'wq_a_wkv': 1, 'wq_b': 1}
+
+    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    def test_empty_init_online_load_autoload_engram_sleep2_wakeup_and_frozen_guard(self, tmp_path, monkeypatch):
+        """R01, R02, R03: empty_init completeness check, frozen Engram guard, auto-load on finalize, sleep(2)/wakeup."""
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
+        from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '1')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', '1')
+
+        device = torch.device('cuda:0')
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
+        ckpt_dir = tmp_path / 'ckpt_rl'
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=True)
+        ctx_mgr = StepContextManager(bm_ctx)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, ctx_mgr, dtype=torch.bfloat16, device=device)
+        model.set_external_weights_context({'model_path': str(ckpt_dir), 'runai_uri': None, 'runai_config': None})
+        assert not model.layers[1].engram.store.is_loaded
+
+        try:
+            # R02: trainer-pushed engram.embed.weight raises loudly when frozen during online weight update.
+            model.begin_weight_update()
+            with pytest.raises(RuntimeError, match='frozen'):
+                model.load_weights([('layers.1.engram.embed.weight', torch.zeros((16, 32), dtype=torch.uint8))])
+
+            # R03: incomplete online push after empty_init fails completeness validation at finalize.
+            model.load_weights([('embed.weight', torch.zeros_like(model.embed.weight))])
+            with pytest.raises(RuntimeError, match='Missing .* DeepSeek-V4.1 checkpoint weights'):
+                process_weights_after_loading(model)
+            assert model._has_completed_initial_load is False
+            assert not model.layers[1].engram.store.is_loaded
+
+            # Complete non-external online push auto-loads frozen Engram on finalize and runs forward cleanly.
+            params = dict(model.named_parameters())
+            expected = model.expected_checkpoint_weight_names(include_external=False)
+            tensors: dict[str, torch.Tensor] = {}
+            torch.manual_seed(77)
+            for name in sorted(expected):
+                if name.endswith('.wo_a.weight'):
+                    wo_in = cfg.num_attention_heads * cfg.head_dim // cfg.o_groups
+                    tensors[name] = torch.randn(cfg.o_groups * cfg.o_lora_rank, wo_in, dtype=torch.bfloat16,
+                                                device=device) * 0.05
+                elif name.endswith('.attn.wq_a.weight'):
+                    tensors[name] = torch.randn(cfg.q_lora_rank, cfg.hidden_size, dtype=torch.bfloat16,
+                                                device=device) * 0.05
+                elif name.endswith('.attn.wkv.weight'):
+                    tensors[name] = torch.randn(cfg.head_dim, cfg.hidden_size, dtype=torch.bfloat16,
+                                                device=device) * 0.05
+                elif '.shared_experts.' in name:
+                    out_f, in_f = (
+                        (cfg.hidden_size, cfg.moe_intermediate_size)
+                        if '.w2.' in name
+                        else (cfg.moe_intermediate_size, cfg.hidden_size)
+                    )
+                    tensors[name] = torch.randn(out_f, in_f, dtype=torch.bfloat16, device=device) * 0.05
+                elif '.ffn.experts.' in name and name.endswith('.weight'):
+                    in_f, out_f = (
+                        (cfg.moe_intermediate_size, cfg.hidden_size)
+                        if '.w2.' in name
+                        else (cfg.hidden_size, cfg.moe_intermediate_size)
+                    )
+                    tensors[name] = torch.full((out_f, in_f // 2), 0x11, dtype=torch.int8, device=device)
+                elif '.ffn.experts.' in name and name.endswith('.scale'):
+                    in_f, out_f = (
+                        (cfg.moe_intermediate_size, cfg.hidden_size)
+                        if '.w2.' in name
+                        else (cfg.hidden_size, cfg.moe_intermediate_size)
+                    )
+                    tensors[name] = torch.full((out_f, in_f // 32), 122, dtype=torch.uint8, device=device).view(
+                        torch.float8_e8m0fnu
+                    )
+                else:
+                    p = params[name]
+                    if name.endswith('norm.weight'):
+                        tensors[name] = torch.ones(p.shape, dtype=torch.bfloat16, device=device)
+                    else:
+                        tensors[name] = torch.randn(p.shape, dtype=p.dtype, device=device) * 0.05
+
+            model.begin_weight_update()
+            model.load_weights(tensors.items())
+            process_weights_after_loading(model)
+            assert model._has_completed_initial_load is True
+            assert model.layers[1].engram.store.is_loaded is True
+
+            st1, bc1 = TestDeepseekV41TinyForward._allocate_caches(None, model, cfg, device, num_blocks=4, num_slots=2)
+            ctx1, kw1 = _make_batch_step([5, 6, 7], [3], [3], [0], [[1]], st1, bc1, device, is_decoding=False)
+            with ctx_mgr.context(ctx1), torch.inference_mode():
+                out1 = model(**kw1)
+            assert torch.isfinite(out1).all()
+
+            # sleep(2) -> reload via load_external_weights -> forward matches bitwise.
+            model.on_sleep(2)
+            model.load_external_weights(str(ckpt_dir), device=device)
+            st2, bc2 = TestDeepseekV41TinyForward._allocate_caches(None, model, cfg, device, num_blocks=4, num_slots=2)
+            ctx2, kw2 = _make_batch_step([5, 6, 7], [3], [3], [0], [[1]], st2, bc2, device, is_decoding=False)
+            with ctx_mgr.context(ctx2), torch.inference_mode():
+                out2 = model(**kw2)
+            assert torch.equal(out1, out2)
+        finally:
+            model.on_release()
+
+    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.parametrize('prefix_len,tail_len', [(64, 5), (64, 6), (128, 7), (128, 8)])
+    def test_prefix_cache_state_and_kv_restore_parity(self, tmp_path, monkeypatch, prefix_len: int, tail_len: int):
+        """Verify block-aligned (64/128) prefix-cache state+KV checkpoint restore matches full prefill + decode."""
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+        device = torch.device('cuda:0')
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
+        ckpt_dir = tmp_path / f'ckpt_pc_{prefix_len}_{tail_len}'
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+        cfg._model_path = str(ckpt_dir)
+
+        helper = TestDeepseekV41TinyForward()
+        model, ctx_mgr = helper._init_deterministic_tiny_model(
+            cfg, device, enable_return_routed_experts=False, enable_deterministic=True
+        )
+        try:
+            model.load_external_weights(str(ckpt_dir), device=device)
+            tokens = [(i * 17 + 5) % 240 + 3 for i in range(prefix_len + tail_len + 1)]
+            n_blocks = (len(tokens) + 63) // 64 + 1
+            pfx_blocks = prefix_len // 64
+
+            # Reference: full uncached prefill [0..prefix+tail) + 1 decode step.
+            st_ref, bc_ref = helper._allocate_caches(model, cfg, device, num_blocks=n_blocks + 2, num_slots=4)
+            bo_ref = [list(range(1, 1 + n_blocks))]
+            ctx_ref_p, kw_ref_p = _make_batch_step(
+                tokens[:-1], [prefix_len + tail_len], [prefix_len + tail_len], [0], bo_ref, st_ref, bc_ref, device,
+                is_decoding=False, num_gpu_blocks=n_blocks + 2,
+            )
+            ctx_ref_d, kw_ref_d = _make_batch_step(
+                tokens[-1:], [1], [len(tokens)], [0], bo_ref, st_ref, bc_ref, device,
+                is_decoding=True, num_gpu_blocks=n_blocks + 2,
+            )
+            with torch.inference_mode():
+                with ctx_mgr.context(ctx_ref_p):
+                    h_ref_p = model(**kw_ref_p)
+                with ctx_mgr.context(ctx_ref_d):
+                    h_ref_d = model(**kw_ref_d)
+
+            # Prefix-cached run: prefill prefix [0..prefix_len) into slot 0 / blocks [1..pfx_blocks],
+            # copy checkpoint state (slot 0 -> slot 2) and share prefix KV blocks into a fresh request,
+            # then prefill tail [prefix_len..prefix_len+tail_len) + 1 decode step.
+            st_pc, bc_pc = helper._allocate_caches(model, cfg, device, num_blocks=n_blocks + 4, num_slots=4)
+            bo_pfx = [list(range(1, 1 + pfx_blocks))]
+            ctx_pfx, kw_pfx = _make_batch_step(
+                tokens[:prefix_len], [prefix_len], [prefix_len], [0], bo_pfx, st_pc, bc_pc, device,
+                is_decoding=False, num_gpu_blocks=n_blocks + 4,
+            )
+            with torch.inference_mode(), ctx_mgr.context(ctx_pfx):
+                _ = model(**kw_pfx)
+
+            # Restore saved state checkpoint from slot 0 into fresh request slot 2.
+            st_pc._data['v41_window_kv_fp8'][:, 2].copy_(st_pc._data['v41_window_kv_fp8'][:, 0])
+            for buf in st_pc._data['v41_compress_state_r2'].values():
+                buf[2].copy_(buf[0])
+            st_pc._data['v41_engram_history'][0][2].copy_(st_pc._data['v41_engram_history'][0][0])
+
+            # Fresh request reuses prefix blocks [1..pfx_blocks] + allocates new tail block(s).
+            bo_tail = [list(range(1, 1 + pfx_blocks)) + list(range(1 + pfx_blocks + 1, 1 + n_blocks + 1))]
+            ctx_tail, kw_tail = _make_batch_step(
+                tokens[prefix_len:-1], [tail_len], [prefix_len + tail_len], [2], bo_tail, st_pc, bc_pc, device,
+                is_decoding=False, num_gpu_blocks=n_blocks + 4,
+            )
+            ctx_dec, kw_dec = _make_batch_step(
+                tokens[-1:], [1], [len(tokens)], [2], bo_tail, st_pc, bc_pc, device,
+                is_decoding=True, num_gpu_blocks=n_blocks + 4,
+            )
+            with torch.inference_mode():
+                with ctx_mgr.context(ctx_tail):
+                    h_pc_tail = model(**kw_tail)
+                with ctx_mgr.context(ctx_dec):
+                    h_pc_dec = model(**kw_dec)
+
+            cos_tail = F.cosine_similarity(
+                h_pc_tail[0].float(), h_ref_p[0, prefix_len:].float(), dim=-1
+            )
+            cos_dec = F.cosine_similarity(h_pc_dec[0].float(), h_ref_d[0].float(), dim=-1)
+            assert float(cos_tail.min()) > 0.999, f'prefix={prefix_len} tail={tail_len} tail cos={cos_tail.min()}'
+            assert float(cos_dec.min()) > 0.999, f'prefix={prefix_len} tail={tail_len} dec cos={cos_dec.min()}'
+        finally:
+            model.on_release()
+
+    def test_r01_r03_n01_n12_transactional_load_external_validation_and_release(self, tmp_path, monkeypatch):
+        """R01, R03, N01, N12: transactional first load, empty finalize rejection, multi-rank no-autoload, release."""
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader_mod
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
+
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+        monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '1')
+
+        cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
+        ckpt_dir = tmp_path / 'ckpt_cpu'
+        _write_tiny_engram_ckpt(ckpt_dir, cfg)
+
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=True)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='cpu')
+        model.set_external_weights_context({'model_path': str(ckpt_dir), 'runai_uri': None, 'runai_config': None})
+        monkeypatch.setattr(v41_model_mod, 'load_weight', lambda _p, _w, **_kw: None)
+        wo_out = cfg.o_groups * cfg.o_lora_rank
+        wo_in = cfg.num_attention_heads * cfg.head_dim // cfg.o_groups
+        dummy = torch.zeros((2, 2), dtype=torch.bfloat16)
+        dummy_wo_a = torch.zeros((wo_out, wo_in), dtype=torch.bfloat16)
+        expected = sorted(model.expected_checkpoint_weight_names(include_external=False))
+
+        def _val_for(key: str) -> torch.Tensor:
+            return dummy_wo_a if key.endswith('.wo_a.weight') else dummy
+
+        try:
+            # R03: empty online update (0 weights, begin_weight_update -> finalize) must fail on uninitialized model.
+            model.begin_weight_update()
+            with pytest.raises(RuntimeError, match=f'Missing {len(expected)} DeepSeek-V4.1'):
+                model.process_weights_after_loading()
+            assert model._has_completed_initial_load is False
+
+            # R03: mid-bucket failure + abort_weight_update clears _in_online_weight_update & partial keys immediately.
+            model.begin_weight_update()
+            model.load_weights([('embed.weight', dummy)])
+            assert model._in_online_weight_update is True and 'embed.weight' in model._loaded_checkpoint_keys
+            model.abort_weight_update()
+            assert model._in_online_weight_update is False
+            assert model._loaded_checkpoint_keys == set()
+            assert not model._load_buffers
+
+            # R03: failed partial generation keys must not carry over across generations.
+            model.begin_weight_update()
+            model.load_weights([('embed.weight', dummy)])
+            with pytest.raises(RuntimeError, match='Missing'):
+                model.process_weights_after_loading()
+            assert model._has_completed_initial_load is False
+
+            model.begin_weight_update()
+            assert model._loaded_checkpoint_keys == set()
+            model.load_weights((k, _val_for(k)) for k in expected if k != 'embed.weight')
+            with pytest.raises(RuntimeError, match='Missing 1 DeepSeek-V4.1'):
+                model.process_weights_after_loading()
+            assert model._has_completed_initial_load is False
+
+            # R01: LOAD_ON_EMPTY_INIT=0 with unloaded Engram fails validation & keeps _has_completed_initial_load False.
+            monkeypatch.setenv('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', '0')
+            model.begin_weight_update()
+            model.load_weights((k, _val_for(k)) for k in expected)
+            with pytest.raises(RuntimeError, match='external Engram weights are not loaded'):
+                model.process_weights_after_loading()
+            assert model._has_completed_initial_load is False
+
+            # N01: multi-rank finalize must not invoke load_external_weights inside process_weights_after_loading.
+            monkeypatch.setenv('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', '1')
+            autoload_calls = []
+            orig_load_ext = model.load_external_weights
+            monkeypatch.setattr(model, 'load_external_weights', lambda *a, **k: autoload_calls.append((a, k)))
+            monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+            monkeypatch.setattr(torch.distributed, 'get_world_size', lambda: 2)
+            model.begin_weight_update()
+            model.load_weights((k, _val_for(k)) for k in expected)
+            with pytest.raises(RuntimeError, match='external Engram weights are not loaded'):
+                model.process_weights_after_loading()
+            assert autoload_calls == []
+            assert model._has_completed_initial_load is False
+
+            # Restore real load_external_weights & single-rank: pre-load Engram then finalize succeeds cleanly.
+            monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: False)
+            monkeypatch.setattr(model, 'load_external_weights', orig_load_ext)
+            model.load_external_weights(str(ckpt_dir), device='cpu')
+            model.begin_weight_update()
+            model.load_weights((k, _val_for(k)) for k in expected)
+            model.process_weights_after_loading()
+            assert model._has_completed_initial_load is True
+
+            # R03: if global vote fails after local initial finalize, abort_weight_update rolls back initial-load flag.
+            model.abort_weight_update()
+            assert model._has_completed_initial_load is False
+            assert model._loaded_checkpoint_keys == set()
+
+            # Re-finalize cleanly; a subsequent partial-update abort keeps _has_completed_initial_load True.
+            model.begin_weight_update()
+            model.load_weights((k, _val_for(k)) for k in expected)
+            model.process_weights_after_loading()
+            assert model._has_completed_initial_load is True
+            model.begin_weight_update()
+            model.abort_weight_update()
+            assert model._has_completed_initial_load is True
+
+            # N12: on_release() clears persistent shm cache even for parked/unowned handles.
+            clear_calls = []
+            orig_clear = loader_mod.clear_persistent_engram_shm_cache
+            monkeypatch.setattr(
+                v41_model_mod,
+                'clear_persistent_engram_shm_cache',
+                lambda: (clear_calls.append(1), orig_clear()),
+            )
+            model.on_release()
+            assert clear_calls == [1]
+            assert len(loader_mod._PERSISTENT_CPU_SHM_CACHE) == 0
+        finally:
+            model.on_release()
+
+    def test_n05_n06_wo_a_strict_dense_whitelist_and_bf16_autoquant_manifest(self, monkeypatch):
+        """N05, R3-N05 & N06: strict wo_a dense dtype/shape/conflict checks & BF16 auto-quant invalidation."""
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
+
+        cfg = _make_tiny_v41_config(num_layers=2, quantized=True)
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=True)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='cpu')
+
+        wo_out = cfg.o_groups * cfg.o_lora_rank
+        wo_in = cfg.num_attention_heads * cfg.head_dim // cfg.o_groups
+
+        # N06: uint8 wo_a.weight must NOT take the direct-dense path; reject immediately.
+        with pytest.raises(ValueError, match='Unsupported quantized wo_a weight dtype'):
+            model.load_weights([('layers.0.attn.wo_a.weight', torch.zeros((wo_out, wo_in), dtype=torch.uint8))])
+        assert not model._load_buffers
+
+        # N06: wrong 2D dense shape (e.g. [G, K] that would broadcast [G, K, 1] -> [G, K, R]) must fail loudly.
+        with pytest.raises(ValueError, match='Invalid dense wo_a weight shape'):
+            bad_wo_a = torch.zeros((cfg.o_groups, wo_in), dtype=torch.bfloat16)
+            model.load_weights([('layers.0.attn.wo_a.weight', bad_wo_a)])
+        assert not model._load_buffers
+
+        # N06: dense BF16 wo_a.weight after a buffered .scale must raise instead of silently popping.
+        wo_scale = torch.full((wo_out // 32, wo_in // 32), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        model.load_weights([('layers.0.attn.wo_a.scale', wo_scale)])
+        assert 'layers.0.attn.wo_a.scale' in model._load_buffers
+        with pytest.raises(ValueError, match='Conflicting dense wo_a weight'):
+            model.load_weights([('layers.0.attn.wo_a.weight', torch.zeros((wo_out, wo_in), dtype=torch.bfloat16))])
+        model._load_buffers.clear()
+
+        # N05: BF16 dense weights pushed into quantized FP8 linears satisfy their .scale keys on strict first load.
+        monkeypatch.setattr(v41_model_mod, 'load_weight', lambda _p, _w, **_kw: None)
+        expected = model.expected_checkpoint_weight_names(include_external=False)
+        bf16_only_items: list[tuple[str, torch.Tensor]] = []
+        for name in sorted(expected):
+            if name.endswith('.scale') and '.ffn.experts.' not in name:
+                continue
+            if name.endswith('.wo_a.weight'):
+                bf16_only_items.append((name, torch.zeros((wo_out, wo_in), dtype=torch.bfloat16)))
+            else:
+                bf16_only_items.append((name, torch.zeros((2, 2), dtype=torch.bfloat16)))
+
+        model.begin_weight_update()
+        model.load_weights(bf16_only_items)
+        assert model.get_missing_checkpoint_weights(include_external=False) == set()
+
+        # R3-N05: overwriting a previously BF16 auto-quantized projection with raw FP8 weight invalidates its synthetic
+        # .scale key until an explicit .scale tensor is loaded.
+        model.load_weights([('layers.0.attn.wq_b.weight', torch.zeros((2, 2), dtype=torch.float8_e4m3fn))])
+        assert model.get_missing_checkpoint_weights(include_external=False) == {'layers.0.attn.wq_b.scale'}
+        with pytest.raises(RuntimeError, match='Missing 1 DeepSeek-V4.1'):
+            model.process_weights_after_loading()
+        assert model._has_completed_initial_load is False
+
+        # Providing explicit .scale after raw FP8 overwrite completes cleanly; same check for wo_a.
+        model.begin_weight_update()
+        model.load_weights(bf16_only_items)
+        model.load_weights([
+            ('layers.0.attn.wq_b.weight', torch.zeros((2, 2), dtype=torch.float8_e4m3fn)),
+            ('layers.0.attn.wq_b.scale', torch.ones((1, 1), dtype=torch.float32)),
+        ])
+        assert model.get_missing_checkpoint_weights(include_external=False) == set()
+        model.process_weights_after_loading()
+        assert model._has_completed_initial_load is True
+
+        # Sending an FP8 weight without its .scale must still report that .scale as missing.
+        model._has_completed_initial_load = False
+        model.begin_weight_update()
+        fp8_items = [
+            (k, torch.zeros((2, 2), dtype=torch.float8_e4m3fn) if k == 'layers.0.attn.wq_b.weight' else t)
+            for k, t in bf16_only_items
+        ]
+        model.load_weights(fp8_items)
+        assert model.get_missing_checkpoint_weights(include_external=False) == {'layers.0.attn.wq_b.scale'}
+
+    def test_c05_decode_warmup_variants_respects_propagated_cache_config_without_context(self, monkeypatch):
+        """Opus P1-4 / Neon P2-5 / C05: get_decode_warmup_variants caps cleanly when current_context() is None."""
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch.model_inputs import StepContextManager
+        from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
+
+        cfg = _make_tiny_v41_config(num_layers=2, quantized=False)
+        bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False)
+        ctx_mgr = StepContextManager(bm_ctx)
+        with build_model_context(bm_ctx):
+            model = DeepseekV41ForCausalLM(cfg, ctx_mgr, dtype=torch.bfloat16, device='cpu')
+
+        assert ctx_mgr.current_context() is None
+
+        # Respects num_gpu_blocks even when no StepContext is active.
+        monkeypatch.setenv('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', '32768')
+        model.set_cache_config(SimpleNamespace(num_gpu_blocks=400, block_size=64))
+        assert model.get_decode_warmup_variants() == (
+            {'cudagraph_block_bucket': 256},
+            {'cudagraph_block_bucket': 400},
+        )
+
+        # 32K+1 promotes to canonical power-of-two bucket 1024 matching _cudagraph_block_bucket().
+        model.set_cache_config(SimpleNamespace(num_gpu_blocks=2048, block_size=64))
+        monkeypatch.setenv('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', '32769')
+        assert model.get_decode_warmup_variants() == (
+            {'cudagraph_block_bucket': 256},
+            {'cudagraph_block_bucket': 512},
+            {'cudagraph_block_bucket': 1024},
+        )
+        assert model._cudagraph_block_bucket(None, cudagraph_block_bucket=513) == 1024
+
+        # Optional max_session_len caps below minimum bucket cleanly.
+        model.set_cache_config(SimpleNamespace(num_gpu_blocks=2048, block_size=64, max_session_len=8192))
+        assert model.get_decode_warmup_variants() == ({'cudagraph_block_bucket': 128},)

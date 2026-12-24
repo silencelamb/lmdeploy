@@ -319,6 +319,7 @@ class V41VisionModel(nn.Module):
             self.args.hidden_size, eps=self.args.rms_norm_eps, dtype=self.dtype, device=device
         )
         self._rope_cache: dict[tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.requires_grad_(False)
 
     def _apply(self, fn, recurse: bool = True):
         # Drop cached device-resident RoPE tables on .to('cpu'/'meta') / sleep transitions.
@@ -407,6 +408,7 @@ class V41Aligner(nn.Module):
         out_dim = self.args.text_hidden_size
         self.w1 = nn.Linear(in_dim, out_dim, bias=True, dtype=self.dtype, device=device)
         self.w2 = nn.Linear(out_dim, out_dim, bias=True, dtype=self.dtype, device=device)
+        self.requires_grad_(False)
 
     def forward(self, x: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         """Project ``[n_h * n_w, vision_dim]`` -> ``[ceil(n_h / r) * ceil(n_w / r), text_dim]``."""

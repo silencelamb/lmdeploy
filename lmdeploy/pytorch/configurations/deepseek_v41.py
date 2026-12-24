@@ -1,6 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os
+
 import torch
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
 from lmdeploy.pytorch.consts import (
     V4_PACKED_TOKEN_DIM,
@@ -116,6 +119,7 @@ def update_cache_config(cache_config):
         cache_config.kernel_block_size = block_size
     # DeepSeek-V4.1 manages its sliding window via ring-buffer state caches internally.
     cache_config.window_size = -1
+    cache_config.prefix_cache_block_aligned = True
 
 
 class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
@@ -174,19 +178,30 @@ class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
                     layer_ids=r2_source_layers,
                 )
             )
-        state_specs.append(
-            StateCacheSpec(
-                V41_ENGRAM_HISTORY_CACHE_NAME,
-                (3, ),
-                torch.int32,
-                layer_ids=[0],
+        engram_layers = [lid for lid in getattr(text_config, 'engram_layer_ids', ()) if 0 <= lid < num_layers]
+        engram_history_len = int(getattr(text_config, 'engram_max_ngram_size', 4)) - 1
+        if engram_layers and engram_history_len > 0:
+            state_specs.append(
+                StateCacheSpec(
+                    V41_ENGRAM_HISTORY_CACHE_NAME,
+                    (engram_history_len, ),
+                    torch.int32,
+                    layer_ids=[0],
+                )
             )
-        )
 
         config.state_cache_specs = state_specs
         # Backward-compat bridge to keep scheduler.is_ssm enabled.
         config.states_shapes = [(tuple(spec.shape), spec.dtype) for spec in state_specs]
         config.block_size = V41_BLOCK_SIZE
+        fp32_head_env = (
+            envs.env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
+            if 'LMDEPLOY_V41_FP32_LM_HEAD' in os.environ
+            else envs.v41_fp32_lm_head
+        )
+        config.fp32_lm_head = bool(
+            getattr(hf_config, 'fp32_lm_head', getattr(text_config, 'fp32_lm_head', False)) or fp32_head_env
+        )
         config.check_env_func = _check_env_v41
         config.update_cache_config_func = update_cache_config
         config.hf_config = hf_config

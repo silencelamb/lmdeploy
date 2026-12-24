@@ -381,6 +381,7 @@ class DeepseekV41Config(PretrainedConfig):
 
         resolved_model_path = _normalize_model_path(_model_path or kwargs.get('_name_or_path'))
 
+        kwargs.pop('tie_word_embeddings', None)
         super().__init__(
             bos_token_id=bos_token_id,
             eos_token_id=eos_token_id,

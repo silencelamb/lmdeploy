@@ -308,6 +308,16 @@ with set_envs():
     # Opt-in DeepSeek-V4.1 decoder SWA bounded replay at the last KV-source layer (cut=20).
     v41_decoder_replay = env_to_bool('LMDEPLOY_V41_DECODER_REPLAY', False)
     v41_decoder_replay_min_dropped = max(0, env_to_int('LMDEPLOY_V41_DECODER_REPLAY_MIN_DROPPED', 64))
+    # DeepSeek-V4.1 GEMV / LM-head / Engram / CUDA-graph controls.
+    v41_fp8_b32_gemv = env_to_bool('LMDEPLOY_V41_FP8_B32_GEMV', True)
+    v41_fp32_lm_head = env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
+    v41_engram_frozen = env_to_bool('LMDEPLOY_V41_ENGRAM_FROZEN', True)
+    v41_cudagraph_warmup_max_len = max(0, env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 32768))
+    engram_placement = env_to_choice('LMDEPLOY_ENGRAM_PLACEMENT', 'auto', {'auto', 'cpu', 'gpu'})
+    engram_cpu_uva = env_to_bool('LMDEPLOY_ENGRAM_CPU_UVA', True)
+    engram_chunk_mb = env_to_int('LMDEPLOY_ENGRAM_CHUNK_MB', None)
+    engram_reload_on_wakeup = env_to_bool('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', True)
+    engram_load_on_empty_init = env_to_bool('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', True)
 
 
 def get_all_envs():

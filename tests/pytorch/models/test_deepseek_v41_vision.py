@@ -531,3 +531,16 @@ def test_v41_image_processor_pil_batch_and_errors() -> None:
 
     # Placeholder sanity check on IMAGE_PLACEHOLDER string.
     assert IMAGE_PLACEHOLDER == '<｜deepseek_image｜>'
+
+
+def test_v41_vision_and_aligner_parameters_frozen() -> None:
+    cfg = DeepseekV41Config(
+        hidden_size=128,
+        vision_config=DeepseekV41VisionConfig(
+            num_hidden_layers=2, hidden_size=64, num_attention_heads=4, intermediate_size=128, patch_size=4
+        ),
+    )
+    vit = V41VisionModel(cfg.vision_config, dtype=torch.bfloat16, device='cpu')
+    aligner = V41Aligner(cfg.vision_config, text_hidden_size=128, dtype=torch.bfloat16, device='cpu')
+    assert all(not p.requires_grad for p in vit.parameters())
+    assert all(not p.requires_grad for p in aligner.parameters())
