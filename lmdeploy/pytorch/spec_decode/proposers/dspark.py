@@ -86,6 +86,22 @@ class DSpark(DFlash):
                      for batch_size in capture_batch_sizes)
         return ProposalWarmupPlan(tuple(cases))
 
+    def _is_bundled(self) -> bool:
+        return getattr(self.specdecode_config.dspark, 'bundled_draft', False)
+
+    def _materialize_context(self, context_inputs, target_hidden, cache_engine, accepted_lengths=None):
+        if self._is_bundled():
+            eager = getattr(getattr(self.model, 'backend_config', None), 'eager_mode', False)
+            return self._draft_model().materialize_context_direct(
+                context_inputs, target_hidden, cache_engine, accepted_lengths=accepted_lengths, eager_mode=eager)
+        return super()._materialize_context(context_inputs, target_hidden, cache_engine)
+
+    def _prepare_context_materialization(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs):
+        context, hidden, lengths, starts = super()._prepare_context_materialization(model_inputs, extra_inputs)
+        if self._is_bundled():
+            context.state_offsets = model_inputs.state_offsets
+        return context, hidden, lengths, starts
+
     def _build_query_inputs(self,
                             model_inputs: ModelInputs,
                             context_lengths: torch.Tensor,
@@ -113,12 +129,12 @@ class DSpark(DFlash):
             target_hidden_states=None,
             target_position_ids=query_positions.reshape(1, -1),
             target_inputs_embeds=None,
+            state_offsets=model_inputs.state_offsets if self._is_bundled() else None, ssm_state_meta=None,
+            ssm_prefill_meta=None, ssm_source_state_ids=None, state_save_dst_slots=None, state_save_offsets=None,
         )
 
-    async def propose_block(self,
-                            model_inputs: ModelInputs,
-                            extra_inputs: ARSpecExtraInputs,
-                            cache_engine: CacheEngine):
+    async def propose_block(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs,
+                            cache_engine: CacheEngine, sampling_inputs=None):
         """Materialize context and return owned proposal IDs with DP padding
         removed."""
         if cache_engine is None:
@@ -128,27 +144,19 @@ class DSpark(DFlash):
 
         context_inputs, target_hidden, context_lengths, query_starts = \
             self._prepare_context_materialization(model_inputs, extra_inputs)
-        query_inputs = self._build_query_inputs(
-            model_inputs, context_lengths, extra_inputs.next_token_ids,
-            query_start_positions=query_starts)
-        self._materialize_context(context_inputs, target_hidden, cache_engine)
-        local_batch = model_inputs.seq_length.numel()
+        query_inputs = self._build_query_inputs(model_inputs, context_lengths, extra_inputs.next_token_ids,
+                                                query_start_positions=query_starts)
+        self._materialize_context(context_inputs, target_hidden, cache_engine,
+                                  **({'accepted_lengths': context_lengths} if self._is_bundled() else {}))
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         outputs = self._forward(query_inputs, cache_engine=cache_engine)
-        batch_size = query_inputs.seq_length.numel()
-        sampled = outputs.get('draft_token_ids')
-        if sampled is None:
-            raise RuntimeError(
-                'DSpark draft model must return graph-capturable '
-                'draft_token_ids during decode.')
-        expected_shape = (batch_size, self.num_speculative_tokens)
-        if tuple(sampled.shape) != expected_shape:
-            raise RuntimeError(
-                'DSpark draft_token_ids shape mismatch: '
-                f'{tuple(sampled.shape)} vs {expected_shape}.')
-        # CUDA graph runners reuse one memory pool across capture buckets.
-        # Draft ids survive beyond this forward (for example while new
-        # prefills merge into an existing decode batch), so retaining the
-        # graph-owned view lets another replay overwrite them.  Own the ids
-        # before returning them to ARSpecExtraInputs.
-        return sampled[:local_batch].clone()
+        from ...models.deepseek_v41.dspark import run_dspark_propose_epilogue
+        return run_dspark_propose_epilogue(self, model_inputs, extra_inputs, query_inputs, outputs, sampling_inputs)
+
+    async def propose(self, model_inputs, extra_inputs, sampling_inputs, proposal_ctx=None):
+        extra_inputs.draft_probs = None
+        res = await super().propose(model_inputs, extra_inputs, sampling_inputs, proposal_ctx=proposal_ctx)
+        res.draft_confidences = getattr(extra_inputs, 'draft_confidences', None)
+        res.draft_probs, res._draft_probs_base = (
+            getattr(extra_inputs, 'draft_probs', None), getattr(extra_inputs, '_draft_probs_base', None))
+        return res

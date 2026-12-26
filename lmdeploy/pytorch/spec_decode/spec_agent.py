@@ -16,7 +16,7 @@ from lmdeploy.utils import get_logger
 from ..backends import get_backend
 from ..config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from ..distributed import DistContext, get_dist_manager
-from ..engine.cache_engine import CacheEngine
+from ..engine.cache_engine import CacheEngine, StateCacheEngine
 from ..engine.cache_engine.collector import collect_block_cache_requests
 from ..engine.cache_engine.plan import build_block_cache_plan
 from ..engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
@@ -117,6 +117,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
         self.proposer.model_loader_extra_config = backend_config.model_loader_extra_config
+        from ..models.deepseek_v41.dspark_av import maybe_build_dspark_av
+        self.adaptive_verification = maybe_build_dspark_av(specdecode_config, self.cache_config, device, dist_ctx)
         self.proposer.guided_helper = self.guided_helper
 
         # make dummy meta
@@ -180,6 +182,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         """Build draft model."""
         with self.draft_context():
             self.proposer.build_model(empty_init, target_model=target_model, build_model_ctx=build_model_ctx)
+            from ..models.deepseek_v41.dspark import alloc_dspark_draft_probs_scratch
+            alloc_dspark_draft_probs_scratch(self)
             if hasattr(self.proposer.model, 'select_proposal'):
                 from lmdeploy.pytorch.distributed import get_tp_world_rank
                 if get_tp_world_rank('attn')[1] == 0:
@@ -240,6 +244,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                                                 tp_rank=self.draft_dist_ctx.attn_tp_group.rank,
                                                 cache_stream=cache_stream,
                                                 block_cache_plan=self.block_cache_plan)
+                if self.cache_config.states_shapes:
+                    self.state_cache_engine = StateCacheEngine(self.cache_config, self.model_config)
+                    self.cache_engine.state_cache_engine = self.state_cache_engine
 
     def _build_dp_meta_from_main(self, input_ids: torch.Tensor, dp_meta: DPMeta | None):
         """Build DP meta for draft inputs after MTP input shifting."""
@@ -360,15 +367,24 @@ class SpecModelAgent(BaseSpecModelAgent):
                 )
             return new_extra_inputs
 
-        num_expand_sampling = 1 if not model_inputs.is_decoding else self.num_spec_tokens + 1
-        expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling)
+        layout = getattr(extra_inputs, 'verification_layout', None)
         guided_helper = self.guided_helper
         guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
         guided_processors = guided_helper.get_processors(
             sampling_inputs.session_ctx, sampling_inputs.response_formats)
+        from ..models.deepseek_v41.dspark_av import expand_spec_sampling_inputs, try_pure_greedy_rejection_sample
+        if (fast_greedy := try_pure_greedy_rejection_sample(
+                self, model_inputs, extra_inputs, sampling_inputs, layout, guided_processors)) is not None:
+            return fast_greedy
+        num_expand_sampling = 1 if not model_inputs.is_decoding else self.num_spec_tokens + 1
+        expanded_sampling_inputs = expand_spec_sampling_inputs(
+            sampling_inputs, num_expand_sampling, layout if model_inputs.is_decoding else None,
+            extra_inputs.output_draft_token_ids if model_inputs.is_decoding else None, _expand_sampling_inputs)
 
         if model_inputs.is_decoding:
             if guided_processors:
+                if layout is not None:
+                    raise NotImplementedError('Adaptive verification does not support packed guided decoding.')
                 # Position-serial grammar mask via forked matchers;
                 # original matchers are NOT modified.
                 processed_logits, raw_logprobs = await self._guided_spec_logits_process(
@@ -382,7 +398,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                 )
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
-            processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
+            if layout is None:
+                processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
             sampler_kwargs = {}
             if extra_inputs.proposal is not None:
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
@@ -391,10 +408,14 @@ class SpecModelAgent(BaseSpecModelAgent):
                 if expanded_sampling_inputs.max_top_k != 1:
                     sampler_kwargs['draft_probs'] = extra_inputs.proposal.dense(
                         processed_logits.size(-1), getattr(self, '_draft_probs_scratch', None))
+            elif getattr(extra_inputs, 'draft_probs', None) is not None and expanded_sampling_inputs.max_top_k != 1:
+                sampler_kwargs['draft_probs'] = extra_inputs.draft_probs.contiguous()
             else:
                 from .dflash_utils import is_dflash2
                 if is_dflash2(getattr(getattr(self.specdecode_config, 'model_config', None), 'hf_config', None)):
                     raise RuntimeError('DFlash2 verification is missing its matching proposal q.')
+            if layout is not None:
+                sampler_kwargs.update(layout=layout, request_inputs=sampling_inputs)
             output_token_ids, num_rejected_tokens, next_token_ids = (
                 self.rejection_sampler(
                     processed_logits,
@@ -402,7 +423,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                     expanded_sampling_inputs,
                     **sampler_kwargs,
                 ))
-            last_token_indices = last_token_indices - num_rejected_tokens
+            last_token_indices = (layout.offsets[:-1] + (self.num_spec_tokens - num_rejected_tokens).clamp_min(0)
+                                  if layout is not None else last_token_indices - num_rejected_tokens)
 
             # Guided: accept final tokens on original matchers.
             # Forked matchers were used during processing, so originals are still
@@ -446,6 +468,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                     0,  # num_spec_tokens=0, only bonus accepted
                 )
 
+        if layout is not None and raw_logprobs is not None and (sampling_inputs.max_num_logprobs or 0) > 0:
+            raw_logprobs = raw_logprobs.index_select(0, layout.restore.flatten())
         logprobs = __compute_logprobs(raw_logprobs, output_token_ids, sampling_inputs.max_num_logprobs)
 
         new_extra_inputs = extra_inputs.clone(
@@ -456,6 +480,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             target_logits=None,  # clear for next step
             logprobs=logprobs,
             proposal=None,  # consumed; proposer must publish a fresh distribution
+            draft_probs=None, verification_layout=None,
         )
         return new_extra_inputs
 
@@ -732,6 +757,10 @@ class SpecModelAgent(BaseSpecModelAgent):
                         del graph.outputs
             if self.proposer.model is not None and hasattr(self.proposer.model, 'reset'):
                 self.proposer.model.reset()
+
+    def reset_runtime_state(self):
+        if (av := getattr(self, 'adaptive_verification', None)) is not None:
+            av.reset_runtime_state()
 
     def get_model(self):
         """Get model."""

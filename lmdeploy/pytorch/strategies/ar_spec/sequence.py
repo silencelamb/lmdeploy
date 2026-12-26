@@ -242,6 +242,7 @@ class ARSpecSequenceStrategy(ARSequenceStrategy):
             all_routed_experts = [experts.numpy() for experts in all_routed_experts]
 
         compact = batched_outputs.ssm_state_access_id is not None
+        spec_state_committed = bool(getattr(batched_outputs, 'spec_state_committed', False))
         batch_size = len(running)
         next_token_ids = next_token_ids.view(batch_size, -1).numpy()
         if extra_outputs is None or extra_outputs.draft_token_ids is None:
@@ -259,7 +260,11 @@ class ARSpecSequenceStrategy(ARSequenceStrategy):
             if msg.status != MessageStatus.RUNNING:
                 continue
             cur_draft_tokens = draft_token_ids[idx]
-            if compact and is_decoding and 0 <= stop_pos[idx] < np.count_nonzero(token >= 0) - 1:
+            if (
+                (compact or (spec_state_committed and getattr(msg, 'logical_state', -1) >= 0))
+                and is_decoding
+                and 0 <= stop_pos[idx] < np.count_nonzero(token >= 0) - 1
+            ):
                 # The worker cursor advanced beyond the history retained by the host.
                 # Defer eviction until resume so this response and in-flight owners stay intact.
                 msg._recompute_compact_on_resume = True

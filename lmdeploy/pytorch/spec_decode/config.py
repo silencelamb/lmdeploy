@@ -71,6 +71,9 @@ def build_specdecode_config(target_model,
             model_format=draft_model_format,
             hf_overrides=engine_config.hf_overrides,
             dist_config=draft_dist_config,
+            enable_adaptive_verification=speculative_config.enable_adaptive_verification,
+            draft_sample_method=speculative_config.draft_sample_method,
+            confidence_threshold=speculative_config.confidence_threshold,
         )
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):
         if dist_config.dp > 1 or dist_config.ep > 1:

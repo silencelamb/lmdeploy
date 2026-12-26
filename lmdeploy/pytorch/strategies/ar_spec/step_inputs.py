@@ -150,6 +150,19 @@ class ARSpecStepInputs(StepInputs):
         sampling_delta = step_sampling_delta(sampling_delta, output_ids, random_offset_step=num_new_tokens)
 
         if self.model_inputs is None:
+            probs = extra_inputs.draft_probs
+            base = extra_inputs._draft_probs_base
+            if (
+                probs is not None
+                and base is not None
+                and probs.data_ptr() != base.data_ptr()
+                and probs.size(0) <= base.size(0)
+                and probs.device == base.device
+            ):
+                n = int(probs.size(0))
+                tmp = probs.clone()
+                base[:n].copy_(tmp)
+                extra_inputs.draft_probs = base[:n]
             self.model_inputs = inputs
             self.extra_inputs = extra_inputs
             self.stopping_criteria = stopping_criteria

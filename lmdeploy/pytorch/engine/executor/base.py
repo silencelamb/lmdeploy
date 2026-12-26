@@ -83,15 +83,34 @@ class ExecutorBase:
             # Replace its conservative method-only rejection after pair validation.
             model_config.prefix_caching_unsupported_reason = None
         from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
-        validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
+        # Defer budget check until update_configs() when a model cache-config hook
+        # populates prefix_cache_state_budget (e.g. DeepSeek-V4.1 default=1024).
+        if not self._has_cache_update_hook() or cache_config.prefix_cache_state_budget > 0:
+            validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
+        elif (specdecode_config is not None and specdecode_config.method == 'dspark'
+              and (cache_config.enable_prefix_caching or (cache_config.use_mooncake_store
+                                                          and model_config.states_shapes))):
+            from lmdeploy.pytorch.models.deepseek_v41.dspark import (
+                is_deepseek_v41_bundled_dspark,
+                validate_v41_dspark_prefix_config,
+            )
+            if is_deepseek_v41_bundled_dspark(getattr(specdecode_config.model_config, 'hf_config', None)):
+                validate_v41_dspark_prefix_config(
+                    model_config, cache_config, specdecode_config, dist_config, check_state_budget=False
+                )
+            else:
+                validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
         store = cache_config.use_mooncake_store
         # CacheConfig.states_shapes is bound later; use the resolved target here.
         checkpoints_enabled = store or (cache_config.enable_prefix_caching and (
             cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0))
         needs_state_checkpoints = checkpoints_enabled and bool(model_config.states_shapes)
         dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
+        dspark_bundled = (specdecode_config is not None and specdecode_config.method == 'dspark'
+                          and bool(getattr(getattr(specdecode_config, 'dspark', None), 'bundled_draft', False)))
         dflash2_store = uses_paired_dflash2_store(model_config, cache_config, specdecode_config)
-        if specdecode_config is not None and needs_state_checkpoints and not (dspark_store or dflash2_store):
+        if (specdecode_config is not None and needs_state_checkpoints
+                and not (dspark_store or dspark_bundled or dflash2_store)):
             supported_mtp = (specdecode_config.method == 'qwen3_5_mtp'
                              or (specdecode_config.method == 'deepseek_mtp'
                                  and model_config.hf_config.model_type == 'glm5_next'))
@@ -569,7 +588,9 @@ class ExecutorBase:
         return free_mems
 
     def _reserve_state_cache_mem(self, free_mems: list[int],
-                                 cache_plan_sizes: list[_WorkerCachePlanSizes] | None = None) -> list[int]:
+                                 cache_plan_sizes: list[_WorkerCachePlanSizes] | None = None,
+                                 spec_cache_config: CacheConfig | None = None,
+                                 spec_model_config: ModelConfig | None = None) -> list[int]:
         """Reserve non-pageable state cache memory from free memory."""
         if self.cache_config.compact_state_capacity is not None:
             if (cache_plan_sizes is None or len(cache_plan_sizes) != len(free_mems)
@@ -580,6 +601,14 @@ class ExecutorBase:
                 raise RuntimeError('Compact state does not fit at the unchanged request capacity.')
             return free_mems
         state_cache_mem = self._get_state_cache_mem() + self._get_mem_state_cache_mem()
+        if spec_cache_config is not None and spec_model_config is not None and spec_cache_config.states_shapes:
+            if self.cache_config.states_shapes:
+                spec_cache_config.num_state_caches = self.cache_config.num_state_caches
+                spec_cache_config.prefix_cache_state_budget = self.cache_config.prefix_cache_state_budget
+            state_cache_mem += self._get_state_cache_mem(
+                cache_config=spec_cache_config,
+                model_config=spec_model_config,
+            )
         # State cache is allocated as a separate pool and is not governed by
         # cache_max_entry_count, so subtract it from every rank first.
         free_mems = [free_mem - state_cache_mem for free_mem in free_mems]
@@ -674,6 +703,8 @@ class ExecutorBase:
         """Update cache config."""
         self._adjust_block_size()
         self._maybe_disable_unsupported_prefix_caching()
+        from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
+        validate_dspark_prefix_config(self.model_config, self.cache_config, self.specdecode_config, self.dist_config)
         self._sync_spec_cache_block_size()
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
@@ -687,10 +718,19 @@ class ExecutorBase:
             raise ValueError('prefix_cache_decode_state_interval must be a multiple of block_size')
 
         spec_cache_config, spec_model_config = self._get_spec_configs()
+        if spec_cache_config is not None and spec_model_config is not None:
+            spec_cache_config.states_shapes = spec_model_config.states_shapes
+            if spec_cache_config.states_shapes and self.cache_config.states_shapes:
+                # Target and bundled draft share one state-slot namespace for prefix checkpoints.
+                self._get_state_cache_mem()
+                spec_cache_config.num_state_caches = self.cache_config.num_state_caches
+                spec_cache_config.prefix_cache_state_budget = self.cache_config.prefix_cache_state_budget
         cache_block_sizes = self._prepare_worker_cache_plans(self.cache_config, spec_cache_config)
 
         free_mems = self._get_free_gpu_mems()
-        free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
+        free_mems = self._reserve_state_cache_mem(
+            free_mems, cache_block_sizes, spec_cache_config=spec_cache_config, spec_model_config=spec_model_config
+        )
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
         self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
 
