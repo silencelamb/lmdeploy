@@ -1,0 +1,331 @@
+{
+  "config": {
+    "base_url": "http://127.0.0.1:28000",
+    "model": null,
+    "endpoint": "chat",
+    "mode": "static",
+    "concurrency": "1,8,32,64",
+    "num_sessions": null,
+    "input_len": 8192,
+    "turn1_input_len": 16384,
+    "followup_turns": 7,
+    "followup_input_len": 4096,
+    "output_len": 512,
+    "tokenizer_json": "/mnt/shared-storage-user/gpfs2-shared-public/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe/tokenizer.json",
+    "seed": 20261226,
+    "stagger_ms": 0.0,
+    "disable_thinking": true,
+    "skip_warmup": false,
+    "warmup_input_len": 2048,
+    "warmup_output_len": 16,
+    "timeout": 3600.0,
+    "output": "/nvme1/home/daixu/daixu_v41_work/benchmarks/sglang_0521_ar_tp8/static_8k_512.json"
+  },
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "runs": [
+    {
+      "overall": {
+        "count": 1,
+        "prompt_tokens_mean": 8196.0,
+        "completion_tokens_mean": 512.0,
+        "prompt_tokens_total": 8196,
+        "completion_tokens_total": 512,
+        "cached_tokens_total": null,
+        "prefix_cache_hit_pct": null,
+        "ttft_ms": {
+          "mean": 4466.71,
+          "p5": 4466.71,
+          "p50": 4466.71,
+          "p95": 4466.71
+        },
+        "itl_ms": {
+          "mean": 12.802,
+          "p5": 12.802,
+          "p50": 12.802,
+          "p95": 12.802
+        },
+        "decode_tps": {
+          "mean": 78.115,
+          "p5": 78.115,
+          "p50": 78.115,
+          "p95": 78.115
+        },
+        "e2e_tps": {
+          "mean": 46.509,
+          "p5": 46.509,
+          "p50": 46.509,
+          "p95": 46.509
+        },
+        "errors": 0,
+        "wall_s": 11.009,
+        "output_tok_per_s": 46.51,
+        "total_tok_per_s": 790.99
+      },
+      "per_turn": {
+        "turn_1": {
+          "count": 1,
+          "prompt_tokens_mean": 8196.0,
+          "completion_tokens_mean": 512.0,
+          "prompt_tokens_total": 8196,
+          "completion_tokens_total": 512,
+          "cached_tokens_total": null,
+          "prefix_cache_hit_pct": null,
+          "ttft_ms": {
+            "mean": 4466.71,
+            "p5": 4466.71,
+            "p50": 4466.71,
+            "p95": 4466.71
+          },
+          "itl_ms": {
+            "mean": 12.802,
+            "p5": 12.802,
+            "p50": 12.802,
+            "p95": 12.802
+          },
+          "decode_tps": {
+            "mean": 78.115,
+            "p5": 78.115,
+            "p50": 78.115,
+            "p95": 78.115
+          },
+          "e2e_tps": {
+            "mean": 46.509,
+            "p5": 46.509,
+            "p50": 46.509,
+            "p95": 46.509
+          }
+        }
+      },
+      "concurrency": 1,
+      "num_sessions": 1
+    },
+    {
+      "overall": {
+        "count": 8,
+        "prompt_tokens_mean": 8196.0,
+        "completion_tokens_mean": 512.0,
+        "prompt_tokens_total": 65568,
+        "completion_tokens_total": 4096,
+        "cached_tokens_total": null,
+        "prefix_cache_hit_pct": null,
+        "ttft_ms": {
+          "mean": 3083.927,
+          "p5": 1857.541,
+          "p50": 3187.934,
+          "p95": 4055.065
+        },
+        "itl_ms": {
+          "mean": 20.365,
+          "p5": 18.464,
+          "p50": 20.161,
+          "p95": 22.765
+        },
+        "decode_tps": {
+          "mean": 49.414,
+          "p5": 43.94,
+          "p50": 49.621,
+          "p95": 54.16
+        },
+        "e2e_tps": {
+          "mean": 37.953,
+          "p5": 37.952,
+          "p50": 37.953,
+          "p95": 37.953
+        },
+        "errors": 0,
+        "wall_s": 13.493,
+        "output_tok_per_s": 303.57,
+        "total_tok_per_s": 5163.12
+      },
+      "per_turn": {
+        "turn_1": {
+          "count": 8,
+          "prompt_tokens_mean": 8196.0,
+          "completion_tokens_mean": 512.0,
+          "prompt_tokens_total": 65568,
+          "completion_tokens_total": 4096,
+          "cached_tokens_total": null,
+          "prefix_cache_hit_pct": null,
+          "ttft_ms": {
+            "mean": 3083.927,
+            "p5": 1857.541,
+            "p50": 3187.934,
+            "p95": 4055.065
+          },
+          "itl_ms": {
+            "mean": 20.365,
+            "p5": 18.464,
+            "p50": 20.161,
+            "p95": 22.765
+          },
+          "decode_tps": {
+            "mean": 49.414,
+            "p5": 43.94,
+            "p50": 49.621,
+            "p95": 54.16
+          },
+          "e2e_tps": {
+            "mean": 37.953,
+            "p5": 37.952,
+            "p50": 37.953,
+            "p95": 37.953
+          }
+        }
+      },
+      "concurrency": 8,
+      "num_sessions": 8
+    },
+    {
+      "overall": {
+        "count": 32,
+        "prompt_tokens_mean": 8196.0,
+        "completion_tokens_mean": 512.0,
+        "prompt_tokens_total": 262272,
+        "completion_tokens_total": 16384,
+        "cached_tokens_total": null,
+        "prefix_cache_hit_pct": null,
+        "ttft_ms": {
+          "mean": 8002.093,
+          "p5": 2045.218,
+          "p50": 8005.76,
+          "p95": 13951.154
+        },
+        "itl_ms": {
+          "mean": 34.031,
+          "p5": 22.392,
+          "p50": 34.026,
+          "p95": 45.689
+        },
+        "decode_tps": {
+          "mean": 31.017,
+          "p5": 21.889,
+          "p50": 29.393,
+          "p95": 44.674
+        },
+        "e2e_tps": {
+          "mean": 20.163,
+          "p5": 20.162,
+          "p50": 20.163,
+          "p95": 20.163
+        },
+        "errors": 0,
+        "wall_s": 25.401,
+        "output_tok_per_s": 645.02,
+        "total_tok_per_s": 10970.46
+      },
+      "per_turn": {
+        "turn_1": {
+          "count": 32,
+          "prompt_tokens_mean": 8196.0,
+          "completion_tokens_mean": 512.0,
+          "prompt_tokens_total": 262272,
+          "completion_tokens_total": 16384,
+          "cached_tokens_total": null,
+          "prefix_cache_hit_pct": null,
+          "ttft_ms": {
+            "mean": 8002.093,
+            "p5": 2045.218,
+            "p50": 8005.76,
+            "p95": 13951.154
+          },
+          "itl_ms": {
+            "mean": 34.031,
+            "p5": 22.392,
+            "p50": 34.026,
+            "p95": 45.689
+          },
+          "decode_tps": {
+            "mean": 31.017,
+            "p5": 21.889,
+            "p50": 29.393,
+            "p95": 44.674
+          },
+          "e2e_tps": {
+            "mean": 20.163,
+            "p5": 20.162,
+            "p50": 20.163,
+            "p95": 20.163
+          }
+        }
+      },
+      "concurrency": 32,
+      "num_sessions": 32
+    },
+    {
+      "overall": {
+        "count": 64,
+        "prompt_tokens_mean": 8196.0,
+        "completion_tokens_mean": 512.0,
+        "prompt_tokens_total": 524544,
+        "completion_tokens_total": 32768,
+        "cached_tokens_total": null,
+        "prefix_cache_hit_pct": null,
+        "ttft_ms": {
+          "mean": 14778.419,
+          "p5": 2664.006,
+          "p50": 14803.739,
+          "p95": 26930.781
+        },
+        "itl_ms": {
+          "mean": 54.536,
+          "p5": 30.762,
+          "p50": 54.428,
+          "p95": 78.244
+        },
+        "decode_tps": {
+          "mean": 20.085,
+          "p5": 12.781,
+          "p50": 18.378,
+          "p95": 32.51
+        },
+        "e2e_tps": {
+          "mean": 12.005,
+          "p5": 12.005,
+          "p50": 12.005,
+          "p95": 12.006
+        },
+        "errors": 0,
+        "wall_s": 42.663,
+        "output_tok_per_s": 768.07,
+        "total_tok_per_s": 13063.26
+      },
+      "per_turn": {
+        "turn_1": {
+          "count": 64,
+          "prompt_tokens_mean": 8196.0,
+          "completion_tokens_mean": 512.0,
+          "prompt_tokens_total": 524544,
+          "completion_tokens_total": 32768,
+          "cached_tokens_total": null,
+          "prefix_cache_hit_pct": null,
+          "ttft_ms": {
+            "mean": 14778.419,
+            "p5": 2664.006,
+            "p50": 14803.739,
+            "p95": 26930.781
+          },
+          "itl_ms": {
+            "mean": 54.536,
+            "p5": 30.762,
+            "p50": 54.428,
+            "p95": 78.244
+          },
+          "decode_tps": {
+            "mean": 20.085,
+            "p5": 12.781,
+            "p50": 18.378,
+            "p95": 32.51
+          },
+          "e2e_tps": {
+            "mean": 12.005,
+            "p5": 12.005,
+            "p50": 12.005,
+            "p95": 12.006
+          }
+        }
+      },
+      "concurrency": 64,
+      "num_sessions": 64
+    }
+  ]
+}

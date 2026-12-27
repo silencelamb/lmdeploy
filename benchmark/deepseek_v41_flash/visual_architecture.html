@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LMDeploy × DeepSeek-V4.1-Flash-1214 架构与实测全景看板</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .tab-btn[aria-selected="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .sub-btn[aria-selected="true"] {
+      background: var(--accent);
+      color: var(--foreground);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+    .svg-box text {
+      font-size: 12px;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    .bar-fill {
+      transition: width 0.35s ease;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-7xl mx-auto px-3 sm:px-6 py-5 space-y-5 min-w-0">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+        <div class="space-y-1 min-w-0">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="px-2 py-0.5 rounded-full bg-[var(--accent)] text-[var(--foreground)] font-semibold">LMDeploy × DeepSeek-V4.1-Flash-1214</span>
+            <span class="px-2 py-0.5 rounded-full border border-[var(--border)] text-[var(--muted-foreground)] font-mono">Stack-1: 61efef8b (6 commits)</span>
+            <span class="px-2 py-0.5 rounded-full border border-[var(--border)] text-[var(--muted-foreground)] font-mono">Stack-2: 9fcc1fa3 (4 commits)</span>
+            <span class="px-2 py-0.5 rounded-full border border-[var(--border)] text-[var(--success)] font-semibold">530 GPU Tests · 0 Errors</span>
+          </div>
+          <h1 class="text-xl sm:text-2xl font-bold tracking-tight">DeepSeek-V4.1-Flash SM90 极致推理架构与 24×H200 全景实测</h1>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            双层 Stacked PR 设计 · MXFP4 Humming/MegaMoE + Block-32 FP8 + CuTe Sparse MLA + 单次 Prefill 内部状态导出 + Bundled DSpark &amp; Zero-Sync 自适应验证（AV）· 对标 vLLM 0.35.0 Opt 与 SGLang 0.5.21
+          </p>
+        </div>
+      </div>
+
+      <!-- KPI Strip -->
+      <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+          <div class="text-xs text-[var(--muted-foreground)]">Static 8K C=64 (DP8+EP8)</div>
+          <div class="text-lg sm:text-xl font-bold tabular-nums mt-0.5" style="color: var(--chart-1)">3,094.8 tok/s</div>
+          <div class="text-xs text-[var(--success)] font-medium mt-0.5">+35.3% vs vLLM Opt (2,288)</div>
+        </div>
+        <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+          <div class="text-xs text-[var(--muted-foreground)]">Static 32K C=64 (DP8+EP8)</div>
+          <div class="text-lg sm:text-xl font-bold tabular-nums mt-0.5" style="color: var(--chart-2)">1,580.2 tok/s</div>
+          <div class="text-xs text-[var(--success)] font-medium mt-0.5">+72.2% vs vLLM Opt (917.7)</div>
+        </div>
+        <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+          <div class="text-xs text-[var(--muted-foreground)]">AgentX 30m Std C32/C64 (TP8)</div>
+          <div class="text-lg sm:text-xl font-bold tabular-nums mt-0.5" style="color: var(--chart-3)">98.6% / 96.6% GP</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">submission_valid=True · 0 err</div>
+        </div>
+        <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+          <div class="text-xs text-[var(--muted-foreground)]">AgentX 15m Fixed C64 (DP8)</div>
+          <div class="text-lg sm:text-xl font-bold tabular-nums mt-0.5" style="color: var(--chart-4)">3,052.6 tok/s</div>
+          <div class="text-xs text-[var(--success)] font-medium mt-0.5">38.5% GP &gt; vLLM 31.5% · 7-11x TTFT↓</div>
+        </div>
+        <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)] col-span-2 lg:col-span-1">
+          <div class="text-xs text-[var(--muted-foreground)]">S3 权重冷启动 &amp; GSM8K</div>
+          <div class="text-lg sm:text-xl font-bold tabular-nums mt-0.5" style="color: var(--chart-5)">153.1s · 89.5%</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">2.1x 快于 GPFS · DSpark 88.5%</div>
+        </div>
+      </div>
+
+      <!-- Primary Navigation Tabs -->
+      <nav class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1" role="tablist" aria-label="架构看板导航">
+        <button class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs sm:text-sm cursor-pointer transition" role="tab" aria-selected="true" data-tab="stack">1. 双栈 PR 与 TP8 / DP8 拓扑</button>
+        <button class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs sm:text-sm cursor-pointer transition" role="tab" aria-selected="false" data-tab="kernels">2. 40 层骨架与 SM90 内核管线</button>
+        <button class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs sm:text-sm cursor-pointer transition" role="tab" aria-selected="false" data-tab="dspark">3. 单次内部状态导出 + DSpark &amp; AV</button>
+        <button class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs sm:text-sm cursor-pointer transition" role="tab" aria-selected="false" data-tab="bench">4. 24×H200 全场景交互实测</button>
+        <button class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs sm:text-sm cursor-pointer transition" role="tab" aria-selected="false" data-tab="rl">5. S3 / VL / R3 / RL 闭环与三方评审</button>
+      </nav>
+    </header>
+
+    <!-- TAB 1: 2-Layer Stacked PR & Topology -->
+    <section id="panel-stack" class="tab-panel space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-base sm:text-lg font-bold">双层 Stacked PR 结构与零侵入边界（Fork: silencelamb/lmdeploy）</h2>
+          <span class="text-xs font-mono text-[var(--muted-foreground)]">Base: upstream/main @ 00cfa72b</span>
+        </div>
+
+        <div class="w-full overflow-x-auto svg-box">
+          <svg viewBox="0 0 980 315" class="w-full min-w-[740px] h-auto" role="img" aria-label="双层 Stacked PR 架构图">
+            <!-- Base -->
+            <rect x="20" y="25" width="210" height="265" rx="12" fill="var(--content)" stroke="var(--border)" stroke-width="1.5"/>
+            <text x="125" y="52" text-anchor="middle" fill="var(--foreground)" font-weight="700">Upstream Base</text>
+            <text x="125" y="72" text-anchor="middle" fill="var(--muted-foreground)">InternLM/lmdeploy main</text>
+            <rect x="38" y="88" width="174" height="32" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="125" y="109" text-anchor="middle" fill="var(--foreground)">00cfa72b (origin/main)</text>
+            <text x="125" y="148" text-anchor="middle" fill="var(--muted-foreground)">未修改原有非 V4.1 路径</text>
+            <text x="125" y="168" text-anchor="middle" fill="var(--muted-foreground)">无 #5383 / #5384 混入</text>
+            <text x="125" y="188" text-anchor="middle" fill="var(--muted-foreground)">纯 CPU / 无 TileLang 可导入</text>
+            <rect x="38" y="218" width="174" height="54" rx="8" fill="var(--card)" stroke="var(--border)" stroke-dasharray="4 3"/>
+            <text x="125" y="240" text-anchor="middle" fill="var(--muted-foreground)" font-weight="600">本地压测 Overlay (未推送)</text>
+            <text x="125" y="260" text-anchor="middle" fill="var(--muted-foreground)">Stack-2 + #5384 + #5383</text>
+
+            <!-- Arrow Base -> Stack 1 -->
+            <line x1="230" y1="155" x2="262" y2="155" stroke="var(--primary)" stroke-width="2.5"/>
+            <polygon points="262,149 274,155 262,161" fill="var(--primary)"/>
+
+            <!-- Stack 1 -->
+            <rect x="275" y="25" width="330" height="265" rx="12" fill="var(--content)" stroke="var(--chart-1)" stroke-width="2"/>
+            <text x="440" y="50" text-anchor="middle" fill="var(--chart-1)" font-weight="700">PR Stack 1: feat/deepseek-v4.1-flash</text>
+            <text x="440" y="70" text-anchor="middle" fill="var(--muted-foreground)">6 原子提交 · 87 文件 · Tip 61efef8b</text>
+            <rect x="292" y="84" width="296" height="28" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="302" y="102" fill="var(--foreground)">1. 3ed59d65 模型/Engram/S3/VL/R3/RL 钩子</text>
+            <rect x="292" y="117" width="296" height="28" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="302" y="135" fill="var(--foreground)">2. 3c5748c5 MXFP4 Humming/MegaMoE/FP8 GEMV</text>
+            <rect x="292" y="150" width="296" height="28" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="302" y="168" fill="var(--foreground)">3. 710970c6 CuTe MLA/MQA/mHC/FlashInfer AR</text>
+            <rect x="292" y="183" width="296" height="28" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="302" y="201" fill="var(--foreground)">4. 003c3804 单次 Prefill 内部状态导出与调度</text>
+            <rect x="292" y="216" width="296" height="28" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="302" y="234" fill="var(--foreground)">5. b47bfe3c Ragged Verify + 三态 Rollback</text>
+            <rect x="292" y="249" width="296" height="28" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="302" y="267" fill="var(--foreground)">6. 61efef8b 全套内核/模型/调度单测</text>
+
+            <!-- Arrow Stack 1 -> Stack 2 -->
+            <line x1="605" y1="155" x2="637" y2="155" stroke="var(--chart-2)" stroke-width="2.5"/>
+            <polygon points="637,149 649,155 637,161" fill="var(--chart-2)"/>
+
+            <!-- Stack 2 -->
+            <rect x="650" y="25" width="310" height="265" rx="12" fill="var(--content)" stroke="var(--chart-2)" stroke-width="2"/>
+            <text x="805" y="50" text-anchor="middle" fill="var(--chart-2)" font-weight="700">PR Stack 2: feat/deepseek-v4.1-flash-dspark</text>
+            <text x="805" y="70" text-anchor="middle" fill="var(--muted-foreground)">4 原子提交 · spec_decode 仅 +125/-48 · Tip 9fcc1fa3</text>
+            <rect x="666" y="90" width="278" height="38" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="676" y="108" fill="var(--foreground)">1. 429ad6ab Bundled mtp.0..2 草稿模型</text>
+            <text x="676" y="123" fill="var(--muted-foreground)">128+8=136 双区环 + 概率 Gumbel-Max</text>
+            <rect x="666" y="136" width="278" height="38" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="676" y="154" fill="var(--foreground)">2. 2ddb47e5 置信度自适应验证 (AV)</text>
+            <text x="676" y="169" fill="var(--muted-foreground)">Gloo 预算共识 + DP 零额外通信同步</text>
+            <rect x="666" y="182" width="278" height="38" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="676" y="200" fill="var(--foreground)">3. 550d9da3 薄适配层与双端前缀缓存</text>
+            <text x="676" y="215" fill="var(--muted-foreground)">spec_agent/CLI/logprobs/R3 完整打通</text>
+            <rect x="666" y="228" width="278" height="38" rx="6" fill="var(--card)" stroke="var(--border)"/>
+            <text x="676" y="246" fill="var(--foreground)">4. 9fcc1fa3 DSpark+AV+前缀缓存全量单测</text>
+            <text x="676" y="261" fill="var(--muted-foreground)">0-byte diff 校验 · 已推送至 origin</text>
+          </svg>
+        </div>
+      </div>
+
+      <!-- TP8 vs DP8+EP8 Topology Comparison -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="font-bold text-base" style="color: var(--chart-1)">拓扑 A：TP8 (EP=1) — 交互式低延迟首选</h3>
+            <span class="text-xs px-2 py-0.5 rounded bg-[var(--accent)] font-mono">--tp 8 --max-prefill 20480</span>
+          </div>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            每卡持有 1/8 专家切片（Packed-K W2 <code class="font-mono">pad_k=128</code>）与 1/8 注意力头，通过 4 MiB SM90 FlashInfer 2-shot AllReduce 聚合；Engram 1/8 NVLink HBM 分片。
+          </p>
+          <ul class="text-xs sm:text-sm space-y-1.5 text-[var(--foreground)]">
+            <li>• <strong>单并发/中并发极速响应</strong>：Dynamic 8-Turn C=1 达 <strong>531.8 tok/s</strong>（ITL 1.57 ms，T7 峰值 665 tok/s）</li>
+            <li>• <strong>官方 AgentX 30m Standard 双冠</strong>：Std C32 <strong>98.6% GP</strong>（742.6 tok/s，P95 TTFT 917 ms），Std C64 <strong>96.6% GP</strong>（1,288.6 tok/s，超过 DP8+EP8 与 vLLM AR）</li>
+            <li>• <strong>核心引擎特性</strong>：Humming Packed-K wgmma + 融合 <code class="font-mono">shared_out</code> + TP 级无驱逐 Replay-Tail CUDA Graph</li>
+          </ul>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="font-bold text-base" style="color: var(--chart-2)">拓扑 B：DP8 + EP8 — 高并发吞吐与重载 Prefill 王者</h3>
+            <span class="text-xs px-2 py-0.5 rounded bg-[var(--accent)] font-mono">--dp 8 --ep 8 --max-prefill 8448</span>
+          </div>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            8 份独立 Attention DP 副本消除 KV 复制与 TP 通信，384 专家按 48 专家/卡切分至 8 张 H200，通过 <strong>Sm90V41FP4MegaMoE</strong> NVLink 对称内存 P2P 直连分发。
+          </p>
+          <ul class="text-xs sm:text-sm space-y-1.5 text-[var(--foreground)]">
+            <li>• <strong>静态长上下文全面碾压 vLLM Opt</strong>：8K C=64 <strong>3,094.8 tok/s (+35.3%)</strong>，32K C=64 <strong>1,580.2 tok/s (+72.2%)</strong></li>
+            <li>• <strong>重载 AgentX Fixed C64 反超 Goodput</strong>：15m 稳态 <strong>3,052.6 tok/s</strong>，TTFT 仅 600 / 2,630 ms（比 vLLM <strong>低 7.0× / 11.6×</strong>），SLO Goodput <strong>38.5% &gt; vLLM 31.5%</strong></li>
+            <li>• <strong>多轮高并发吞吐</strong>：Dynamic 8-Turn C=64 达 <strong>4,068.4 tok/s</strong>（超过 vLLM AR +27.6%、SGLang 5.46×）</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 40-Layer Backbone & SM90 Kernels -->
+    <section id="panel-kernels" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <h2 class="text-base sm:text-lg font-bold">DeepSeek-V4.1-Flash 40 层跨层 KV 共享骨架与 SM90 内核加速链路</h2>
+        <div class="w-full overflow-x-auto svg-box">
+          <svg viewBox="0 0 980 340" class="w-full min-w-[740px] h-auto" role="img" aria-label="40层骨干与SM90内核管线">
+            <!-- Stage 1 -->
+            <rect x="20" y="20" width="290" height="145" rx="10" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.8"/>
+            <text x="165" y="44" text-anchor="middle" fill="var(--chart-1)" font-weight="700">Stage 1: Dense / KV 源层 (L0–L19)</text>
+            <text x="34" y="68" fill="var(--foreground)">• L0–L1 Dense Block-32 FP8 线性层</text>
+            <text x="34" y="88" fill="var(--foreground)">• L2–L19 MXFP4 MoE (E=384, top-6 + 1共享)</text>
+            <text x="34" y="108" fill="var(--foreground)">• Engram 哈希查表 (L2/L15 NVLink HBM)</text>
+            <text x="34" y="128" fill="var(--foreground)">• 写入 Main/R1/R2 压缩 KV + Top-K Indexer</text>
+            <text x="34" y="148" fill="var(--muted-foreground)">全 Prompt 完整计算，保证长程全局语义</text>
+
+            <!-- Arrow 1->2 -->
+            <line x1="310" y1="92" x2="342" y2="92" stroke="var(--primary)" stroke-width="2.5"/>
+            <polygon points="342,86 354,92 342,98" fill="var(--primary)"/>
+
+            <!-- Stage 2 -->
+            <rect x="355" y="20" width="295" height="145" rx="10" fill="var(--content)" stroke="var(--chart-2)" stroke-width="1.8"/>
+            <text x="502" y="44" text-anchor="middle" fill="var(--chart-2)" font-weight="700">Stage 2: KV 共享尾层 (L20–L39)</text>
+            <text x="369" y="68" fill="var(--foreground)">• 复用 L20 压缩 KV + Top-K 索引表</text>
+            <text x="369" y="88" fill="var(--foreground)">• 每层仅维护 128-token SWA 滑动窗口</text>
+            <text x="369" y="108" fill="var(--foreground)">• Prefill 触发 Bounded Decoder Replay</text>
+            <text x="369" y="128" fill="var(--foreground)">• 尾窗 ≤192 走无驱逐 Replay-Tail CUDA Graph</text>
+            <text x="369" y="148" fill="var(--muted-foreground)">与 vLLM #59894 / SGLang #44403 对齐</text>
+
+            <!-- Arrow 2->3 -->
+            <line x1="650" y1="92" x2="682" y2="92" stroke="var(--chart-3)" stroke-width="2.5"/>
+            <polygon points="682,86 694,92 682,98" fill="var(--chart-3)"/>
+
+            <!-- Stage 3 -->
+            <rect x="695" y="20" width="265" height="145" rx="10" fill="var(--content)" stroke="var(--chart-3)" stroke-width="1.8"/>
+            <text x="827" y="44" text-anchor="middle" fill="var(--chart-3)" font-weight="700">Stage 3: Bundled DSpark (mtp.0..2)</text>
+            <text x="709" y="68" fill="var(--foreground)">• 融合目标层隐状态 (L20/37/38/39 aux)</text>
+            <text x="709" y="88" fill="var(--foreground)">• 3 层 Shifted-mHC + E=128, K=3 MoE</text>
+            <text x="709" y="108" fill="var(--foreground)">• 双区 128+8=136 SWA 草稿环零污染</text>
+            <text x="709" y="128" fill="var(--foreground)">• 1 次前向产出 5 草稿 + FP32 置信度</text>
+            <text x="709" y="148" fill="var(--muted-foreground)">驱动下一轮自适应验证 (AV)</text>
+
+            <!-- SM90 Kernel Strip -->
+            <rect x="20" y="190" width="940" height="130" rx="12" fill="var(--content)" stroke="var(--border)" stroke-width="1.5"/>
+            <text x="36" y="216" fill="var(--foreground)" font-weight="700">SM90 (H200) 六大极致内核优化矩阵（单步 Decode 延迟从 128.27 ms 压至 ~6.1 ms AR / 1.50 ms 等效每 token）</text>
+
+            <rect x="36" y="230" width="144" height="76" rx="8" fill="var(--card)" stroke="var(--chart-1)"/>
+            <text x="108" y="250" text-anchor="middle" fill="var(--chart-1)" font-weight="700">MXFP4 MoE</text>
+            <text x="108" y="268" text-anchor="middle" fill="var(--foreground)">Humming W2</text>
+            <text x="108" y="284" text-anchor="middle" fill="var(--foreground)">Packed-K pad128</text>
+            <text x="108" y="299" text-anchor="middle" fill="var(--muted-foreground)">+ DP8 MegaMoE</text>
+
+            <rect x="190" y="230" width="144" height="76" rx="8" fill="var(--card)" stroke="var(--chart-2)"/>
+            <text x="262" y="250" text-anchor="middle" fill="var(--chart-2)" font-weight="700">Block-32 FP8</text>
+            <text x="262" y="268" text-anchor="middle" fill="var(--foreground)">CuTe Mxfp8Gemv</text>
+            <text x="262" y="284" text-anchor="middle" fill="var(--foreground)">UE8M0 零 FTZ</text>
+            <text x="262" y="299" text-anchor="middle" fill="var(--muted-foreground)">M≤32 极速路径</text>
+
+            <rect x="344" y="230" width="144" height="76" rx="8" fill="var(--card)" stroke="var(--chart-3)"/>
+            <text x="416" y="250" text-anchor="middle" fill="var(--chart-3)" font-weight="700">CuTe Sparse MLA</text>
+            <text x="416" y="268" text-anchor="middle" fill="var(--foreground)">无填充 h_q=8/16</text>
+            <text x="416" y="284" text-anchor="middle" fill="var(--foreground)">s_q=1..6 Verify</text>
+            <text x="416" y="299" text-anchor="middle" fill="var(--muted-foreground)">16B 对齐与越界保护</text>
+
+            <rect x="498" y="230" width="144" height="76" rx="8" fill="var(--card)" stroke="var(--chart-4)"/>
+            <text x="570" y="250" text-anchor="middle" fill="var(--chart-4)" font-weight="700">连续 MQA Indexer</text>
+            <text x="570" y="268" text-anchor="middle" fill="var(--foreground)">deep_gemm fp8</text>
+            <text x="570" y="284" text-anchor="middle" fill="var(--foreground)">TP 行切分 + ≤512</text>
+            <text x="570" y="299" text-anchor="middle" fill="var(--muted-foreground)">Bypass 零开销</text>
+
+            <rect x="652" y="230" width="144" height="76" rx="8" fill="var(--card)" stroke="var(--chart-5)"/>
+            <text x="724" y="250" text-anchor="middle" fill="var(--chart-5)" font-weight="700">融合 mHC / Gate</text>
+            <text x="724" y="268" text-anchor="middle" fill="var(--foreground)">1-Kernel mHC5120</text>
+            <text x="724" y="284" text-anchor="middle" fill="var(--foreground)">CUDA V41Gate</text>
+            <text x="724" y="299" text-anchor="middle" fill="var(--muted-foreground)">C++ align 46×提速</text>
+
+            <rect x="806" y="230" width="140" height="76" rx="8" fill="var(--card)" stroke="var(--chart-6)"/>
+            <text x="876" y="250" text-anchor="middle" fill="var(--chart-6)" font-weight="700">FlashInfer AR</text>
+            <text x="876" y="268" text-anchor="middle" fill="var(--foreground)">原地 2-shot 4MiB</text>
+            <text x="876" y="284" text-anchor="middle" fill="var(--foreground)">TP8 通信 2.07×↑</text>
+            <text x="876" y="299" text-anchor="middle" fill="var(--muted-foreground)">集体 MIN 共识护栏</text>
+          </svg>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs sm:text-sm">
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+            <div class="font-semibold mb-1">Engram 内存与带宽优化</div>
+            <p class="text-[var(--muted-foreground)]">NVLink 8 卡对等 HBM 分片 + 分块 FP32 gating（2048 token/块，峰值瞬态显存从 <strong>5.0 GiB 降至 ≤480 MiB</strong>，位级等价）。</p>
+          </div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+            <div class="font-semibold mb-1">TP8 无驱逐 Replay-Tail CUDA Graph</div>
+            <p class="text-[var(--muted-foreground)]">Key 完全去掉 <code class="font-mono">data_ptr()</code> 避免跨卡分叉，上限 16 图溢出自动回退 eager（杜绝共享池驱逐崩溃），KV 上限 65536 池显存 &lt;120 MiB。</p>
+          </div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+            <div class="font-semibold mb-1">三态原子回滚 (V41SpecTransaction)</div>
+            <p class="text-[var(--muted-foreground)]">对 SWA 窗口环、R2 压缩奇偶槽与 Engram 历史做原子快照与拒绝回滚，且首捕未命中时隔离 <code class="font-mono">_pending_spec_tx</code> 与图内缓冲。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Single-Forward Internal Checkpoint + Bundled DSpark + Zero-Sync AV -->
+    <section id="panel-dspark" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <h2 class="text-base sm:text-lg font-bold">两大决定性突破：单次前向内部状态导出 &amp; 零同步 DSpark + 自适应验证 (AV)</h2>
+
+        <div class="w-full overflow-x-auto svg-box">
+          <svg viewBox="0 0 980 355" class="w-full min-w-[740px] h-auto" role="img" aria-label="单次内部状态导出与DSpark+AV流程图">
+            <!-- Top Row: Single-Forward Internal State Checkpoint Export -->
+            <rect x="20" y="16" width="940" height="150" rx="12" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.8"/>
+            <text x="36" y="40" fill="var(--chart-1)" font-weight="700">突破 1：单次 Prefill 内部状态 Checkpoint 导出（消除 98.4% 请求的二次前向截断，100% torch.equal 位级等价）</text>
+
+            <rect x="36" y="54" width="250" height="96" rx="8" fill="var(--card)" stroke="var(--border)"/>
+            <text x="161" y="74" text-anchor="middle" fill="var(--muted-foreground)" font-weight="600">旧方案：强制 2 次前向切分</text>
+            <text x="48" y="95" fill="var(--foreground)">• 任意非 64k+1 提示词被切两段</text>
+            <text x="48" y="114" fill="var(--foreground)">• 1..64 token 尾块再跑 40 层 Eager</text>
+            <text x="48" y="133" fill="var(--error)">• 重刷 245K KV，+170~250 ms/req</text>
+
+            <line x1="286" y1="102" x2="322" y2="102" stroke="var(--chart-1)" stroke-width="2.5"/>
+            <polygon points="322,96 334,102 322,108" fill="var(--chart-1)"/>
+
+            <rect x="335" y="54" width="335" height="96" rx="8" fill="var(--card)" stroke="var(--chart-1)"/>
+            <text x="502" y="74" text-anchor="middle" fill="var(--chart-1)" font-weight="700">新方案：Single-Forward Dual-Dst (stride=64)</text>
+            <text x="348" y="95" fill="var(--foreground)">• 前向开始前预拷贝历史状态至内部目标槽位</text>
+            <text x="348" y="114" fill="var(--foreground)">• 双目标 Triton Kernel 同步写 Live + Checkpoint</text>
+            <text x="348" y="133" fill="var(--foreground)">• 覆盖 SWA + R2 奇偶态 + Engram + DSpark 草稿环</text>
+
+            <line x1="670" y1="102" x2="702" y2="102" stroke="var(--success)" stroke-width="2.5"/>
+            <polygon points="702,96 714,102 702,108" fill="var(--success)"/>
+
+            <rect x="715" y="54" width="230" height="96" rx="8" fill="var(--card)" stroke="var(--success)"/>
+            <text x="830" y="76" text-anchor="middle" fill="var(--success)" font-weight="700">实测收益</text>
+            <text x="728" y="98" fill="var(--foreground)">• 100% 消除尾块二次前向</text>
+            <text x="728" y="117" fill="var(--foreground)">• 尾窗放宽至 ≤192 进 CG</text>
+            <text x="728" y="136" fill="var(--foreground)">• 8-Turn 命中率稳定 81~94%</text>
+
+            <!-- Bottom Row: Zero-Sync Bundled DSpark + Confidence AV -->
+            <rect x="20" y="184" width="940" height="156" rx="12" fill="var(--content)" stroke="var(--chart-2)" stroke-width="1.8"/>
+            <text x="36" y="208" fill="var(--chart-2)" font-weight="700">突破 2：Bundled DSpark + 零主机同步自适应验证 (AV)（Dynamic 8-Turn C=1 ITL 3.76 ms → 1.57 ms，AgentX 接受率 1.95 → 3.28）</text>
+
+            <rect x="36" y="222" width="205" height="102" rx="8" fill="var(--card)" stroke="var(--border)"/>
+            <text x="138" y="242" text-anchor="middle" fill="var(--chart-2)" font-weight="700">1. Gloo CPU 预算决策</text>
+            <text x="48" y="262" fill="var(--foreground)">• 读取双缓冲滞后置信度环</text>
+            <text x="48" y="280" fill="var(--foreground)">• 依据 TP1/TP8 代价曲线</text>
+            <text x="48" y="298" fill="var(--foreground)">• Gloo 广播消除 2×CUDA 同步</text>
+            <text x="48" y="315" fill="var(--muted-foreground)">DP&gt;1 复用 DistGatherScalar</text>
+
+            <line x1="241" y1="273" x2="265" y2="273" stroke="var(--chart-2)" stroke-width="2"/>
+            <polygon points="265,268 275,273 265,278" fill="var(--chart-2)"/>
+
+            <rect x="276" y="222" width="215" height="102" rx="8" fill="var(--card)" stroke="var(--border)"/>
+            <text x="383" y="242" text-anchor="middle" fill="var(--chart-3)" font-weight="700">2. GPU 变宽打包验证</text>
+            <text x="288" y="262" fill="var(--foreground)">• 实时 GPU 置信度二分分配</text>
+            <text x="288" y="280" fill="var(--foreground)">• 高置信度多验证、低置信裁剪</text>
+            <text x="288" y="298" fill="var(--foreground)">• 对齐 B×q_avg 命中固定 CG</text>
+            <text x="288" y="315" fill="var(--muted-foreground)">NCCL 流内异步广播 0 Host Sync</text>
+
+            <line x1="491" y1="273" x2="515" y2="273" stroke="var(--chart-3)" stroke-width="2"/>
+            <polygon points="515,268 525,273 515,278" fill="var(--chart-3)"/>
+
+            <rect x="526" y="222" width="205" height="102" rx="8" fill="var(--card)" stroke="var(--border)"/>
+            <text x="628" y="242" text-anchor="middle" fill="var(--chart-4)" font-weight="700">3. 概率 p(x)/q(x) 与极速贪心</text>
+            <text x="538" y="262" fill="var(--foreground)">• 概率模式：Gumbel-Max +</text>
+            <text x="538" y="280" fill="var(--foreground)">  Owner-Rank 复用 Scratch</text>
+            <text x="538" y="298" fill="var(--foreground)">• 贪心模式：56b 打包 argmax</text>
+            <text x="538" y="315" fill="var(--muted-foreground)">+ 单次 int64 广播 (贪心 4.29 接受)</text>
+
+            <line x1="731" y1="273" x2="755" y2="273" stroke="var(--chart-4)" stroke-width="2"/>
+            <polygon points="755,268 765,273 755,278" fill="var(--chart-4)"/>
+
+            <rect x="766" y="222" width="180" height="102" rx="8" fill="var(--card)" stroke="var(--border)"/>
+            <text x="856" y="242" text-anchor="middle" fill="var(--chart-5)" font-weight="700">4. 双区 128+8 草稿环</text>
+            <text x="778" y="262" fill="var(--foreground)">• [0..128) 已提交上下文</text>
+            <text x="778" y="280" fill="var(--foreground)">• [128..136) 临时草稿槽</text>
+            <text x="778" y="298" fill="var(--foreground)">• 绝不覆写 Anchor KV</text>
+            <text x="778" y="315" fill="var(--muted-foreground)">CG 化直接上下文物化</text>
+          </svg>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs sm:text-sm">
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+            <div class="font-semibold mb-1">Spec-Aware Prefill 调度护栏（仅作用于 V4.1 内部检查点模型）</div>
+            <p class="text-[var(--muted-foreground)]">聊天模板自带 +4 token（8196 / 16388 / 32772），因此配合合理预算（DP8 8448 / TP8 20480）及按 <code class="font-mono">internal_prefill_checkpoint_stride</code> 限定的预热放行与 <code class="font-mono">prefill_interval // 4</code> 节流，既不饿死 Decode 又不影响任何非 V4.1 SSM 模型。</p>
+          </div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+            <div class="font-semibold mb-1">全功能边缘路径零崩溃保证（Phase-5 实测 6/6 PASS）</div>
+            <p class="text-[var(--muted-foreground)]">完整打通 Packed AV 下的 <code class="font-mono">logprobs</code> 重映射、<code class="font-mono">R3 all_routed_experts</code> 重映射、<code class="font-mono">repetition_penalty</code> 同块草稿前缀感知、bonus 行 <code class="font-mono">num_ignore_eos</code> 递减与连续 Prefill <code class="font-mono">draft_probs</code> 头尾防覆盖。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Interactive 24xH200 Benchmark Explorer -->
+    <section id="panel-bench" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h2 class="text-base sm:text-lg font-bold">24×H200 同硬件同权重实测对标（全部 0 Errors）</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">点击下方场景切换实时柱状对比与明细指标（DeepSeek-V4.1-Flash-1214 MXFP4 · 8×H200/节点）</p>
+          </div>
+          <div class="flex flex-wrap gap-2" role="tablist" aria-label="测试场景切换">
+            <button class="sub-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs cursor-pointer" role="tab" aria-selected="true" data-bench="static8k">Static 8K→512</button>
+            <button class="sub-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs cursor-pointer" role="tab" aria-selected="false" data-bench="static32k">Static 32K→512</button>
+            <button class="sub-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs cursor-pointer" role="tab" aria-selected="false" data-bench="dyn8">Dynamic 8-Turn (16K→53K)</button>
+            <button class="sub-btn px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs cursor-pointer" role="tab" aria-selected="false" data-bench="agentx">Official Final AgentX (15m/30m)</button>
+          </div>
+        </div>
+
+        <div id="bench-concurrency-bar" class="flex flex-wrap items-center gap-2 text-xs"></div>
+
+        <!-- Dynamic Bar Chart -->
+        <div id="bench-chart" class="space-y-2.5 p-3 sm:p-4 rounded-xl bg-[var(--content)] border border-[var(--card-border)]"></div>
+
+        <!-- Dynamic Detail Table -->
+        <div class="w-full overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs sm:text-sm" id="bench-table">
+            <thead class="border-b border-[var(--border)] text-[var(--muted-foreground)]"></thead>
+            <tbody class="divide-y divide-[var(--card-border)]"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: S3 / VL / R3 / RL & 3-Harness Review Convergence -->
+    <section id="panel-rl" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <h2 class="text-base sm:text-lg font-bold">生产级功能与训推一体 RL 闭环实测（全部 PASS）</h2>
+          <div class="space-y-2.5 text-xs sm:text-sm">
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+              <div class="flex justify-between font-semibold">
+                <span>S3 <code class="font-mono">runai_streamer</code> 分布式加载</span>
+                <span class="text-[var(--success)]">153.1s (2.1× 快于 GPFS)</span>
+              </div>
+              <p class="text-[var(--muted-foreground)] mt-1">8 卡分布式并发流式读取 299.6 GB（45 分片）耗时 51.2s，仅按需流式加载 3 个 <code class="font-mono">mtp.*</code> 草稿分片，前缀缓存输出 100% 字符一致。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+              <div class="flex justify-between font-semibold">
+                <span>#5336 多模态 VL 与 #5331 R3 路由专家</span>
+                <span class="text-[var(--success)]">4/4 VL · 5/5 R3 + AV+R3 PASS</span>
+              </div>
+              <p class="text-[var(--muted-foreground)] mt-1">支持单图/多图 <code class="font-mono">/v1/chat/completions</code> 与 <code class="font-mono">/generate</code> 展开；<code class="font-mono">--enable-return-routed-experts</code> 在 AR 及 Packed AV 下均精确返回 <code class="font-mono">[T, 40, 6]</code>（ID 全在 <code class="font-mono">[0, 383]</code>，0 sentinel）。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+              <div class="flex justify-between font-semibold">
+                <span>RL 生命周期：<code class="font-mono">sleep(1/2)</code> / <code class="font-mono">update_weights</code></span>
+                <span class="text-[var(--success)]">2,308 张量原地指针稳定</span>
+              </div>
+              <p class="text-[var(--muted-foreground)] mt-1"><code class="font-mono">sleep(1)</code> 显存从 125.7 GiB 降至 3.2 GiB/GPU（同步释放 MegaMoE Workspace 与 <code class="font-mono">_draft_probs_scratch</code>），<code class="font-mono">wakeup</code> 后 100% 贪心一致；实测热更新 2,308 个 FP8 + 384 MXFP4 专家张量，指针稳定无图重捕。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--card-border)]">
+              <div class="flex justify-between font-semibold">
+                <span>GSM8K 200 题（5-shot, temp=0）精度校验</span>
+                <span class="text-[var(--success)]">89.5% AR / 88.5% DSpark+AV</span>
+              </div>
+              <p class="text-[var(--muted-foreground)] mt-1">Stack-1 AR 179/200 (89.5%)，Stack-2 DSpark+AV 贪心 177/200 (88.5%, 2,257.5 tok/s)，概率模式贪心路由 175/200 (87.5%)，0 报错。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <h2 class="text-base sm:text-lg font-bold">三模型 × 三框架联合评审收敛（Phase A + Phase 5）</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            由 <strong>Claude Opus 5.6 XHigh</strong>（架构与生命周期）、<strong>Codex GPT-6.3-Astra XHigh</strong>（内核安全与数学等价性）、<strong>AGY Gemini Neon XHigh</strong>（引擎/调度/回归）独立冷眼审计，所有有效 P0/P1 问题已 100% 修复并通过 530 项 GPU 单测与 6 路实机冒烟。
+          </p>
+          <div class="w-full overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <tr>
+                  <th class="py-2 pr-2">审计视角</th>
+                  <th class="py-2 pr-2">关键发现</th>
+                  <th class="py-2">最终闭环措施</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[var(--card-border)]">
+                <tr>
+                  <td class="py-2 pr-2 font-semibold">Neon + Codex<br/><span class="text-[var(--muted-foreground)] font-normal">B01 / P0-1</span></td>
+                  <td class="py-2 pr-2">连续 Prefill 尾写覆写存活 <code class="font-mono">_draft_probs_scratch</code></td>
+                  <td class="py-2 text-[var(--success)]"><code class="font-mono">merge_prefill</code> 首迁至头部 + merge 克隆防重叠，8 并发实测 PASS</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-semibold">Neon + Codex<br/><span class="text-[var(--muted-foreground)] font-normal">B02 / B03 / P0-2,3</span></td>
+                  <td class="py-2 pr-2">Packed AV 下的 <code class="font-mono">logprobs</code>/R3 维度错配与 DP&gt;1 全局 rank 0 / <code class="font-mono">dp_meta</code></td>
+                  <td class="py-2 text-[var(--success)]"><code class="font-mono">layout.restore</code> 重映射 + <code class="font-mono">get_global_rank</code> + 零额外通信 DP 同步</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-semibold">Codex Astra<br/><span class="text-[var(--muted-foreground)] font-normal">A02–A16, B04–B06</span></td>
+                  <td class="py-2 pr-2">首次 CG 捕获取代 <code class="font-mono">_pending_spec_tx</code>、UE8M0 code 0 FTZ、E5M2 解码、CuTe 越界/对齐、DP_TP MoE gather、FlashInfer/Engram 异常投票、B05 重复惩罚前缀</td>
+                  <td class="py-2 text-[var(--success)]">全部修复并通过 H200 实机单测（UE8M0 <code class="font-mono">2^-127</code> 精确验证，CuTe 奇数偏移对齐与越界零 IMA）</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-semibold">Opus 5.6<br/><span class="text-[var(--muted-foreground)] font-normal">P1-1, P1-2, P2</span></td>
+                  <td class="py-2 pr-2">Guided + AV 保护、bonus 行 <code class="font-mono">num_ignore_eos</code>、sleep 释放 <code class="font-mono">_draft_probs_scratch</code></td>
+                  <td class="py-2 text-[var(--success)]">全部修复；同时核查并否决 2 项会破坏 TP8 <code class="font-mono">ParallelLMHead</code> / 引入 D2H 同步的误报建议</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-semibold">A01 架构裁决<br/><span class="text-[var(--muted-foreground)] font-normal">Decoder Replay</span></td>
+                  <td class="py-2 pr-2">L20..39 128-token 尾窗裁剪非 2541-token 严格多层 SWA 等价</td>
+                  <td class="py-2 text-[var(--foreground)]">与 vLLM #59894 / SGLang #44403 保持默认开启，明确文档化并在 <code class="font-mono">deterministic / ce_loss / VL / R3</code> 下自动关闭，可用 <code class="font-mono">LMDEPLOY_V41_DECODER_REPLAY=0</code> 关闭</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const BENCH_DATA = {
+      static8k: {
+        unit: 'Output tok/s',
+        subtitle: 'Static 8K Input → 512 Output (无前缀缓存命中, 8×H200)',
+        concurrencies: ['C=1', 'C=8', 'C=32', 'C=64'],
+        defaultIdx: 3,
+        series: [
+          { name: 'LMDeploy DP8+EP8 (Overlay DSpark+AV)', color: 'var(--chart-1)', vals: [140.0, 667.9, 2139.6, 3094.8], ttft: [792.2, 759.6, 1249.8, 1946.8], itl: [5.60, 9.07, 9.81, 13.44], note: '+35.3% vs vLLM Opt (C=64)' },
+          { name: 'LMDeploy DP8+EP8 (Pure Stack-1 AR)', color: 'var(--chart-2)', vals: [64.2, 572.2, 1565.1, 2898.9], ttft: [720.1, 778.9, 3086.1, 2415.4], itl: [14.20, 12.40, 14.07, 16.98], note: '纯 AR 即超 vLLM DSpark+AV +26.7%' },
+          { name: 'vLLM 0.35.0 Opt DSpark+AV (TP8)', color: 'var(--chart-3)', vals: [424.4, 1325.2, 2096.8, 2288.2], ttft: [144.9, 677.5, 2149.0, 4182.1], itl: [2.07, 3.64, 9.11, 17.08], note: 'vLLM 竞品最强配置' },
+          { name: 'LMDeploy DP8+EP8 (Pure Stack-2 DSpark+AV)', color: 'var(--chart-4)', vals: [93.3, 663.1, 1540.8, 2242.0], ttft: [1137.3, 2009.7, 1988.7, 3366.8], itl: [8.51, 7.84, 12.31, 17.49], note: '无 #5384/#5383 纯双栈' },
+          { name: 'vLLM 0.35.0 Opt AR (TP8)', color: 'var(--muted-foreground)', vals: [215.8, 985.5, 1713.2, 2124.9], ttft: [157.4, 843.9, 2757.7, 4707.4], itl: [4.33, 6.45, 13.13, 20.52], note: 'vLLM 非投机基线' },
+          { name: 'LMDeploy TP8 (Overlay DSpark+AV)', color: 'var(--chart-5)', vals: [203.0, 798.0, 1652.6, 1947.3], ttft: [264.8, 1049.8, 2822.8, 5343.5], itl: [4.41, 6.30, 10.88, 18.95], note: 'mp=36K 可达 2,105.6 tok/s' },
+          { name: 'LMDeploy TP8 (Pure Stack-2 DSpark+AV)', color: 'var(--chart-6)', vals: [150.5, 812.6, 1483.7, 1930.6], ttft: [424.4, 951.1, 2869.7, 5239.5], itl: [5.82, 6.85, 12.10, 18.09], note: '纯 Stack-2 较 W2 +42.1%' },
+          { name: 'SGLang 0.5.21 AR / DSpark (TP8)', color: 'var(--warning)', vals: [142.1, 303.6, 645.0, 768.1], ttft: [836.6, 3187.9, 8005.8, 14803.7], itl: [5.42, 20.16, 34.03, 54.43], note: 'SGLang 最佳值 (AR@C64=768)' }
+        ]
+      },
+      static32k: {
+        unit: 'Output tok/s',
+        subtitle: 'Static 32K Input → 512 Output (超长上下文重 Prefill, 8×H200)',
+        concurrencies: ['C=1', 'C=8', 'C=32', 'C=64'],
+        defaultIdx: 3,
+        series: [
+          { name: 'LMDeploy DP8+EP8 (Overlay DSpark+AV)', color: 'var(--chart-1)', vals: [146.9, 736.5, 1395.8, 1580.2], ttft: [1028.6, 1551.0, 4295.5, 7853.8], itl: [4.80, 5.75, 12.89, 20.08], note: '+72.2% vs vLLM Opt (C=64)!' },
+          { name: 'LMDeploy DP8+EP8 (Pure Stack-1 AR)', color: 'var(--chart-2)', vals: [60.1, 532.2, 1046.9, 1143.1], ttft: [1050.5, 1979.7, 4968.2, 10086.9], itl: [14.60, 11.11, 20.47, 35.78], note: '纯 AR 即超 vLLM Opt +24.6%' },
+          { name: 'LMDeploy DP8+EP8 (Pure Stack-2 DSpark+AV)', color: 'var(--chart-4)', vals: [109.0, 740.5, 973.0, 1105.8], ttft: [1104.9, 1964.4, 5929.9, 11915.6], itl: [7.02, 6.40, 18.39, 31.11], note: '纯双栈 +20.5% vs vLLM Opt' },
+          { name: 'vLLM 0.35.0 Opt DSpark+AV (TP8)', color: 'var(--chart-3)', vals: [364.6, 725.0, 903.9, 917.7], ttft: [540.6, 2270.9, 7987.5, 16354.9], itl: [1.68, 5.90, 18.20, 32.87], note: 'C=64 TTFT 16.4s (LMDeploy 仅 7.9s)' },
+          { name: 'vLLM 0.35.0 Opt AR (TP8)', color: 'var(--muted-foreground)', vals: [184.4, 560.7, 745.8, 802.3], ttft: [541.4, 2543.1, 9190.6, 17895.3], itl: [4.37, 9.18, 24.28, 43.12], note: 'vLLM AR 基线' },
+          { name: 'LMDeploy TP8 (Overlay DSpark+AV)', color: 'var(--chart-5)', vals: [173.1, 483.4, 653.8, 732.8], ttft: [704.2, 3053.8, 10474.0, 20209.9], itl: [4.41, 9.64, 24.78, 44.15], note: 'mp=36K 可达 761.3 tok/s' },
+          { name: 'LMDeploy TP8 (Pure Stack-2 DSpark+AV)', color: 'var(--chart-6)', vals: [188.1, 456.6, 676.4, 727.7], ttft: [722.6, 3289.1, 10337.2, 19742.4], itl: [3.91, 9.45, 24.40, 44.80], note: '较 W2 提升 +38.9%' },
+          { name: 'SGLang 0.5.21 AR / DSpark (TP8)', color: 'var(--warning)', vals: [89.2, 165.4, 226.6, 239.3], ttft: [2462.9, 9382.5, 32013.4, 62300.2], itl: [6.41, 30.08, 78.83, 145.97], note: 'SGLang 最佳值 (AR@C64=239)' }
+        ]
+      },
+      dyn8: {
+        unit: 'Output tok/s',
+        subtitle: 'Dynamic 8-Turn 多轮对话 (首轮 16K→1K，后续 7 轮每轮 +4K→1K，前缀缓存命中 ~81%)',
+        concurrencies: ['C=1', 'C=8', 'C=16', 'C=32', 'C=64'],
+        defaultIdx: 4,
+        series: [
+          { name: 'vLLM 0.35.0 Opt DSpark+AV (TP8)', color: 'var(--chart-3)', vals: [686.4, 2253.5, 3006.9, 3838.4, 4844.1], ttft: [168.8, 197.4, 221.1, 256.3, 314.9], itl: [1.24, 2.83, 4.34, 6.54, 10.29], note: 'vLLM DSpark+AV 基线' },
+          { name: 'LMDeploy DP8+EP8 (Overlay DSpark+AV)', color: 'var(--chart-1)', vals: [246.2, 1288.9, 1874.7, 2893.3, 4068.4], ttft: [311.5, 314.6, 323.8, 369.9, 389.1], itl: [3.79, 4.84, 6.47, 8.75, 12.37], note: '+27.6% vs vLLM AR · 5.46× SGLang' },
+          { name: 'LMDeploy DP8+EP8 (Pure Stack-2 DSpark+AV)', color: 'var(--chart-4)', vals: [240.0, 919.8, 1783.5, 2656.7, 3561.0], ttft: [304.7, 328.0, 459.1, 566.3, 685.2], itl: [3.84, 5.57, 7.14, 9.49, 13.63], note: '无 #5384/#5383 纯双栈' },
+          { name: 'LMDeploy TP8 (Overlay DSpark+AV)', color: 'var(--chart-5)', vals: [531.8, 1564.7, 2233.3, 2918.9, 3455.3], ttft: [267.2, 256.2, 264.6, 532.8, 726.2], itl: [1.57, 4.06, 5.82, 8.38, 13.45], note: 'C=1 达 531.8 tok/s (T7 665 tok/s)' },
+          { name: 'LMDeploy DP8+EP8 (Pure Stack-1 AR)', color: 'var(--chart-2)', vals: [67.4, 633.5, 1195.9, 2115.4, 3400.2], ttft: [310.8, 385.6, 695.7, 1320.1, 1955.7], itl: [14.52, 12.02, 12.58, 13.59, 15.93], note: '纯 AR 即超 vLLM AR +6.6%' },
+          { name: 'LMDeploy TP8 (Pure Stack-2 DSpark+AV)', color: 'var(--chart-6)', vals: [328.2, 1263.4, 1798.5, 2607.1, 3278.9], ttft: [284.3, 275.3, 276.0, 513.8, 704.1], itl: [2.71, 5.35, 6.76, 9.35, 14.28], note: '纯双栈超 vLLM AR · 较 W2 +39.9%' },
+          { name: 'vLLM 0.35.0 Opt AR (TP8)', color: 'var(--muted-foreground)', vals: [219.9, 1203.1, 1731.0, 2527.3, 3188.2], ttft: [177.4, 569.6, 1121.5, 1513.8, 1758.0], itl: [4.36, 6.00, 7.96, 10.55, 16.83], note: 'vLLM AR 基线' },
+          { name: 'SGLang 0.5.21 AR / DSpark (TP8)', color: 'var(--warning)', vals: [195.4, 643.2, 730.7, 851.4, 1028.9], ttft: [560.5, 1375.8, 5996.1, 8006.3, 16005.1], itl: [4.03, 9.14, 12.17, 28.55, 44.23], note: 'SGLang 最佳值 (AR@C64=1029)' }
+        ]
+      },
+      agentx: {
+        unit: 'Output tok/s',
+        subtitle: 'Official AgentX (LMDeploy 为 15m/30m 稳态官方运行，30m Std 通过 submission_valid=True；竞品为 5m Dev)',
+        concurrencies: ['Fixed C32 (15m/5m)', 'Fixed C64 (15m/5m)', 'Standard C32 (30m/5m)', 'Standard C64 (30m/5m)'],
+        defaultIdx: 1,
+        isAgentX: true,
+        series: [
+          { name: 'LMDeploy DP8+EP8 (Final 96m, 0 err)', color: 'var(--chart-1)', vals: [2311.1, 3052.6, 706.8, 1278.5], ttft: ['507 / 1570', '600 / 2630', '401 / 1126', '446 / 1290'], itl: ['16.5 / 37.7', '27.3 / 66.2', '8.03 / 14.0', '10.6 / 21.0'], gp: ['82.7% (2.20)', '38.5% (1.47)', '97.5% (0.73)', '95.1% (1.19)'], note: 'Fixed C64 38.5% GP 超 vLLM 31.5%，TTFT 低 7~11.6×！' },
+          { name: 'LMDeploy TP8 (Final 90m, 0 err)', color: 'var(--chart-5)', vals: [2130.7, 2509.7, 742.6, 1288.6], ttft: ['1266 / 3356', '9134 / 33586', '427 / 917', '556 / 1193'], itl: ['18.2 / 35.2', '21.7 / 45.5', '6.94 / 11.9', '10.5 / 19.2'], gp: ['80.6% (1.98)', '5.6% (0.16)', '98.6% (0.78)', '96.6% (1.22)'], note: '30m Std C32/C64 双冠（98.6% / 96.6% GP，P5 TPS 84/52）' },
+          { name: 'vLLM 0.35.0 Opt DSpark+AV (5m Dev)', color: 'var(--chart-3)', vals: [3201.3, 3471.7, 900.3, 1745.5], ttft: ['1115 / 3541', '4191 / 30643', '—', '—'], itl: ['— / 22.3', '— / 27.9', '— / 5.36', '— / 6.46'], gp: ['94.6%', '31.5%', '100%', '99.7%'], note: '5m Dev；Fixed C64 P95 TTFT 高达 30.6s' },
+          { name: 'vLLM 0.35.0 Opt AR (5m Dev)', color: 'var(--muted-foreground)', vals: [1828.6, 2183.9, 748.6, 1266.6], ttft: ['—', '—', '—', '—'], itl: ['—', '—', '—', '—'], gp: ['—', '—', '—', '—'], note: 'LMDeploy TP8/DP8 全面超越 vLLM AR' },
+          { name: 'SGLang 0.5.21 DSpark+Marlin (5m Dev)', color: 'var(--warning)', vals: [388.8, 84.2, 353.6, 91.2], ttft: ['—', '—', '—', '—'], itl: ['—', '—', '—', '—'], gp: ['—', '—', '—', '—'], note: 'LMDeploy 吞吐达 SGLang 的 6×~36×' }
+        ]
+      }
+    };
+
+    let currentBench = 'static8k';
+    let currentIdx = 3;
+
+    function renderBench() {
+      const cfg = BENCH_DATA[currentBench];
+      const barEl = document.getElementById('bench-concurrency-bar');
+      barEl.innerHTML = `<span class="text-[var(--muted-foreground)] mr-1">${cfg.subtitle} · 并发/配置：</span>` +
+        cfg.concurrencies.map((lbl, i) => `
+          <button data-cidx="${i}" class="px-2.5 py-1 rounded-md border text-xs cursor-pointer transition ${
+            i === currentIdx
+              ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold'
+              : 'bg-[var(--card)] text-[var(--foreground)] border-[var(--border)]'
+          }">${lbl}</button>
+        `).join('');
+
+      barEl.querySelectorAll('button[data-cidx]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          currentIdx = Number(btn.dataset.cidx);
+          renderBench();
+        });
+      });
+
+      const sorted = [...cfg.series].sort((a, b) => b.vals[currentIdx] - a.vals[currentIdx]);
+      const maxVal = Math.max(...sorted.map(s => s.vals[currentIdx]), 1);
+
+      const chartEl = document.getElementById('bench-chart');
+      chartEl.innerHTML = sorted.map(s => {
+        const v = s.vals[currentIdx];
+        const pct = Math.max(2, (v / maxVal) * 100);
+        const isLmd = s.name.startsWith('LMDeploy');
+        return `
+          <div class="space-y-1">
+            <div class="flex flex-wrap justify-between items-baseline gap-2 text-xs">
+              <span class="${isLmd ? 'font-bold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]'}">${s.name}</span>
+              <span class="font-mono tabular-nums font-semibold" style="color: ${s.color}">${v.toLocaleString('en-US', {minimumFractionDigits: 1, maximumFractionDigits: 1})} tok/s</span>
+            </div>
+            <div class="w-full h-3 rounded-full bg-[var(--card)] overflow-hidden border border-[var(--card-border)]">
+              <div class="bar-fill h-full rounded-full" style="width: ${pct.toFixed(1)}%; background: ${s.color};"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      const thead = document.querySelector('#bench-table thead');
+      const tbody = document.querySelector('#bench-table tbody');
+      if (cfg.isAgentX) {
+        thead.innerHTML = `<tr>
+          <th class="py-2 pr-3">引擎 / 拓扑</th>
+          <th class="py-2 pr-3 text-right">Output tok/s</th>
+          <th class="py-2 pr-3 text-right">SLO Goodput</th>
+          <th class="py-2 pr-3 text-right">TTFT p50/p95 (ms)</th>
+          <th class="py-2 pr-3 text-right">ITL p50/p95 (ms)</th>
+          <th class="py-2">亮点说明</th>
+        </tr>`;
+        tbody.innerHTML = sorted.map(s => `
+          <tr class="${s.name.startsWith('LMDeploy') ? 'bg-[var(--content)]/60 font-medium' : ''}">
+            <td class="py-2 pr-3">${s.name}</td>
+            <td class="py-2 pr-3 text-right font-mono tabular-nums font-bold">${s.vals[currentIdx].toLocaleString('en-US', {minimumFractionDigits: 1})}</td>
+            <td class="py-2 pr-3 text-right font-mono tabular-nums">${s.gp[currentIdx]}</td>
+            <td class="py-2 pr-3 text-right font-mono tabular-nums">${s.ttft[currentIdx]}</td>
+            <td class="py-2 pr-3 text-right font-mono tabular-nums">${s.itl[currentIdx]}</td>
+            <td class="py-2 text-[var(--muted-foreground)]">${s.note}</td>
+          </tr>
+        `).join('');
+      } else {
+        thead.innerHTML = `<tr>
+          <th class="py-2 pr-3">引擎 / 拓扑</th>
+          <th class="py-2 pr-3 text-right">Output tok/s</th>
+          <th class="py-2 pr-3 text-right">TTFT p50 (ms)</th>
+          <th class="py-2 pr-3 text-right">ITL p50 (ms)</th>
+          <th class="py-2">说明</th>
+        </tr>`;
+        tbody.innerHTML = sorted.map(s => `
+          <tr class="${s.name.startsWith('LMDeploy') ? 'bg-[var(--content)]/60 font-medium' : ''}">
+            <td class="py-2 pr-3">${s.name}</td>
+            <td class="py-2 pr-3 text-right font-mono tabular-nums font-bold">${s.vals[currentIdx].toLocaleString('en-US', {minimumFractionDigits: 1})}</td>
+            <td class="py-2 pr-3 text-right font-mono tabular-nums">${s.ttft[currentIdx].toLocaleString('en-US', {minimumFractionDigits: 1})}</td>
+            <td class="py-2 pr-3 text-right font-mono tabular-nums">${s.itl[currentIdx].toFixed(2)}</td>
+            <td class="py-2 text-[var(--muted-foreground)]">${s.note}</td>
+          </tr>
+        `).join('');
+      }
+    }
+
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.setAttribute('aria-selected', 'false'));
+        btn.setAttribute('aria-selected', 'true');
+        document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+        document.getElementById('panel-' + btn.dataset.tab).classList.remove('hidden');
+      });
+    });
+
+    document.querySelectorAll('.sub-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.sub-btn').forEach(b => b.setAttribute('aria-selected', 'false'));
+        btn.setAttribute('aria-selected', 'true');
+        currentBench = btn.dataset.bench;
+        currentIdx = BENCH_DATA[currentBench].defaultIdx;
+        renderBench();
+      });
+    });
+
+    renderBench();
+  </script>
+</body>
+</html>

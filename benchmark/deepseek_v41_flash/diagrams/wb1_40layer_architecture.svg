@@ -1,0 +1,205 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620">
+  <defs>
+    <linearGradient id="bgHeader" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1E3A8A" />
+      <stop offset="100%" stop-color="#3370FF" />
+    </linearGradient>
+    <linearGradient id="railGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#EEF2FF" />
+      <stop offset="50%" stop-color="#E0E7FF" />
+      <stop offset="100%" stop-color="#EEF2FF" />
+    </linearGradient>
+    <linearGradient id="stage0Grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F5F3FF" />
+      <stop offset="100%" stop-color="#EDE9FE" />
+    </linearGradient>
+    <linearGradient id="stage1Grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#EFF6FF" />
+      <stop offset="100%" stop-color="#DBEAFE" />
+    </linearGradient>
+    <linearGradient id="stage2Grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ECFDF5" />
+      <stop offset="100%" stop-color="#D1FAE5" />
+    </linearGradient>
+    <filter id="cardShadow">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.08" />
+    </filter>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect x="0" y="0" width="1120" height="620" rx="16" fill="#F8FAFC" />
+
+  <!-- Top Banner -->
+  <rect x="20" y="16" width="1080" height="44" rx="10" fill="url(#bgHeader)" />
+  <text x="40" y="43" fill="#FFFFFF" font-size="16" font-weight="700">DeepSeek-V4.1-Flash 40 层跨层 KV 共享与单层 Shifted 4-Stream mHC 全景架构图</text>
+  <text x="1080" y="43" text-anchor="end" fill="#DBEAFE" font-size="12" font-weight="500">仅 4 层存压缩 KV (省 90% 显存) · 2 层注 188.8 GiB Engram</text>
+
+  <!-- ==================== TIER 1: 40-LAYER CROSS-LAYER SHARING ==================== -->
+  <!-- Stage 0: L0-L1 -->
+  <g filter="url(#cardShadow)">
+    <rect x="20" y="74" width="176" height="190" rx="12" fill="url(#stage0Grad)" stroke="#C4B5FD" stroke-width="1.5" />
+  </g>
+  <rect x="32" y="84" width="152" height="24" rx="6" fill="#7C3AED" />
+  <text x="108" y="100" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700">Stage 0 · r=0 (L0–L1)</text>
+  <text x="108" y="124" text-anchor="middle" fill="#5B21B6" font-size="11.5" font-weight="600">纯 SWA=128 局部滑窗</text>
+
+  <rect x="36" y="136" width="144" height="36" rx="7" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.5" />
+  <text x="108" y="159" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="700">L0 (纯滑窗)</text>
+
+  <rect x="36" y="184" width="144" height="66" rx="7" fill="#FFFFFF" stroke="#F59E0B" stroke-width="2" />
+  <text x="108" y="205" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="700">L1 (滑窗 + Engram 1)</text>
+  <rect x="46" y="214" width="124" height="26" rx="5" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1" />
+  <text x="108" y="231" text-anchor="middle" fill="#B45309" font-size="11" font-weight="700">94.4 GiB 素数哈希表</text>
+
+  <!-- Stage 1: L2-L13 -->
+  <g filter="url(#cardShadow)">
+    <rect x="212" y="74" width="328" height="190" rx="12" fill="url(#stage1Grad)" stroke="#93C5FD" stroke-width="1.5" />
+  </g>
+  <rect x="224" y="84" width="304" height="24" rx="6" fill="#2563EB" />
+  <text x="376" y="100" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700">Stage 1 · r=2 2:1 奇偶压缩 (L2–L13)</text>
+  <text x="376" y="124" text-anchor="middle" fill="#1E40AF" font-size="11.5" font-weight="600">2 Token 压 1 KV · 仅 L2 与 L8 落盘，其余 10 层直读复用</text>
+
+  <!-- L2 -> L3..L7 -->
+  <rect x="226" y="136" width="136" height="48" rx="8" fill="#1D4ED8" />
+  <text x="294" y="157" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700">★ L2 KV/Idx Owner</text>
+  <text x="294" y="174" text-anchor="middle" fill="#DBEAFE" font-size="10.5">写入压缩 KV + 索引</text>
+
+  <polyline points="362,160 390,160" fill="none" stroke="#2563EB" stroke-width="2" stroke-dasharray="4 3" />
+  <polygon points="396,160 388,155 388,165" fill="#2563EB" />
+
+  <rect x="398" y="136" width="128" height="48" rx="8" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5" />
+  <text x="462" y="157" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="700">L3 ~ L7 (5 层)</text>
+  <text x="462" y="174" text-anchor="middle" fill="#2563EB" font-size="10.5">共享 L2 KV &amp; Top-K</text>
+
+  <!-- L8 -> L9..L13 -->
+  <rect x="226" y="200" width="136" height="48" rx="8" fill="#1D4ED8" />
+  <text x="294" y="221" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700">★ L8 KV/Idx Owner</text>
+  <text x="294" y="238" text-anchor="middle" fill="#DBEAFE" font-size="10.5">写入压缩 KV + 索引</text>
+
+  <polyline points="362,224 390,224" fill="none" stroke="#2563EB" stroke-width="2" stroke-dasharray="4 3" />
+  <polygon points="396,224 388,219 388,229" fill="#2563EB" />
+
+  <rect x="398" y="200" width="128" height="48" rx="8" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5" />
+  <text x="462" y="221" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="700">L9 ~ L13 (5 层)</text>
+  <text x="462" y="238" text-anchor="middle" fill="#2563EB" font-size="10.5">共享 L8 KV &amp; Top-K</text>
+
+  <!-- Stage 2: L14-L39 -->
+  <g filter="url(#cardShadow)">
+    <rect x="556" y="74" width="544" height="190" rx="12" fill="url(#stage2Grad)" stroke="#6EE7B7" stroke-width="1.5" />
+  </g>
+  <rect x="568" y="84" width="520" height="24" rx="6" fill="#059669" />
+  <text x="828" y="100" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700">Stage 2 · r=1 全精度两级稀疏注意力 (L14–L39，支持 1M 上下文)</text>
+  <text x="828" y="124" text-anchor="middle" fill="#065F46" font-size="11.5" font-weight="600">仅 L14 与 L20 存 KV；L20 产出 16K 候选块，供 L24/28/32/36 二级 WGMMA 精筛</text>
+
+  <!-- L14 -> L15..L19 -->
+  <rect x="572" y="136" width="188" height="48" rx="8" fill="#047857" stroke="#F59E0B" stroke-width="2" />
+  <text x="666" y="156" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700">★ L14 KV Owner + Engram 2</text>
+  <text x="666" y="173" text-anchor="middle" fill="#FEF3C7" font-size="10.5">+94.4 GiB 哈希表 · 写 KV/Idx</text>
+
+  <polyline points="760,160 792,160" fill="none" stroke="#059669" stroke-width="2" stroke-dasharray="4 3" />
+  <polygon points="798,160 790,155 790,165" fill="#059669" />
+
+  <rect x="800" y="136" width="286" height="48" rx="8" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+  <text x="943" y="157" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="700">L15 ~ L19 (5 层复用 L14 KV &amp; Idx)</text>
+  <text x="943" y="174" text-anchor="middle" fill="#059669" font-size="10.5">零额外 KV 显存 · 全精度 r=1 稀疏检索</text>
+
+  <!-- L20 -> L21..39 + L24/28/32/36 -->
+  <rect x="572" y="200" width="212" height="50" rx="8" fill="#047857" />
+  <text x="678" y="220" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700">★ L20 KV Owner + 一级候选源</text>
+  <text x="678" y="238" text-anchor="middle" fill="#D1FAE5" font-size="10.5">2048 块 / 16K 候选 · 供 L21–39 共用</text>
+
+  <polyline points="784,225 818,225" fill="none" stroke="#047857" stroke-width="2.5" />
+  <polygon points="825,225 816,219 816,231" fill="#047857" />
+
+  <rect x="827" y="200" width="259" height="50" rx="8" fill="#FFFFFF" stroke="#059669" stroke-width="1.8" />
+  <text x="956" y="220" text-anchor="middle" fill="#065F46" font-size="12" font-weight="700">◆ L24 / L28 / L32 / L36 二级精筛</text>
+  <text x="956" y="238" text-anchor="middle" fill="#475569" font-size="10.5">WGMMA 选 Top-64/512 (≤16K 自动旁路)</text>
+
+  <!-- Connectors between Stages -->
+  <polyline points="196,170 207,170" fill="none" stroke="#64748B" stroke-width="2.5" />
+  <polygon points="212,170 205,165 205,175" fill="#64748B" />
+  <polyline points="540,170 551,170" fill="none" stroke="#64748B" stroke-width="2.5" />
+  <polygon points="556,170 549,165 549,175" fill="#64748B" />
+
+  <!-- ==================== TIER 2: SINGLE-LAYER EXECUTION PIPELINE ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="20" y="280" width="1080" height="198" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" />
+  </g>
+  <text x="38" y="304" fill="#0F172A" font-size="13.5" font-weight="700">单层内部执行流水线（Token 穿过 4-Stream Shifted mHC 残差高速公路）</text>
+
+  <!-- Residual Highway Bar -->
+  <rect x="38" y="316" width="1044" height="32" rx="8" fill="url(#railGrad)" stroke="#A5B4FC" stroke-width="1.5" />
+  <text x="560" y="337" text-anchor="middle" fill="#312E81" font-size="12.5" font-weight="700">
+    4-Stream Shifted mHC 残差高速公路 [T, 4, 5120] — 错位提前 1 个子层算好 pre_mix，零冗余读写
+  </text>
+
+  <!-- 5 Pipeline Cards -->
+  <!-- Card 1: VL -->
+  <rect x="38" y="366" width="176" height="94" rx="10" fill="#FDF2F8" stroke="#EC4899" stroke-width="1.8" />
+  <text x="126" y="389" text-anchor="middle" fill="#9D174D" font-size="12.5" font-weight="700">1. ViT + 3×3 Aligner</text>
+  <text x="126" y="411" text-anchor="middle" fill="#475569" font-size="11">统一占位 ID = 129264</text>
+  <text x="126" y="429" text-anchor="middle" fill="#475569" font-size="11">长度 H(W+1)+2 精确对齐</text>
+  <text x="126" y="448" text-anchor="middle" fill="#BE185D" font-size="11" font-weight="600">支持 #5336 预展开 RL</text>
+
+  <polyline points="214,413 232,413" fill="none" stroke="#64748B" stroke-width="2" />
+  <polygon points="238,413 230,408 230,418" fill="#64748B" />
+
+  <!-- Card 2: Engram -->
+  <rect x="240" y="366" width="186" height="94" rx="10" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.8" />
+  <text x="333" y="389" text-anchor="middle" fill="#B45309" font-size="12.5" font-weight="700">2. Engram (L1 &amp; L14)</text>
+  <text x="333" y="411" text-anchor="middle" fill="#475569" font-size="11">2/3/4-gram 查 24 槽位</text>
+  <text x="333" y="429" text-anchor="middle" fill="#475569" font-size="11">图像 Token 置 DEAD=-1</text>
+  <text x="333" y="448" text-anchor="middle" fill="#D97706" font-size="11" font-weight="600">侧流异步 UVA 零拷贝</text>
+
+  <polyline points="426,413 444,413" fill="none" stroke="#64748B" stroke-width="2" />
+  <polygon points="450,413 442,408 442,418" fill="#64748B" />
+
+  <!-- Card 3: mHC -->
+  <rect x="452" y="366" width="186" height="94" rx="10" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.8" />
+  <text x="545" y="389" text-anchor="middle" fill="#5B21B6" font-size="12.5" font-weight="700">3. Shifted mHC-5120</text>
+  <text x="545" y="411" text-anchor="middle" fill="#475569" font-size="11">20 步 Sinkhorn 双随机</text>
+  <text x="545" y="429" text-anchor="middle" fill="#475569" font-size="11">Decode: TileLang 2-Kernel</text>
+  <text x="545" y="448" text-anchor="middle" fill="#6D28D9" font-size="11" font-weight="600">Prefill: Split-K BF16x2</text>
+
+  <polyline points="638,413 656,413" fill="none" stroke="#64748B" stroke-width="2" />
+  <polygon points="662,413 654,408 654,418" fill="#64748B" />
+
+  <!-- Card 4: Sparse Attn -->
+  <rect x="664" y="366" width="198" height="94" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8" />
+  <text x="763" y="389" text-anchor="middle" fill="#1E40AF" font-size="12.5" font-weight="700">4. 共享 KV + 稀疏 MLA</text>
+  <text x="763" y="411" text-anchor="middle" fill="#475569" font-size="11">SWA=128 + TopK(64/512)</text>
+  <text x="763" y="429" text-anchor="middle" fill="#475569" font-size="11">Hopper FP8 WGMMA Logits</text>
+  <text x="763" y="448" text-anchor="middle" fill="#1D4ED8" font-size="11" font-weight="600">64K–1M int64 Grid 翻转</text>
+
+  <polyline points="862,413 880,413" fill="none" stroke="#64748B" stroke-width="2" />
+  <polygon points="886,413 878,408 878,418" fill="#64748B" />
+
+  <!-- Card 5: MXFP4 MoE -->
+  <rect x="888" y="366" width="194" height="94" rx="10" fill="#ECFDF5" stroke="#059669" stroke-width="1.8" />
+  <text x="985" y="389" text-anchor="middle" fill="#065F46" font-size="12.5" font-weight="700">5. 384 MXFP4 MoE</text>
+  <text x="985" y="411" text-anchor="middle" fill="#475569" font-size="11">Top-6 + bias_vl + Shared</text>
+  <text x="985" y="429" text-anchor="middle" fill="#475569" font-size="11">Humming W4A8 + 融合 AR</text>
+  <text x="985" y="448" text-anchor="middle" fill="#047857" font-size="11" font-weight="600">#5331 R3 uint16 捕获</text>
+
+  <!-- ==================== TIER 3: CACHE FOUNDATION ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="20" y="494" width="1080" height="110" rx="12" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="6 4" />
+  </g>
+  <text x="38" y="518" fill="#0F172A" font-size="13" font-weight="700">显存缓存底座（block_size=64 偶数块锁定，天然对齐 r=2 边界 · Prefix Cache 16.5× 提速且逐位一致）</text>
+
+  <rect x="38" y="530" width="262" height="60" rx="8" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5" />
+  <text x="169" y="553" text-anchor="middle" fill="#1E40AF" font-size="12" font-weight="700">Owner-Only Paged KV (仅 4 层)</text>
+  <text x="169" y="574" text-anchor="middle" fill="#475569" font-size="11">1,790 B/tok · 4×H200 容 28.05M tok</text>
+
+  <rect x="314" y="530" width="246" height="60" rx="8" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.5" />
+  <text x="437" y="553" text-anchor="middle" fill="#5B21B6" font-size="12" font-weight="700">State 1: v41_window_kv_fp8</text>
+  <text x="437" y="574" text-anchor="middle" fill="#475569" font-size="11">[40, 128, 584] 局部滑窗状态</text>
+
+  <rect x="574" y="530" width="250" height="60" rx="8" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5" />
+  <text x="699" y="553" text-anchor="middle" fill="#065F46" font-size="12" font-weight="700">State 2: v41_compress_state_r2</text>
+  <text x="699" y="574" text-anchor="middle" fill="#475569" font-size="11">[3, 2, 2, 512] FP32 跨块奇偶接续</text>
+
+  <rect x="838" y="530" width="244" height="60" rx="8" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+  <text x="960" y="553" text-anchor="middle" fill="#B45309" font-size="12" font-weight="700">State 3: v41_engram_history</text>
+  <text x="960" y="574" text-anchor="middle" fill="#475569" font-size="11">[1, 3] INT32 · 三状态合计 2.875 MiB</text>
+</svg>

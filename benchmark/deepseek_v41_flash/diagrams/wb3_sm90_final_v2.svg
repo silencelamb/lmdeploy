@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560">
+  <rect width="1120" height="560" rx="16" fill="#f8fafc"/>
+  <text x="560" y="38" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700" fill="#0f172a">LMDeploy × DeepSeek-V4.1-Flash-1214 SM90 极致优化与 24×H200 全景对标</text>
+  <text x="560" y="62" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="13" fill="#475569">Stack-1 (61efef8b · 6 Commits) + Stack-2 (9fcc1fa3 · 4 Commits) · 全部 0 Errors · 30m Standard AgentX submission_valid=True</text>
+
+  <!-- Left Panel: Architecture Pipeline -->
+  <rect x="24" y="84" width="520" height="452" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="44" y="114" font-family="PingFang SC, sans-serif" font-size="16" font-weight="700" fill="#1e3a8a">五大决定性架构与 SM90 内核优化</text>
+
+  <rect x="44" y="130" width="480" height="68" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+  <text x="58" y="154" font-family="PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#1d4ed8">1. 双拓扑 MXFP4 MoE：Humming Packed-K + DP8 MegaMoE</text>
+  <text x="58" y="178" font-family="PingFang SC, sans-serif" font-size="12" fill="#334155">TP8 W2 pad_k=128 wgmma + shared_out 融合；DP8+EP8 对称内存 NVLink 直连</text>
+
+  <rect x="44" y="210" width="480" height="68" rx="8" fill="#f0fdf4" stroke="#86efac"/>
+  <text x="58" y="234" font-family="PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#15803d">2. 单次 Prefill 内部状态导出 (stride=64, 100% 位级等价)</text>
+  <text x="58" y="258" font-family="PingFang SC, sans-serif" font-size="12" fill="#334155">双目标 SWA/R2/Engram/DSpark 导出消除 98.4% 二次前向；尾窗 ≤192 进无驱逐 CG</text>
+
+  <rect x="44" y="290" width="480" height="68" rx="8" fill="#faf5ff" stroke="#d8b4fe"/>
+  <text x="58" y="314" font-family="PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#7e22ce">3. Bundled DSpark (128+8 环) + Zero-Sync 自适应验证 (AV)</text>
+  <text x="58" y="338" font-family="PingFang SC, sans-serif" font-size="12" fill="#334155">Gloo CPU 预算消除 2×CUDA 同步；概率 p(x)/q(x) 提接受率 1.95→3.28；DP 零额外通信</text>
+
+  <rect x="44" y="370" width="480" height="68" rx="8" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="58" y="394" font-family="PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#c2410c">4. Block-32 FP8 CuTe GEMV + 无填充 Sparse MLA + FlashInfer AR</text>
+  <text x="58" y="418" font-family="PingFang SC, sans-serif" font-size="12" fill="#334155">UE8M0 非 FTZ 精确解码；连续 fp8_mqa_logits；4MiB 2-shot AR 提速 2.07×</text>
+
+  <rect x="44" y="450" width="480" height="68" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="58" y="474" font-family="PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#0f172a">5. 训推一体与三方终审闭环（Opus 5.6 + Codex 6.3 + Neon）</text>
+  <text x="58" y="498" font-family="PingFang SC, sans-serif" font-size="12" fill="#334155">S3 153.1s (2.1× GPFS) · VL/R3/RL 2,308 张量热更新 · 530 GPU 单测 0 失败</text>
+
+  <!-- Right Panel: 24xH200 Head-to-Head Bars -->
+  <rect x="564" y="84" width="532" height="452" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="584" y="114" font-family="PingFang SC, sans-serif" font-size="16" font-weight="700" fill="#0f172a">8×H200 核心场景 Output Throughput 对标 (tok/s)</text>
+
+  <!-- Static 8K C=64 -->
+  <text x="584" y="144" font-family="PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#334155">Static 8K → 512 (C=64)</text>
+  <rect x="584" y="152" width="420" height="20" rx="5" fill="#1d4ed8"/>
+  <text x="594" y="166" font-family="PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">LMDeploy DP8+EP8: 3,094.8 (+35.3% vs vLLM Opt)</text>
+  <rect x="584" y="176" width="310" height="18" rx="5" fill="#7c3aed"/>
+  <text x="594" y="189" font-family="PingFang SC, sans-serif" font-size="11" fill="#ffffff">vLLM 0.35.0 Opt DSpark+AV: 2,288.2</text>
+  <rect x="584" y="198" width="104" height="16" rx="5" fill="#d97706"/>
+  <text x="694" y="210" font-family="PingFang SC, sans-serif" font-size="11" fill="#92400e">SGLang 0.5.21 Best: 768.1</text>
+
+  <!-- Static 32K C=64 -->
+  <text x="584" y="242" font-family="PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#334155">Static 32K → 512 (C=64)</text>
+  <rect x="584" y="250" width="420" height="20" rx="5" fill="#0284c7"/>
+  <text x="594" y="264" font-family="PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">LMDeploy DP8+EP8: 1,580.2 (+72.2% vs vLLM Opt!)</text>
+  <rect x="584" y="274" width="244" height="18" rx="5" fill="#7c3aed"/>
+  <text x="594" y="287" font-family="PingFang SC, sans-serif" font-size="11" fill="#ffffff">vLLM 0.35.0 Opt DSpark+AV: 917.7</text>
+  <rect x="584" y="296" width="64" height="16" rx="5" fill="#d97706"/>
+  <text x="654" y="308" font-family="PingFang SC, sans-serif" font-size="11" fill="#92400e">SGLang 0.5.21 Best: 239.3</text>
+
+  <!-- Dynamic 8-Turn C=64 -->
+  <text x="584" y="340" font-family="PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#334155">Dynamic 8-Turn 16K→53K (C=64, 81% Hit)</text>
+  <rect x="584" y="348" width="420" height="18" rx="5" fill="#7c3aed"/>
+  <text x="594" y="361" font-family="PingFang SC, sans-serif" font-size="11" fill="#ffffff">vLLM 0.35.0 Opt DSpark+AV: 4,844.1</text>
+  <rect x="584" y="370" width="353" height="20" rx="5" fill="#1d4ed8"/>
+  <text x="594" y="384" font-family="PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">LMDeploy DP8+EP8: 4,068.4 (+27.6% vs vLLM AR)</text>
+  <rect x="584" y="394" width="299" height="18" rx="5" fill="#059669"/>
+  <text x="594" y="407" font-family="PingFang SC, sans-serif" font-size="11" fill="#ffffff">LMDeploy TP8: 3,455.3 (Pure S2: 3,278.9 &gt; vLLM AR 3,188)</text>
+
+  <!-- Official Final AgentX -->
+  <text x="584" y="438" font-family="PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#334155">Official Final AgentX (96m DP8 &amp; 90m TP8, 0 Err)</text>
+  <rect x="584" y="446" width="488" height="34" rx="6" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="596" y="467" font-family="PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#047857">TP8 30m Std Valid: C32 98.6% GP (742.6) · C64 96.6% GP (1,288.6)</text>
+  <rect x="584" y="486" width="488" height="34" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+  <text x="596" y="507" font-family="PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1d4ed8">DP8 15m Fix C64: 3,052.6 tok/s · 38.5% GP (&gt;vLLM 31.5%) · TTFT 7-11×↓</text>
+</svg>

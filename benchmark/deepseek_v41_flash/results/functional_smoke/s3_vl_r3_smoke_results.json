@@ -1,0 +1,417 @@
+{
+  "s3_startup_wall_s": 153.1,
+  "mem_idle_mib": [
+    122881,
+    122819,
+    122819,
+    122819,
+    122819,
+    122819,
+    122819,
+    122579
+  ],
+  "s3_prefix_cache": {
+    "r1_cold": {
+      "status": 200,
+      "elapsed_s": 1.007,
+      "content": "Project Helios uses code word COBALT-7491 and launches on October 14.",
+      "usage": {
+        "prompt_tokens": 2271,
+        "total_tokens": 2290,
+        "completion_tokens": 19,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "accepted_prediction_tokens": null,
+          "rejected_prediction_tokens": null,
+          "audio_tokens": null
+        }
+      },
+      "cached_tokens": 0,
+      "error": null
+    },
+    "r1_hit": {
+      "status": 200,
+      "elapsed_s": 0.309,
+      "content": "Project Helios uses code word COBALT-7491 and launches on October 14.",
+      "usage": {
+        "prompt_tokens": 2271,
+        "total_tokens": 2290,
+        "completion_tokens": 19,
+        "prompt_tokens_details": {
+          "cached_tokens": 2240
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "accepted_prediction_tokens": null,
+          "rejected_prediction_tokens": null,
+          "audio_tokens": null
+        }
+      },
+      "cached_tokens": 2240,
+      "error": null
+    },
+    "r1_exact_match": true,
+    "r2_hit": {
+      "status": 200,
+      "elapsed_s": 0.288,
+      "content": "Project Borealis uses code word AMBER-3825 and launches on November 22.",
+      "usage": {
+        "prompt_tokens": 2271,
+        "total_tokens": 2289,
+        "completion_tokens": 18,
+        "prompt_tokens_details": {
+          "cached_tokens": 2240
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "accepted_prediction_tokens": null,
+          "rejected_prediction_tokens": null,
+          "audio_tokens": null
+        }
+      },
+      "cached_tokens": 2240,
+      "error": null
+    },
+    "r1_has_cobalt": true,
+    "r2_has_amber": true
+  },
+  "vl_5336": {
+    "std_img_42": {
+      "status": 200,
+      "elapsed_s": 0.833,
+      "content": "42",
+      "usage": {
+        "prompt_tokens": 212,
+        "total_tokens": 213,
+        "completion_tokens": 1,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "accepted_prediction_tokens": null,
+          "rejected_prediction_tokens": null,
+          "audio_tokens": null
+        }
+      },
+      "cached_tokens": 0,
+      "error": null
+    },
+    "std_multi_red_blue": {
+      "status": 200,
+      "elapsed_s": 0.576,
+      "content": "The first image is red and the second image is blue.",
+      "usage": {
+        "prompt_tokens": 398,
+        "total_tokens": 410,
+        "completion_tokens": 12,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "accepted_prediction_tokens": null,
+          "rejected_prediction_tokens": null,
+          "audio_tokens": null
+        }
+      },
+      "cached_tokens": 0,
+      "error": null
+    },
+    "expanded_red_square": {
+      "status": 200,
+      "elapsed_s": 0.421,
+      "expected_len": 204,
+      "prompt_token_ids_len": 204,
+      "text": "The image shows a solid red square centered on a white background."
+    },
+    "expanded_img_42": {
+      "status": 200,
+      "elapsed_s": 0.219,
+      "expected_len": 211,
+      "prompt_token_ids_len": 211,
+      "text": "42"
+    }
+  },
+  "r3_5331": {
+    "passed": 5,
+    "total": 5,
+    "slice_s5_eq_s0_5_onwards": false,
+    "slice_mismatches": 2381,
+    "slice_total": 5280,
+    "slice_diff_sample": [
+      {
+        "pos": [
+          7,
+          9,
+          3
+        ],
+        "s5": 263,
+        "s0": 197
+      },
+      {
+        "pos": [
+          7,
+          9,
+          4
+        ],
+        "s5": 197,
+        "s0": 263
+      },
+      {
+        "pos": [
+          7,
+          16,
+          3
+        ],
+        "s5": 332,
+        "s0": 195
+      },
+      {
+        "pos": [
+          7,
+          16,
+          4
+        ],
+        "s5": 195,
+        "s0": 332
+      },
+      {
+        "pos": [
+          7,
+          18,
+          2
+        ],
+        "s5": 69,
+        "s0": 251
+      }
+    ],
+    "samples": [
+      {
+        "name": "s0_quicksort",
+        "status": 200,
+        "elapsed_s": 0.218,
+        "dtype": "int64",
+        "expected_t": 27,
+        "shape": [
+          27,
+          40,
+          6
+        ],
+        "min_id": 0,
+        "max_id": 383,
+        "unique_experts": 384,
+        "valid": true
+      },
+      {
+        "name": "s5_quicksort",
+        "status": 200,
+        "elapsed_s": 0.218,
+        "dtype": "int64",
+        "expected_t": 22,
+        "shape": [
+          22,
+          40,
+          6
+        ],
+        "min_id": 0,
+        "max_id": 383,
+        "unique_experts": 383,
+        "valid": true
+      },
+      {
+        "name": "s0_math",
+        "status": 200,
+        "elapsed_s": 0.218,
+        "dtype": "int64",
+        "expected_t": 27,
+        "shape": [
+          27,
+          40,
+          6
+        ],
+        "min_id": 0,
+        "max_id": 383,
+        "unique_experts": 384,
+        "valid": true
+      },
+      {
+        "name": "s0_capitals",
+        "status": 200,
+        "elapsed_s": 0.223,
+        "dtype": "int64",
+        "expected_t": 24,
+        "shape": [
+          24,
+          40,
+          6
+        ],
+        "min_id": 0,
+        "max_id": 383,
+        "unique_experts": 383,
+        "valid": true
+      },
+      {
+        "name": "s0_python",
+        "status": 200,
+        "elapsed_s": 0.228,
+        "dtype": "int64",
+        "expected_t": 35,
+        "shape": [
+          35,
+          40,
+          6
+        ],
+        "min_id": 0,
+        "max_id": 383,
+        "unique_experts": 384,
+        "valid": true
+      }
+    ]
+  },
+  "rl_lifecycle": {
+    "mem_before_mib": [
+      124221,
+      124157,
+      124157,
+      124157,
+      124157,
+      124157,
+      124157,
+      123917
+    ],
+    "baseline_outputs": [
+      "Let's compute \\( 37 \\times 43 \\) step by step.\n\nWe can use the distributive property:\n\n\\[\n37 \\times 43 = 37 \\times (40 + 3)\n\\]\n\nFirst, multiply \\(37 \\times 40\\):\n\n\\[\n37 \\times 40 = 1480\n",
+      "```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n < 4:\n        return True\n    if n % 2 == 0 or n % 3 == 0:\n        return False\n    i = 5\n    while i * i <=",
+      "The four inner rocky planets, in order from the Sun, are:\n\n1. **Mercury**\n2. **Venus**\n3. **Earth**\n4. **Mars**"
+    ],
+    "sleep_level1": {
+      "status": 200,
+      "elapsed_s": 42.34,
+      "mem_mib": [
+        2603,
+        2539,
+        2539,
+        2539,
+        2539,
+        2539,
+        2539,
+        2299
+      ],
+      "is_sleeping": {
+        "is_sleeping": true
+      }
+    },
+    "wakeup_level1": {
+      "status": 200,
+      "elapsed_s": 30.11,
+      "mem_mib": [
+        122657,
+        122593,
+        122593,
+        122593,
+        122593,
+        122593,
+        122593,
+        122353
+      ],
+      "is_sleeping": {
+        "is_sleeping": false
+      }
+    },
+    "after_level1_parity": {
+      "exact": 2,
+      "total": 3
+    },
+    "update_weights": {
+      "status": 500,
+      "elapsed_s": 0.06,
+      "num_tensors": 10,
+      "keys": [
+        "layers.0.attn.wo_a.scale",
+        "layers.0.attn.wo_a.weight",
+        "layers.0.attn.wq_a.scale",
+        "layers.0.attn.wq_a.weight",
+        "layers.2.ffn.experts.0.w1.scale",
+        "layers.2.ffn.experts.0.w1.weight",
+        "layers.2.ffn.experts.0.w2.scale",
+        "layers.2.ffn.experts.0.w2.weight",
+        "layers.2.ffn.experts.0.w3.scale",
+        "layers.2.ffn.experts.0.w3.weight"
+      ],
+      "body": "Internal Server Error"
+    },
+    "wakeup_kv_after_update": {
+      "status": 500,
+      "body": "Internal Server Error"
+    },
+    "after_update_weights_parity": {
+      "exact": 0,
+      "total": 3,
+      "mem_mib": [
+        123509,
+        122845,
+        122845,
+        122845,
+        122845,
+        122845,
+        122845,
+        122605
+      ]
+    },
+    "sleep_level2": {
+      "status": 200,
+      "elapsed_s": 0.9,
+      "mem_mib": [
+        3889,
+        3225,
+        3225,
+        3225,
+        3225,
+        3225,
+        3225,
+        2985
+      ],
+      "is_sleeping": {
+        "is_sleeping": true
+      }
+    },
+    "wakeup_level2_weights": {
+      "status": 200,
+      "elapsed_s": 35.78,
+      "mem_mib": [
+        71209,
+        70545,
+        70545,
+        70545,
+        70545,
+        70545,
+        70545,
+        70305
+      ],
+      "body": ""
+    },
+    "update_weights_level2_finalize": {
+      "status": 500,
+      "body": "Internal Server Error"
+    },
+    "wakeup_level2_kv": {
+      "status": 200,
+      "elapsed_s": 6.31,
+      "mem_mib": [
+        122339,
+        121675,
+        121675,
+        121675,
+        121675,
+        121675,
+        121675,
+        121435
+      ],
+      "body": ""
+    }
+  }
+}

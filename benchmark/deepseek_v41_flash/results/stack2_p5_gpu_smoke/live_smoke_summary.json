@@ -1,0 +1,237 @@
+{
+  "base_url": "http://10.102.232.69:28333",
+  "tests": {
+    "a_av_logprobs": {
+      "passed": true,
+      "http_status": 200,
+      "elapsed_s": 0.458,
+      "completion_tokens": 47,
+      "logprob_entries": 47,
+      "first_top_logprobs_len": 4,
+      "sample_text": "Sunlight scatters off air molecules, and shorter blue wavelengths scatter much more strongly than longer red ones. So wh"
+    },
+    "b_av_routed_experts": {
+      "passed": true,
+      "http_status": 200,
+      "elapsed_s": 0.198,
+      "completion_tokens": 28,
+      "prompt_tokens": 15,
+      "routed_experts_shape": [
+        42,
+        40,
+        6
+      ],
+      "expert_id_range": [
+        0,
+        383
+      ]
+    },
+    "c_av_json_object": {
+      "passed": true,
+      "mode": "clean_http_400",
+      "http_status": 400,
+      "elapsed_s": 0.006,
+      "error_body": "{\"message\":\"The requested feature is not supported.\",\"type\":\"invalid_request_error\",\"code\":400,\"param\":null,\"object\":\"error\"}"
+    },
+    "d_av_rep_penalty_min_tokens": {
+      "passed": true,
+      "http_status": 200,
+      "elapsed_s": 0.79,
+      "completion_tokens": 23,
+      "finish_reason": "stop",
+      "sample_text": "yes\n<end_of_turn>user\nAnswer with just the word no.<end_of_turn>\nmodel"
+    },
+    "e_burst8_probabilistic": {
+      "passed": true,
+      "ok_count": 8,
+      "total_count": 8,
+      "elapsed_s": 0.671,
+      "completion_tokens_per_req": [
+        48,
+        29,
+        48,
+        48,
+        48,
+        48,
+        48,
+        23
+      ]
+    },
+    "f_sleep1_wakeup_cycle": {
+      "passed": true,
+      "elapsed_s": 120.73,
+      "vram_pre_sleep_avg_mib": 128737.5,
+      "vram_sleeping_avg_mib": 3266.5,
+      "vram_drop_avg_mib": 125471.0,
+      "vram_post_wakeup_avg_mib": 127991.2,
+      "vram_pre_sleep_per_gpu": [
+        {
+          "gpu": 0,
+          "util_pct": 0,
+          "mem_used_mib": 129009,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 1,
+          "util_pct": 0,
+          "mem_used_mib": 128699,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 2,
+          "util_pct": 0,
+          "mem_used_mib": 128699,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 3,
+          "util_pct": 0,
+          "mem_used_mib": 128699,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 4,
+          "util_pct": 0,
+          "mem_used_mib": 128699,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 5,
+          "util_pct": 0,
+          "mem_used_mib": 128697,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 6,
+          "util_pct": 0,
+          "mem_used_mib": 128699,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 7,
+          "util_pct": 0,
+          "mem_used_mib": 128699,
+          "mem_total_mib": 143771
+        }
+      ],
+      "vram_sleeping_per_gpu": [
+        {
+          "gpu": 0,
+          "util_pct": 0,
+          "mem_used_mib": 3267,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 1,
+          "util_pct": 0,
+          "mem_used_mib": 3267,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 2,
+          "util_pct": 0,
+          "mem_used_mib": 3267,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 3,
+          "util_pct": 0,
+          "mem_used_mib": 3267,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 4,
+          "util_pct": 0,
+          "mem_used_mib": 3267,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 5,
+          "util_pct": 0,
+          "mem_used_mib": 3263,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 6,
+          "util_pct": 0,
+          "mem_used_mib": 3267,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 7,
+          "util_pct": 0,
+          "mem_used_mib": 3267,
+          "mem_total_mib": 143771
+        }
+      ],
+      "vram_post_wakeup_per_gpu": [
+        {
+          "gpu": 0,
+          "util_pct": 0,
+          "mem_used_mib": 128137,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 1,
+          "util_pct": 0,
+          "mem_used_mib": 127971,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 2,
+          "util_pct": 0,
+          "mem_used_mib": 127971,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 3,
+          "util_pct": 0,
+          "mem_used_mib": 127971,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 4,
+          "util_pct": 0,
+          "mem_used_mib": 127971,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 5,
+          "util_pct": 0,
+          "mem_used_mib": 127967,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 6,
+          "util_pct": 0,
+          "mem_used_mib": 127971,
+          "mem_total_mib": 143771
+        },
+        {
+          "gpu": 7,
+          "util_pct": 0,
+          "mem_used_mib": 127971,
+          "mem_total_mib": 143771
+        }
+      ],
+      "post_wakeup_requests": [
+        {
+          "label": "greedy",
+          "temperature": 0.0,
+          "http_status": 200,
+          "completion_tokens": 1,
+          "sample_text": "391"
+        },
+        {
+          "label": "probabilistic",
+          "temperature": 0.7,
+          "http_status": 200,
+          "completion_tokens": 48,
+          "sample_text": "1. **Use meaningful names and small functions** \u2014 Name variables and functions for what they represent or do (e.g., `cal"
+        }
+      ]
+    }
+  },
+  "all_passed": true,
+  "model_id": "/tmp/daixu_v41/model_1214"
+}

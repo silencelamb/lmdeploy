@@ -1,0 +1,160 @@
+{
+  "startup_wall_s": 152.3,
+  "mem_idle_mib": [
+    122663,
+    122601,
+    122601,
+    122601,
+    122601,
+    122601,
+    122601,
+    122361
+  ],
+  "baseline": [
+    {
+      "status": 200,
+      "elapsed_s": 0.676,
+      "content": "1591"
+    },
+    {
+      "status": 200,
+      "elapsed_s": 0.249,
+      "content": "Mercury, Venus, Earth, Mars"
+    },
+    {
+      "status": 200,
+      "elapsed_s": 0.124,
+      "content": "Tokyo"
+    }
+  ],
+  "sleep_wakeup_l1": {
+    "sleep_status": 200,
+    "sleep_s": 40.87,
+    "sleep_mem_mib": [
+      2597,
+      2533,
+      2533,
+      2533,
+      2533,
+      2533,
+      2533,
+      2293
+    ],
+    "wakeup_status": 200,
+    "wakeup_s": 34.97,
+    "wakeup_mem_mib": [
+      122195,
+      122131,
+      122131,
+      122131,
+      122131,
+      122131,
+      122131,
+      121891
+    ],
+    "outputs": [
+      {
+        "status": 200,
+        "elapsed_s": 0.153,
+        "content": "1591"
+      },
+      {
+        "status": 200,
+        "elapsed_s": 0.185,
+        "content": "Mercury, Venus, Earth, Mars"
+      },
+      {
+        "status": 200,
+        "elapsed_s": 0.13,
+        "content": "Tokyo"
+      }
+    ],
+    "exact_match": 3,
+    "total": 3
+  },
+  "update_weights_real": {
+    "mem_before_update_mib": [
+      74075,
+      74011,
+      74011,
+      74011,
+      74011,
+      74011,
+      74011,
+      73771
+    ],
+    "mem_after_update_mib": [
+      131817,
+      123033,
+      123033,
+      123033,
+      123033,
+      123033,
+      123033,
+      122793
+    ],
+    "bucket_a_fp8_woa": {
+      "num_tensors": 4,
+      "keys": [
+        "layers.0.attn.wo_a.scale",
+        "layers.0.attn.wo_a.weight",
+        "layers.0.attn.wq_a.scale",
+        "layers.0.attn.wq_a.weight"
+      ],
+      "status": 200,
+      "elapsed_s": 0.05,
+      "body": "null"
+    },
+    "bucket_b1_humming_mxfp4": {
+      "num_tensors": 1152,
+      "status": 200,
+      "elapsed_s": 2.0,
+      "body": "null"
+    },
+    "bucket_b2_humming_mxfp4_finalize": {
+      "num_tensors": 1152,
+      "status": 200,
+      "elapsed_s": 2.34,
+      "body": "null"
+    },
+    "total_reloaded_tensors": 2308,
+    "wakeup_kv_status": 200,
+    "wakeup_kv_s": 7.88,
+    "outputs": [
+      {
+        "status": 200,
+        "elapsed_s": 0.156,
+        "content": "1591"
+      },
+      {
+        "status": 200,
+        "elapsed_s": 0.188,
+        "content": "Mercury, Venus, Earth, Mars"
+      },
+      {
+        "status": 200,
+        "elapsed_s": 0.142,
+        "content": "Tokyo"
+      }
+    ],
+    "exact_match": 3,
+    "total": 3
+  },
+  "sleep_level2": {
+    "status": 200,
+    "elapsed_s": 0.97,
+    "mem_mib": [
+      11327,
+      2541,
+      2541,
+      2541,
+      2541,
+      2541,
+      2541,
+      2301
+    ],
+    "is_sleeping": {
+      "is_sleeping": true
+    }
+  }
+}

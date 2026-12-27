@@ -1,0 +1,24 @@
+sequenceDiagram
+    autonumber
+    participant Loader as ModelWeightLoader
+    participant S3 as S3 / GPFS 权重 (48 Shards / 475.26 GiB)
+    participant GPU as GPU HBM (Ranks 0..N-1)
+    participant SHM as 节点唯一 /dev/shm (188.8 GiB)
+
+    Note over Loader,GPU: 朴素单阶段广播必挂：Shard 47/48 各含 91.55 GiB Engram，单卡瞬间需 >183 GiB > 141 GiB H200 直接 OOM
+
+    Loader->>S3: Pass 1: Run:ai Streamer (is_unused_checkpoint_weight 跳过 4 张 Engram 巨表)
+    S3-->>GPU: 8 并发流式加载 93,414 个非 Engram 权重 (~51.2s, 最大单张量 1.23 GiB)
+
+    alt TP8+EP8 (attn_tp >= 8, placement="gpu")
+        GPU->>S3: Pass 2: 8 卡并行 64 MiB HTTP Range 直拉本 rank 1/8 行 (23.60 GiB/卡)
+        S3-->>GPU: 有界 pinned staging 直入 HBM (L1 17.6s + L14 15.1s = 32.7s, 0 GiB /dev/shm)
+        Note over GPU: 复用缓存总启动仅 131.4s (比 vLLM 663s 快 5.05x) · KV 容 33.66M tok
+    else TP4+EP4 / DP8+EP8 RL (placement="cpu")
+        GPU->>SHM: (boot_id, st_dev) 构建节点内 Gloo 子组 + statvfs 空间预检
+        GPU->>SHM: 创建唯一 188.8 GiB 共享文件 -> mmap -> 立即 unlink (可见文件数 = 0 防泄漏)
+        GPU->>S3: 节点内 N 卡并行 64 MiB HTTP Range 各拉 1/N 行 (DP8 省 87.5% 内存, 避 1.51 TiB SIGBUS)
+        S3-->>SHM: 并行写入唯一节点共享内存 (~101.7s)
+        GPU->>SHM: 串行 cudaHostRegister(READ_ONLY) + 跨 rank UVA 共识 (侧流零拷贝直读)
+        Note over GPU,SHM: RL sleep(2) 时 Parked UVA 驻留进程缓存 -> wakeup 0 秒复用，省去 226s 重传与注册
+    end
