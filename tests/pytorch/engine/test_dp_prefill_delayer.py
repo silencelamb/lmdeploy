@@ -12,7 +12,7 @@ import torch
 
 from lmdeploy.cli.serve import SubCliServe
 from lmdeploy.messages import PytorchEngineConfig
-from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig, SchedulerConfig
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelCapabilities, ModelConfig, SchedulerConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.executor import build_executor
@@ -657,3 +657,88 @@ def test_idle_observe_prevents_spurious_missed_target_and_period_gates_dp(make_m
 
     prefill_maker = make_maker(enable_prefill_delayer=False, dp_prefill_period=4, role=EngineRole.Prefill)
     assert not prefill_maker._dp_alignment_enabled()
+
+
+def test_mixed_and_delayer_dp_forward_meta_schema():
+    names = DPForwardMeta.field_names(
+        is_spec_enabled=True, is_microbatch_enabled=True, is_block_spec_enabled=True,
+        is_mixed_enabled=True, is_prefill_delayer_enabled=True)
+    assert len(names) <= 32
+    assert 'is_mixed_batch' in names and 'has_waiting_prefill' in names and 'must_prefill' in names
+    meta = DPForwardMeta(
+        is_decoding=False, is_dummy=False, num_tokens=64, is_sleeping=False, batch_size=2, max_kv_seqlen=128,
+        draft_num_tokens=64, enable_microbatch=False, block_query_ready=True,
+        post_cut_num_tokens=16, num_decode_seqs=1, is_mixed_batch=True, num_final_prefill_seqs=1,
+        has_waiting_prefill=True, must_prefill=False)
+    vals = meta.values(
+        is_spec_enabled=True, is_microbatch_enabled=True, is_block_spec_enabled=True,
+        is_mixed_enabled=True, is_prefill_delayer_enabled=True)
+    gathered = GatheredDPForwardMeta.from_values(
+        torch.tensor([vals, vals], dtype=torch.int64),
+        is_spec_enabled=True, is_microbatch_enabled=True, is_block_spec_enabled=True,
+        is_mixed_enabled=True, is_prefill_delayer_enabled=True)
+    assert gathered.any_mixed_batch is True
+    assert gathered.all_num_decode_seqs == [1, 1]
+    assert gathered.has_waiting_prefill.tolist() == [1, 1]
+    assert gathered.must_prefill.tolist() == [0, 0]
+
+
+def test_mixed_prefill_delayer_holds_and_releases_on_target_and_active_chunks(make_maker):
+    maker = make_maker(
+        enable_prefill_delayer=True, prefill_delayer_max_delay_passes=4,
+        enable_mixed_prefill_decode=True, max_mixed_prefill_tokens=8,
+        capabilities=ModelCapabilities(supports_mixed_prefill_decode=True))
+    _start_decode(maker)
+    workers = _workers()
+    maker.observe_dp_round(0, target_round=0)
+
+    # Queue a 16-token prompt: needs 2 mixed chunks of 8 tokens each.
+    maker.scheduler.add_session(2).add_sequence(list(range(16)))
+    # Hold for 4 decode rounds until target_round=5 triggers.
+    for i in range(4):
+        payload = _submit(maker)
+        assert payload['inputs'] is None and payload['delta'] is not None
+        assert payload['dp_has_waiting_prefill'] is True
+        assert payload['dp_must_prefill'] is (i >= 2)
+        out = _group_step(workers, [payload] + [{}] * 7)
+        maker.observe_dp_round(out.dp_schedule_round, target_round=out.dp_prefill_target_round)
+
+    # Round 5: releases first mixed chunk (8 tokens), leaving 8 tokens in mixed_chunks!
+    assert maker._next_dp_round == 5 and maker._delayer_should_release()
+    payload = _submit(maker)
+    assert payload['inputs'] is not None and payload['inputs'].is_mixed_batch is True
+    assert maker._deferred_prefill_rounds == 0
+    assert len(maker.mixed_chunks) == 1
+    assert maker._has_prefillable_work() is True
+    out = _group_step(workers, [payload] + [{}] * 7)
+    maker.observe_dp_round(out.dp_schedule_round, target_round=out.dp_prefill_target_round)
+
+    # Active mixed chunk holds in pure decode while still signaling has_waiting_prefill=True,
+    # then releases the final mixed chunk on the next target round!
+    for i in range(4):
+        payload = _submit(maker)
+        assert payload['inputs'] is None and payload['delta'] is not None
+        assert payload['dp_has_waiting_prefill'] is True
+        assert payload['dp_must_prefill'] is (i >= 2)
+        out = _group_step(workers, [payload] + [{}] * 7)
+        maker.observe_dp_round(out.dp_schedule_round, target_round=out.dp_prefill_target_round)
+
+    assert maker._delayer_should_release()
+    payload = _submit(maker)
+    assert payload['inputs'] is not None and payload['inputs'].is_mixed_batch is True
+    assert len(maker.mixed_chunks) == 0
+
+
+def test_async_step_with_av_forwards_delayer_signals(monkeypatch):
+    agent = _workers(dp=2)[0]
+    agent.kv_connector = None
+    agent._av_decode_slots_cpu = None
+    agent._prepare_dp_v1 = AsyncMock(return_value=(None, False))
+    agent.spec_agent.adaptive_verification = SimpleNamespace(max_width=6)
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: agent))
+    inputs = SimpleNamespace(
+        is_dummy=True, is_decoding=True, seq_length=torch.tensor([1]), input_ids=torch.tensor([[1]]))
+    asyncio.run(agent._async_step(inputs=inputs, dp_has_waiting_prefill=True, dp_must_prefill=True))
+    call = agent._prepare_dp_v1.await_args
+    assert call.args == (inputs, True, True)
+    assert call.kwargs['av'] is agent.spec_agent.adaptive_verification

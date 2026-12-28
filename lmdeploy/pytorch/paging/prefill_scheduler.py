@@ -7,6 +7,7 @@ pre-match state. External loads use a later rollback boundary once a worker may 
 """
 
 import enum
+import os
 import time
 from collections import Counter
 from collections.abc import Reversible
@@ -1044,14 +1045,20 @@ class _PrefillScheduler:
                   and (eligible_fn is None or eligible_fn(s))}
         admitted = []
         capacity_misses = 0
+        fcfs_pack = os.environ.get('LMDEPLOY_MIXED_PREFILL_FCFS', '0').strip().lower() in ('1', 'true', 'yes', 'on')
         for index, seq in enumerate(candidates):
             if len(admitted) >= max_seqs or token_budget <= 0:
                 break
-            slots = min(max_seqs - len(admitted), len(candidates) - index)
-            share = max(1, token_budget // slots)
-            # Finish short requests when possible rather than splitting their last few tokens.
-            if seq.num_token_ids <= token_budget and seq.num_token_ids <= 2 * share:
-                share = seq.num_token_ids
+            if fcfs_pack:
+                # FCFS full-budget packing finishes prompts cleanly instead of
+                # fragmenting an 8K budget into four 2K chunks across waiting rows.
+                share = token_budget
+            else:
+                slots = min(max_seqs - len(admitted), len(candidates) - index)
+                share = max(1, token_budget // slots)
+                # Finish short requests when possible rather than splitting their last few tokens.
+                if seq.num_token_ids <= token_budget and seq.num_token_ids <= 2 * share:
+                    share = seq.num_token_ids
             if planner._prefill_admission_token_count(seq, share) > planner.mixed_capacity:
                 continue
             owners.pop(seq.seq_id, None)

@@ -8,6 +8,7 @@ metadata, dispatches it to the executor, and updates local running state.
 """
 import asyncio
 import logging
+import os
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -626,9 +627,11 @@ class _ForwardInputsTask:
             elif live:
                 self._try_decode()
             return True
-        if (not has_room and queue and (queue.deferred_waiter is not None
-                                        or maker._zero_budget_rounds >= cfg.prefill_interval)
-                and (self.state.prefill or maker._last_forward_kind == 'decode')):
+        if (not has_room and queue and not (live and maker._dp_mixed_phase_deferred())
+                and (queue.deferred_waiter is not None or maker._delayer_should_release()
+                     or maker._zero_budget_rounds >= cfg.prefill_interval)
+                and (self.state.prefill or maker._last_forward_kind == 'decode'
+                     or maker._delayer_should_release())):
             if self._drain_mixed_chunk():
                 maker._zero_budget_rounds = 0
                 return True
@@ -641,7 +644,9 @@ class _ForwardInputsTask:
         if not all(map(mixed_prefill_eligible, live)):
             if not queue:
                 return False
-            if not maker._dp_mixed_phase_deferred() and (self.state.prefill or maker._last_forward_kind == 'decode'):
+            if not maker._dp_mixed_phase_deferred() and (
+                    self.state.prefill or maker._last_forward_kind == 'decode'
+                    or maker._delayer_should_release()):
                 if self._drain_mixed_chunk():
                     return True
             self._try_decode()
@@ -671,12 +676,12 @@ class _ForwardInputsTask:
         queue.prioritize_tail(budget, floor, cfg.mixed_prefill_chunk_alignment, capacity)
         rows = []
         blocked = False
+        fcfs_pack = os.environ.get('LMDEPLOY_MIXED_PREFILL_FCFS', '0').strip().lower() in ('1', 'true', 'yes', 'on')
         for i in range(len(queue)):
             if not budget:
                 break
             seq = queue.rows[0]
-            queue.rows.rotate(-1)
-            share = max(1, budget // (len(queue) - i + waiting_slots))
+            share = budget if fcfs_pack else max(1, budget // (len(queue) - i + waiting_slots))
             row_budget = budget
             if floor and seq.num_token_ids < 2 * floor:
                 # Borrow only for the row that needs it. A failed reservation
@@ -686,13 +691,17 @@ class _ForwardInputsTask:
                     share = seq.num_token_ids
                 elif rows and seq.num_history_ids and seq.num_token_ids - share < floor:
                     # Leave a protected suffix intact for the next full turn.
+                    queue.rows.rotate(-1)
                     continue
             plan = maker.plan_active_chunk(seq, share, capacity)
             if plan.chunk_size <= 0 or plan.chunk_size > row_budget:
+                queue.rows.rotate(-1)
                 continue
             if not self._reserve_chunk(seq, plan.chunk_size, plan.is_last_chunk):
                 blocked = True
+                queue.rows.rotate(-1)
                 continue
+            queue.rows.rotate(-1)
             rows.append(seq)
             budget = max(0, budget - plan.chunk_size)
             capacity -= plan.chunk_size
@@ -745,7 +754,8 @@ class _ForwardInputsTask:
         if not budget:
             # The estimate can round to zero despite available physical room.
             maker._zero_budget_rounds += 1
-            if k >= cfg.max_batches or maker._zero_budget_rounds < cfg.prefill_interval:
+            if k >= cfg.max_batches or (not maker._delayer_should_release()
+                                        and maker._zero_budget_rounds < cfg.prefill_interval):
                 return 0, 0
             budget = min(room, cfg.max_mixed_prefill_tokens or room,
                          max(cfg.block_size, cfg.mixed_prefill_min_final_chunk_tokens))
@@ -2513,7 +2523,7 @@ class InputsMakerAsync:
         return (total - bm.get_num_free_gpu_blocks()) / total
 
     def _has_prefillable_work(self) -> bool:
-        if self.has_pending_long_context_chunk():
+        if self.has_pending_long_context_chunk() or bool(getattr(self, 'mixed_chunks', None)):
             return True
         scheduler = self.scheduler
         if not scheduler.has_waiting() or scheduler.num_ready() + scheduler.num_running() >= self.config.max_batches:
@@ -2539,7 +2549,9 @@ class InputsMakerAsync:
         return self._deferred_prefill_rounds < getattr(self.config, 'prefill_delayer_max_delay_passes', 6) + 4
 
     def _dp_mixed_phase_deferred(self) -> bool:
-        """Align mixed P+D admissions across DP ranks onto shared periodic rounds."""
+        """Align mixed P+D admissions across DP ranks onto shared rounds."""
+        if self._prefill_delayer_active():
+            return self._delayer_should_hold()
         period = getattr(self.config, 'dp_prefill_period', 0)
         upcoming = getattr(self, '_next_dp_round', None)
         if period <= 1 or upcoming is None:
