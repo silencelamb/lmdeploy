@@ -958,6 +958,22 @@ class BaseModelAgent:
                 and not getattr(inputs, 'is_mixed_batch', False)
                 and inputs.logits_indices is not None and inputs.seq_logit_length is not None)
 
+    def _requires_all_logits(self, inputs: ModelInputs, *, return_logits: bool = False,
+                             return_ce_loss: bool = False) -> bool:
+        """Whether the target model must retain full uncompacted prompt logits."""
+        memdecode_agent = getattr(self, 'memdecode_agent', None)
+        spec_agent = getattr(self, 'spec_agent', None)
+        shares_target = getattr(spec_agent, 'shares_target_weights', False) is True
+        internal_spec = (getattr(getattr(self, 'cache_config', None), 'bounded_swa', False)
+                         and not getattr(inputs, 'swa_force_exact', False)
+                         and spec_agent is not None and spec_agent.is_enabled())
+        return bool(
+            return_ce_loss
+            or memdecode_agent is not None
+            or (return_logits and (getattr(inputs, 'swa_force_exact', False)
+                                   or not (shares_target or internal_spec)))
+        )
+
     async def _async_model_forward(
         self,
         inputs: ModelInputs,
@@ -971,18 +987,13 @@ class BaseModelAgent:
         if memdecode_agent is not None and return_logits:
             raise RuntimeError('MemDecode does not support returned prompt logits yet.')
 
-        spec_agent = getattr(self, 'spec_agent', None)
-        shares_target = getattr(spec_agent, 'shares_target_weights', False) is True
-        internal_spec = (getattr(getattr(self, 'cache_config', None), 'bounded_swa', False)
-                         and not getattr(inputs, 'swa_force_exact', False) and spec_agent.is_enabled())
         ret = await self.async_forward(
             inputs,
             cache_inputs=cache_inputs,
-            require_all_logits=(
-                return_ce_loss
-                or memdecode_agent is not None
-                or (return_logits and (getattr(inputs, 'swa_force_exact', False)
-                                       or not (shares_target or internal_spec)))
+            require_all_logits=self._requires_all_logits(
+                inputs,
+                return_logits=return_logits,
+                return_ce_loss=return_ce_loss,
             ),
         )
         if self._is_prefill_input_logprobs(inputs):
@@ -1232,6 +1243,7 @@ class BaseModelAgent:
         extra_inputs_box: list | None = None,
         slots_cpu: np.ndarray | None = None,
         guided_active: bool = False,
+        require_all_logits: bool = False,
     ):
         """Prepare dp.
 
@@ -1250,7 +1262,8 @@ class BaseModelAgent:
         batch_size = inputs.seq_length.numel()
         is_sleeping = self.state.is_sleeping
         is_block_spec_enabled = self.spec_agent.get_proposal_method() == ProposalMethod.DIFFUSION
-        mixed_enabled = getattr(getattr(self, 'cache_config', None), 'enable_mixed_prefill_decode', False)
+        mixed_enabled = (getattr(getattr(self, 'cache_config', None), 'enable_mixed_prefill_decode', False)
+                         and getattr(self, 'memdecode_agent', None) is None)
         plan_draft = getattr(self.spec_agent, 'get_planned_draft_num_tokens', None)
         draft_num_tokens = None
         if is_spec_enabled:
@@ -1271,7 +1284,16 @@ class BaseModelAgent:
         if mixed_enabled:
             raw_model = getattr(self.patched_model, 'get_model', lambda: self.patched_model)()
             get_tokens = getattr(raw_model, 'get_post_cut_num_tokens', None)
-            dp_forward_meta.post_cut_num_tokens = get_tokens(inputs) if get_tokens else num_tokens
+            if get_tokens is None:
+                post_cut = num_tokens
+            elif require_all_logits:
+                try:
+                    post_cut = get_tokens(inputs, require_all_logits=True)
+                except TypeError:
+                    post_cut = num_tokens
+            else:
+                post_cut = get_tokens(inputs)
+            dp_forward_meta.post_cut_num_tokens = post_cut
             dp_forward_meta.is_mixed_batch = inputs.is_mixed_batch
             k = batch_size if is_decoding else inputs.num_decode_seqs
             dp_forward_meta.num_decode_seqs = 0 if is_dummy else k
@@ -1970,6 +1992,12 @@ class BaseModelAgent:
             inputs.num_decode_seqs = inputs.seq_length.numel()
         if dp > 1:
             # update inputs for dp
+            req_all_logits = self._requires_all_logits(
+                inputs,
+                return_logits=return_logits or return_ce_loss,
+                return_ce_loss=return_ce_loss,
+            )
+            dp_extra = {'require_all_logits': True} if req_all_logits else {}
             if av is not None:
                 if inputs.is_decoding and not inputs.is_dummy:
                     unpacked_inputs = inputs
@@ -1999,12 +2027,14 @@ class BaseModelAgent:
                     extra_inputs_box=extra_inputs_box,
                     slots_cpu=slots_cpu,
                     guided_active=guided_active,
+                    **dp_extra,
                 )
                 extra_inputs = extra_inputs_box[0]
                 extra_inputs_box.clear()
                 dp_handled_av = True
             else:
-                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, dp_has_waiting_prefill, dp_must_prefill)
+                inputs, is_all_sleeping = await self._prepare_dp_v1(
+                    inputs, dp_has_waiting_prefill, dp_must_prefill, **dp_extra)
             # skip dummy forward.
             if inputs is None:
                 start_kv_connector_save(self.kv_connector, connector_step)

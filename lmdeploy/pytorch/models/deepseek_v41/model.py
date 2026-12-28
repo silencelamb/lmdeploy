@@ -3976,11 +3976,12 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         return (_has_lora(context) or getattr(self, '_synced_tail_has_lora', False)
                 or any(_layer_has_lora(layers[i]) for i in range(self._decoder_replay_cut or 0, len(layers))))
 
-    def _can_use_layout_replay(self, context):
+    def _can_use_layout_replay(self, context, *, require_all_logits: bool = False):
         """Identical host-only eligibility for DP announcement and local execution."""
         cfg = getattr(context, 'cache_config', None) or getattr(self, '_cache_config', None)
         layout = getattr(context, 'prefill_layout', None)
-        return (not getattr(context, 'is_dummy', False) and not getattr(context, 'is_decoding', False)
+        return (not require_all_logits and not getattr(context, 'require_all_logits', False)
+                and not getattr(context, 'is_dummy', False) and not getattr(context, 'is_decoding', False)
                 and bool(getattr(layout, 'remaining', ()))
                 and (getattr(context, 'is_mixed_batch', False) or getattr(cfg, 'bounded_swa', False))
                 and getattr(context, 'state_save_dst_slots', None) is None
@@ -3996,9 +3997,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
     def _layout_tail_lengths(self, layout):
         return self._tail_lengths(layout, self.args.window_size, allow_placeholder=self._allow_nonfinal_placeholder())
 
-    def get_post_cut_num_tokens(self, inputs: ModelInputs) -> int:
+    def get_post_cut_num_tokens(self, inputs: ModelInputs, *, require_all_logits: bool = False) -> int:
         total = inputs.input_ids.numel()
-        if not self._can_use_layout_replay(inputs):
+        if not self._can_use_layout_replay(inputs, require_all_logits=require_all_logits):
             return total
         layout = inputs.prefill_layout
         keep = self._layout_tail_lengths(layout)

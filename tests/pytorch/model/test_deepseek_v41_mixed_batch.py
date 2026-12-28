@@ -1104,3 +1104,150 @@ def test_mixed_prefill_sp_tp2(tmp_path):
 
     _write_tiny_engram_ckpt(tmp_path, _mixed_sp_config(256))
     torch.multiprocessing.spawn(_mixed_sp_tp2_worker, args=(tmp_path,), nprocs=2, join=True)
+
+
+def test_exact_swa_resolve_mixed_keeps_prefill_scheduler_tail_floor_zero(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelCapabilities, ModelConfig
+    from lmdeploy.pytorch.engine.executor import build_executor
+    from lmdeploy.pytorch.paging.prefill_scheduler import _PrefillScheduler
+
+    caps = ModelCapabilities(supports_mixed_prefill_decode=True, mixed_prefill_min_final_chunk_tokens=128)
+    fake_model_cfg = SimpleNamespace(
+        capabilities=caps,
+        hf_config=SimpleNamespace(),
+        model_paradigm='ar',
+        use_flash_mla=False,
+        mla_index_topk=None,
+        supports_mla_fp8_cache=False,
+        state_cache_is_indexed=False,
+        states_shapes=[],
+        enable_replayssm=False,
+    )
+    sentinel = object()
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', Mock(return_value=fake_model_cfg))
+    monkeypatch.setattr('lmdeploy.pytorch.engine.executor.uni_executor.UniExecutor', lambda **kwargs: sentinel)
+
+    cache_cfg = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32)
+    cache_cfg.swa_alignment = 128
+    cache_cfg.swa_recovery_policy = 'exact'
+    assert not cache_cfg.bounded_swa
+    spec_cache_cfg = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32)
+    spec_cfg = SimpleNamespace(cache_config=spec_cache_cfg, model_config=fake_model_cfg,
+                               method='dspark', num_speculative_tokens=5)
+    out = build_executor('model', cache_cfg, None, DistConfig(), MiscConfig(),
+                         distributed_executor_backend='uni', specdecode_config=spec_cfg)
+    assert out is sentinel
+    assert cache_cfg.mixed_prefill_min_final_chunk_tokens == 0
+    assert spec_cache_cfg.mixed_prefill_min_final_chunk_tokens == 0
+
+    # Even if a caller passes an un-zeroed exact-SWA CacheConfig directly, _PrefillScheduler zeros tail_floor.
+    cache_cfg.mixed_prefill_min_final_chunk_tokens = 128
+    prefill_sched = _PrefillScheduler(
+        SimpleNamespace(max_batches=4), cache_cfg, is_ssm=False,
+        block_manager=None, block_trie=None, state_manager=None,
+        eviction_helper=None, load_coordinator=None,
+    )
+    assert prefill_sched.tail_floor == 0
+
+
+def test_dp_prepare_v1_respects_memdecode_and_require_all_logits(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.config import CacheConfig, DistConfig
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta
+    from lmdeploy.pytorch.model_inputs import ModelInputs
+
+    def _make_agent(model, *, memdecode_agent=None):
+        ag = BaseModelAgent.__new__(BaseModelAgent)
+        ag.rank = 0
+        ag.dist_config = DistConfig(dp=2, ep=2)
+        ag.dist_ctx = SimpleNamespace(cpu_group=None, dist_config=ag.dist_config)
+        ag.state = SimpleNamespace(is_sleeping=False)
+        ag.enable_microbatch = False
+        ag._prefill_delayer_enabled = False
+        ag._dp_schedule_round = 0
+        ag._dp_prefill_target_round = 0
+        ag._dp_pure_decode_rounds = 0
+        ag.cache_config = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32,
+                                      enable_mixed_prefill_decode=True)
+        ag.cache_config.swa_alignment = 128
+        ag.cache_config.swa_recovery_policy = 'hot_swa_plus_bounded_replay'
+        assert ag.cache_config.bounded_swa
+        ag.spec_agent = SimpleNamespace(
+            is_enabled=lambda: False,
+            get_proposal_method=lambda: None,
+            get_padding_batch_size=lambda n: n,
+            shares_target_weights=False,
+        )
+        ag.memdecode_agent = memdecode_agent
+        ag.patched_model = SimpleNamespace(
+            get_model=lambda: model,
+            get_meta=lambda: SimpleNamespace(),
+            update_inputs=lambda x: x,
+        )
+        ag.kv_connector = None
+        ag._av_decode_slots_cpu = None
+        return ag
+
+    captured_len = []
+
+    class _FakeGather:
+        def __init__(self, vals, world_size, device='cpu', group=None):
+            captured_len.append(len(vals))
+            self._vals = torch.tensor([vals, vals], dtype=torch.int64)
+
+        async def async_wait(self):
+            return self._vals
+
+    monkeypatch.setattr(agent_module, 'DistGatherScalar', _FakeGather)
+
+    # 1. V4.1 model honors require_all_logits=True on both get_post_cut_num_tokens and _can_use_layout_replay.
+    v41_model = _replay_model()
+    inputs = ModelInputs(
+        input_ids=torch.zeros((1, 256), dtype=torch.long),
+        seq_length=torch.tensor([256]),
+        history_lengths=torch.tensor([0]),
+        block_offsets=torch.zeros((1, 4), dtype=torch.int32),
+        is_decoding=False,
+        num_ignored_history=torch.tensor([0]),
+        max_q_seqlen=256,
+        max_kv_seqlen=256,
+        sum_kv_seqlen=256,
+        prefill_layout=PrefillLayout((256,), (0,), (0,)),
+    )
+    assert v41_model.get_post_cut_num_tokens(inputs) == 128
+    assert v41_model.get_post_cut_num_tokens(inputs, require_all_logits=True) == 256
+    assert not v41_model._can_use_layout_replay(inputs, require_all_logits=True)
+
+    # 2. _prepare_dp_v1 with require_all_logits=True announces full 256 (matching _async_model_forward).
+    ag = _make_agent(v41_model)
+    out_inputs, _ = asyncio.run(ag._prepare_dp_v1(inputs.clone(), require_all_logits=True))
+    assert out_inputs.dp_meta.dp_post_cut_num_tokens == (256, 256)
+
+    # 3. _prepare_dp_v1 falls back to full num_tokens when model's get_post_cut_num_tokens takes only (inputs).
+    ag_1arg = _make_agent(SimpleNamespace(get_post_cut_num_tokens=lambda inp: 128))
+    out_1arg, _ = asyncio.run(ag_1arg._prepare_dp_v1(inputs.clone(), require_all_logits=True))
+    assert out_1arg.dp_meta.dp_post_cut_num_tokens == (256, 256)
+
+    # 4. _prepare_dp_v1 disables mixed_enabled schema when memdecode_agent is present.
+    captured_len.clear()
+    ag_mem = _make_agent(v41_model, memdecode_agent=object())
+    out_mem, _ = asyncio.run(ag_mem._prepare_dp_v1(inputs.clone()))
+    assert captured_len == [len(DPForwardMeta.BASE_FIELDS)]
+    assert getattr(out_mem.dp_meta, 'dp_post_cut_num_tokens', None) is None
+
+    # 5. _async_step forwards require_all_logits=True to _prepare_dp_v1 when return_logits=True without spec.
+    ag_step = _make_agent(v41_model)
+    ag_step._prepare_dp_v1 = AsyncMock(return_value=(None, False))
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ag_step))
+    dummy_in = SimpleNamespace(is_dummy=True, is_decoding=False, seq_length=torch.tensor([1]),
+                               input_ids=torch.tensor([[1]]))
+    asyncio.run(ag_step._async_step(inputs=dummy_in, return_logits=True))
+    assert ag_step._prepare_dp_v1.await_args.kwargs == {'require_all_logits': True}

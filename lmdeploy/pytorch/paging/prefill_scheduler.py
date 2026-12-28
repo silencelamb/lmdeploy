@@ -901,7 +901,9 @@ class _PrefillScheduler:
         load_coordinator: KVLoadCoordinator,
     ) -> None:
         self.scheduler_config = scheduler_config
-        self.tail_floor = cache_config.mixed_prefill_min_final_chunk_tokens
+        self.tail_floor = (0 if (getattr(cache_config, 'swa_alignment', 0) > 0
+                                  and not getattr(cache_config, 'bounded_swa', False))
+                           else cache_config.mixed_prefill_min_final_chunk_tokens)
         self.mixed_capacity = None
         self.chunk_alignment = cache_config.mixed_prefill_chunk_alignment
         self.cache_config = cache_config
