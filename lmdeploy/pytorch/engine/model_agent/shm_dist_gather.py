@@ -96,6 +96,9 @@ static inline int ready(control *base, int size, int64_t round) {
 }
 
 static inline int collect(control *base, int size, int64_t round, int64_t *out, int n, int is_scalar) {
+    // Broadcast waits only on sequence numbers. No payload is gathered.
+    if (!n)
+        return __atomic_load_n(&base->aborted, __ATOMIC_ACQUIRE) ? -2 : 1;
     uint32_t expected = schema(n, is_scalar);
     for (int r = 0; r < size; ++r) {
         if (state(base, r)->meta[round & 1] != expected) {
@@ -189,6 +192,23 @@ int wait_futex(control *base, int size, int64_t round, int64_t *out, int n, int 
     }
     return -1;
 }
+
+// One publisher, two slots. Reader seq is a release acknowledgement AFTER
+// copying the packet. The writer can get at most two rounds ahead.
+int broadcast_pair(control *base, int size, int rank, int64_t round, int64_t *packet,
+                   uint32_t *abort_flag, const int *peer_rfds, int spin_us, int poll_ms) {
+    int count = rank ? 1 : size;
+    int64_t expected = rank ? round : round - 2;
+    int status = wait_spin(base, count, expected, spin_us, NULL, 0, 0);
+    if (!status)
+        status = wait_futex(base, count, expected, NULL, 0, 0, abort_flag, peer_rfds, poll_ms);
+    if (status < 0 || __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+        return -1;
+    if (rank)
+        memcpy(packet, data(base, size, round, 0), 2 * sizeof(int64_t));
+    publish(base, size, rank, round, packet, rank ? 0 : 2, 0);
+    return 1;
+}
 """
 
 
@@ -226,6 +246,8 @@ def _load_library():
                     os.replace(output, path)
     lib = ctypes.CDLL(str(path))
     ptr, integer, i64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+    lib.broadcast_pair.argtypes = [ptr, integer, integer, i64, ptr, ptr, ptr, integer, integer]
+    lib.broadcast_pair.restype = integer
     lib.publish.argtypes = [ptr, integer, integer, i64, ptr, integer, integer]
     lib.publish.restype = None
     lib.wait_spin.argtypes = [ptr, integer, i64, integer, ptr, integer, integer]
@@ -353,7 +375,9 @@ def _anonymous_mapping(group, size, rank, length):
         peers = _PeerFdTable(size)
         lifetime.callback(peers.close)
         with ExitStack() as setup:
-            endpoint = [None]
+            # Rendezvous uses fixed CPU bytes even on the first forward.
+            # Byte zero is the address length, followed by address and token.
+            endpoint = torch.zeros(1 + 108 + 16, dtype=torch.uint8, device='cpu')
             if rank == 0:
                 try:
                     memfd = _anonymous_fd(setup, length)
@@ -361,13 +385,17 @@ def _anonymous_mapping(group, size, rank, length):
                     address = b'\x00lmdeploy_dp_shm_' + uuid.uuid4().hex.encode()
                     listener.bind(address)
                     listener.listen(size - 1)
-                    endpoint[0] = (address, os.urandom(16))
+                    payload = bytes([len(address)]) + address + os.urandom(16)
+                    endpoint[:len(payload)] = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
                 except Exception as exc:
                     logger.debug('Cannot create anonymous DP shared memory: %s', exc)
-            dist.broadcast_object_list(endpoint, src=dist.get_global_rank(group, 0), group=group)
-            if endpoint[0] is None:
+            dist.broadcast(endpoint, src=dist.get_global_rank(group, 0), group=group)
+            payload = endpoint.numpy().tobytes()
+            length_bytes = payload[0]
+            if not length_bytes:
                 raise OSError('DP shared memory setup unavailable')
-            address, token = endpoint[0]
+            address = payload[1:1 + length_bytes]
+            token = payload[1 + length_bytes:17 + length_bytes]
 
             reader, writer = _pipe()
             lifetime.callback(os.close, writer)
@@ -396,20 +424,27 @@ def _anonymous_mapping(group, size, rank, length):
         lifetime.pop_all()
 
 
-def _setup(group, size):
+@torch.inference_mode(False)
+def _setup(group, size, *, broadcast=False):
     rank = dist.get_rank(group)
     try:
-        enabled = bool(envs.dp_shm_gather and envs.env_to_bool('LMDEPLOY_DP_SHM_GATHER', True))
+        if broadcast:
+            enabled = envs.env_to_bool('LMDEPLOY_TP_SHM_BROADCAST', True)
+        else:
+            enabled = bool(envs.dp_shm_gather and envs.env_to_bool('LMDEPLOY_DP_SHM_GATHER', True))
     except ValueError:
         enabled = False
     identity = _local_identity()
-    peers = [None] * size
-    dist.all_gather_object(peers, (enabled, identity), group=group)
-    if not all(on and info and all(info) for on, info in peers):
-        return None
-    # Abstract sockets require a common network namespace. Pipe liveness
-    # depends on neither mount paths nor the identity of a numeric PID.
-    if any(info[:2] != identity[:2] or info[4] != identity[4] for _, info in peers):
+    # Only boot, IPC and network namespaces must agree. Distinct PID
+    # and mount namespaces can still share descriptors via AF_UNIX.
+    identity_row = torch.zeros(256, dtype=torch.uint8, device='cpu')
+    if enabled and identity and all(identity):
+        data = '\0'.join((identity[0], identity[1], identity[4])).encode()
+        if len(data) < identity_row.numel():
+            identity_row[:len(data)] = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+    peers = identity_row.new_empty((size, identity_row.numel()))
+    dist.all_gather_into_tensor(peers.flatten(), identity_row, group=group)
+    if not identity_row[0] or not torch.equal(peers, identity_row.expand_as(peers)):
         return None
 
     channel = None
@@ -417,15 +452,17 @@ def _setup(group, size):
         with _anonymous_mapping(group, size, rank, _map_size(size)) as (mapping, peer_fds, writer):
             if rank == 0:
                 struct.pack_into('=I', mapping, 8, size)
-            channel = ShmGatherChannel(_load_library(), mapping, size, rank, peer_fds, writer)
+            factory = ShmBroadcastChannel if broadcast else ShmGatherChannel
+            channel = factory(_load_library(), mapping, size, rank, peer_fds, writer)
     except Exception as exc:
         logger.debug('Cannot initialize DP shared memory: %s', exc)
     with ExitStack() as rollback:
         if channel is not None:
             del mapping, peer_fds
             rollback.callback(channel.close, notify_peers=False)
-        dist.all_gather_object(peers, channel is not None, group=group)
-        if all(peers):
+        ready = torch.tensor([int(channel is not None)], dtype=torch.int32, device='cpu')
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if ready[0]:
             rollback.pop_all()
             return channel
     return None
@@ -598,3 +635,58 @@ class ShmGatherChannel:
             # In-flight native calls retain their own references to the mapping.
             self._mapping = None
             self._pending = False
+
+
+class ShmBroadcastChannel:
+    """Single-stream broadcast of two 64-bit values, independent of DP gather."""
+
+    @staticmethod
+    def create(group):
+        if not isinstance(group, dist.ProcessGroup) or group.size() <= 1 or dist.get_backend(group) != 'gloo':
+            return None
+        return _setup(group, group.size(), broadcast=True)
+
+    def __init__(self, lib, mapping, size, rank, peer_fds, writer):
+        self.rank = rank
+        self._size = size
+        self._round = 0
+        self._abort = ctypes.c_uint32()
+        self._lib = lib
+        self._pending = False
+        self._lock = threading.Lock()
+        self._resources = ((ctypes.c_char * len(mapping)).from_buffer(mapping), peer_fds)
+        # Also runs at interpreter exit. Closing our unique writer lets peers
+        # drain already-published data and fail if they need another round.
+        self._finalize = weakref.finalize(self, os.close, writer)
+
+    def broadcast(self, packet: torch.Tensor):
+        if packet.device.type != 'cpu' or packet.nbytes != 16 or not packet.is_contiguous():
+            raise ValueError('Expected a contiguous 16-byte CPU packet')
+        with self._lock:
+            if self._resources is None or self._pending:
+                raise RuntimeError('Shared broadcast is closed or already in use')
+            mapping, peers = self._resources
+            self._pending = True
+            self._round += 1
+        try:
+            if self._round >= 1 << 63:
+                raise OverflowError('Shared broadcast round counter exhausted')
+            status = self._lib.broadcast_pair(mapping, self._size, self.rank, self._round, packet.data_ptr(),
+                                              ctypes.byref(self._abort), peers.fds, _SPIN_US, _POLL_MS)
+            if status < 0:
+                raise RuntimeError('Shared broadcast aborted: peer exited or channel closed')
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            # Pin mapping and fds while ctypes releases the GIL, even on concurrent close.
+            mapping = peers = None
+            with self._lock:
+                self._pending = False
+
+    def close(self, *, notify_peers=True):
+        with self._lock:
+            if self._resources is not None:
+                self._lib.abort_wait(self._resources[0], ctypes.byref(self._abort), int(notify_peers))
+                self._resources = None
+                self._finalize()

@@ -1002,3 +1002,55 @@ def test_mock_group_keeps_original_collective(monkeypatch, group):
     gather = DistGatherScalar(1, size=2, group=group)
     assert gather._channel is None
     worker.assert_called_once()
+
+
+async def _broadcast_rounds(rank, size, group):
+    from lmdeploy.pytorch.models.deepseek_v41.dspark_av import DSparkAdaptiveVerification
+
+    av = DSparkAdaptiveVerification(5, max_slots=4, device='cpu')
+    shm._load_library()
+    before = _warm_group(group, size)
+    files = _shm_files()
+    for _ in range(2):
+        av.prepare_budget_broadcast(group)
+        assert av._budget_channel is not None
+        assert _shm_files() == files
+        with patch.object(dist, 'broadcast', side_effect=AssertionError):
+            for i in range(300):
+                if rank == 1 and i == 7:
+                    time.sleep(.05)  # force slot reuse to wait for our acknowledgement
+                value = (i % 6, i / 301.)
+                av._select_local_budget = lambda *args, v=value: v
+                assert av.select_budget(None, None, tp_group=group) == value
+        av.reset_runtime_state()
+        av.close()
+        assert _fd_count() == before
+
+    with patch.object(shm, '_local_identity', return_value=shm._local_identity() if rank else None):
+        av._select_local_budget = lambda *args: (3, .25)
+        assert av.select_budget(None, None, tp_group=group) == (3, .25)
+        assert av._budget_channel is None
+        av.close()
+
+    for failing in (0, 1):
+        channel = shm.ShmBroadcastChannel.create(group)
+        packet = torch.zeros(2, dtype=torch.float64)
+        if rank == failing:
+            time.sleep(.04)
+            channel.close(notify_peers=False)
+        elif rank == 0:
+            channel.broadcast(packet)
+            channel.broadcast(packet)
+            with pytest.raises(RuntimeError, match='aborted'):
+                channel.broadcast(packet)
+        else:
+            with pytest.raises(RuntimeError, match='aborted'):
+                channel.broadcast(packet)
+        channel.close()
+        dist.barrier()
+        assert _fd_count() == before
+        assert _shm_files() == files
+
+
+def test_broadcast_backpressure_fallback_reset_and_peer_loss(tmp_path):
+    _run_workers(tmp_path, 2, _broadcast_rounds)
