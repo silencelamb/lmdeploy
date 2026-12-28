@@ -377,6 +377,8 @@ class EngineLoop:
         for j, seq in enumerate(running[k:]):
             if j in finals or seq.status != MessageStatus.RUNNING:
                 continue
+            if seq.prefix_cache.swa_prefill_inflight:
+                seq.prefix_cache.swa_prefill_inflight -= 1
             if tail_logits is not None:
                 seq.append_logits(tail_logits[j])
             if tail_routes is not None:
@@ -845,8 +847,9 @@ class EngineLoop:
                 self.state_checkpoints.complete_forward(ssm_state_access_id)
         elif has_model_work:
             self.state_checkpoints.unpin_saves(running)
-        if hot_active and model_inputs is None and delta is not None:
-            for seq in running:
+        if hot_active and delta is not None:
+            k = len(running) if model_inputs is None else model_inputs.num_decode_seqs
+            for seq in running[:k]:
                 pc = seq.prefix_cache
                 pc.swa_inflight_tokens = max(0, pc.swa_inflight_tokens - delta.max_q_seqlen)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)

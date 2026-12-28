@@ -6109,6 +6109,14 @@ def _exercise_sp_gloo(rank):
                     os.environ['LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS'] = '8'
                     sp = DeepseekV41ForCausalLM._prefill_sp(*args)
                     assert sp is not None
+                    mixed = SimpleNamespace(is_decoding=False, decode_part=SimpleNamespace(is_decoding=True))
+                    for aux in ((), (0,), (1,)):
+                        mixed_sp = DeepseekV41ForCausalLM._prefill_sp(
+                            model, None, mixed, device_check, cut, aux, None, False, False)
+                        if cut is not None and aux == (0,):
+                            assert mixed_sp is None
+                        else:
+                            assert mixed_sp == sp
                 local = sp.shard(x[0])[None]
                 full = x
                 if use_engram:
@@ -6129,6 +6137,8 @@ def _exercise_sp_gloo(rank):
                     torch.testing.assert_close(sp.replay_rows(got, rows), expected[:, rows])
                 else:
                     torch.testing.assert_close(sp.gather(got[0]), expected[0])
+                    aux_cat = torch.cat((local.mean(2), got), dim=-1)
+                    torch.testing.assert_close(sp.gather(aux_cat[0]), torch.cat((full.mean(2), expected), dim=-1)[0])
 
 
 def _sp_tp2_worker(rank, rendezvous, backend, path):

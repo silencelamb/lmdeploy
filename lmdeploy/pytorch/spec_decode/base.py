@@ -69,10 +69,8 @@ class BaseSpecModelAgent:
 
     def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
         """Count physical first-stage tokens before the world metadata exchange."""
-        planned = (getattr(inputs, 'prefill_layout', None) is not None
-                   or getattr(inputs, 'num_decode_seqs', 0) or getattr(inputs, 'is_dummy', False)
-                   or getattr(getattr(self, 'cache_config', None), 'enable_mixed_prefill_decode', False))
-        if (hasattr(inputs, 'draft_batch_size') and (planned or hasattr(self, 'num_spec_tokens'))
+        count = getattr(inputs, 'num_draft_seqs', None)
+        if (count is None and hasattr(inputs, 'draft_batch_size') and hasattr(self, 'num_spec_tokens')
                 and (not inputs.is_mixed_batch or inputs.prefill_layout is not None)):
             from .proposers.base import ProposalMethod
             if self.get_proposal_method() != ProposalMethod.DIFFUSION:
@@ -87,8 +85,7 @@ class BaseSpecModelAgent:
         # Legacy schedulers may supply an explicit count or a CPU emission mask.
         if self.method != 'dspark':
             return inputs.input_ids.numel()
-        count = getattr(inputs, 'num_draft_seqs', None)
-        if not getattr(inputs, 'is_mixed_batch', count is not None):
+        if count is None and not getattr(inputs, 'is_mixed_batch', False):
             return inputs.input_ids.numel()
 
         def host_count(value):

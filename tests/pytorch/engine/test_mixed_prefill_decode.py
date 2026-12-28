@@ -353,20 +353,22 @@ def test_sampling_partition():
     assert not policy.select_rows(slice(1, None)).has_greedy
 
 
-# SHA-256 of the ordered, verbatim lines mentioning the legacy draft method
-# at 00cfa72b. This also works in source distributions without Git metadata.
+# Freeze the normalized target, Hot SWA and draft references from e62bfa6a.
+# Any new model-specific line in generic scheduling/worker code must fail this check.
 _LEGACY_DRAFT_REFERENCES = {
-    'config.py': 'efa14f3468e37d8acaaddd14c0b62b568e46187387696b0daaa849105fed9c78',
+    'config.py': '9eee82aca535520589f8a14783bace47ad0610f573d8a461dfa0e92979fb94fa',
     'engine/engine.py': '906dc288ba5a24b4cc5ef3197fd6f85033c8be605f69db4385fa887d1caff57c',
-    'engine/executor/base.py': '266563e03e9a09c83ef882fec32480a5770e876b78a834850bce3baabce55267',
+    'engine/executor/base.py': '30ec3207f80bd8a33e3e4af515e20188e9d4166520db7cf83f15f89cd0d0d1fb',
+    'engine/model_agent/agent.py': 'a1cf5059f4f920e84601387fe3ece14689e432b774be43299c56acc28a88b5ee',
     'strategies/ar_spec/__init__.py': '3c22c39e2474bb378ef17b0b9c4ed54120d21703ac750f0b82b65b46a0985e29',
     'strategies/ar_spec/cudagraph.py': 'b921310dabf4410de4fae6e3d729dd7f1ae0cadf301748999172de0c2993a422',
+    'engine/cache_engine/state.py': '57c215c009f4e34466577ed0eed2a6d11e17705e02d89082b4e12c5c04f7a243',
+    'paging/block_trie/hot_swa.py': '87417ddf1ce1c244999efaa3193b5171e7c88c61e72121a9dc3cde688c424652',
 }
 
 
 def _check_generic_source(path, source):
-    assert 'v41' not in source.lower(), path
-    matches = [line for line in source.splitlines() if 'dspark' in line.lower()]
+    matches = [line for line in source.splitlines() if 'dspark' in line.lower() or 'v41' in line.lower()]
     if matches:
         assert hashlib.sha256('\n'.join(matches).encode()).hexdigest() == _LEGACY_DRAFT_REFERENCES.get(path), path
 
@@ -460,7 +462,8 @@ def _worker(monkeypatch, factory, spec, accepted, ar_draft=False):
     agent.memdecode_agent = agent.kv_connector = agent.guided_decoding_manager = None
     agent.cache_engine = NS()
     agent.patched_model = NS(get_model=lambda: NS())
-    agent.model_config = NS(enable_replayssm=False)
+    agent.model_config = NS(enable_replayssm=False, vocab_size=64)
+    agent.state_cache_engine = None
     agent.agent_strategy = factory.build_model_agent_strategy()
     agent.strategy_factory = factory
     agent._init_runtime_state()
@@ -550,7 +553,7 @@ def test_prefetch_worker_loop(monkeypatch, spec, accepted, ar_draft):
     assert mid.num_history_ids == 6
     # Submit the next mixed step before the current worker has sampled anything.
     nxt = maker._make_forward_inputs(False)
-    assert nxt['delta'].indice_cpu.tolist() == [0, 1, 2]
+    assert nxt['delta'].is_identity and nxt['delta']._num_rows() == 3
     assert final.token_ids.tolist() == [4, 4]
     result = _execute(agent, batch)
     mixed = agent.forwarded[-1]

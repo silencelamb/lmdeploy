@@ -371,6 +371,8 @@ class ModelInputs:
     ssm_prefill_meta: SSMPrefillMetadata | None = None
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
+    mixed_decode_max_q: int = 0
+    moe_valid_token_count: torch.Tensor | None = None
     may_cross_swa_boundary: bool = True
     # False for zero-generation prefill batches so worker step_inputs stays aligned with host running_seqs.
     merge_into_decode: bool = True
@@ -382,6 +384,7 @@ class ModelInputs:
     swa_write_floor: torch.Tensor | None = None
     swa_attach_pos: torch.Tensor | None = None
     swa_decoder_start: torch.Tensor | None = None
+    swa_hot_restore: torch.Tensor | None = None
     swa_skip_lengths: tuple[int, ...] | None = None
     swa_force_exact: bool = False
     swa_seed_replica: bool = False
@@ -651,6 +654,7 @@ class StepContext:
     swa_write_floor: torch.Tensor | None = None
     swa_attach_pos: torch.Tensor | None = None
     swa_decoder_start: torch.Tensor | None = None
+    swa_hot_restore: torch.Tensor | None = None
     swa_skip_lengths: tuple[int, ...] | None = None
     swa_force_exact: bool = False
     swa_seed_replica: bool = False
@@ -661,6 +665,7 @@ class StepContext:
     swa_save_offsets: tuple[int, ...] | None = None
 
     swa_replica_buf: torch.Tensor | None = None
+    mixed_decode_max_q: int = 0
 
     num_decode_seqs: int = 0
     is_mixed_batch: bool = False
@@ -767,6 +772,7 @@ class StepContext:
             swa_write_floor=inputs.swa_write_floor,
             swa_attach_pos=inputs.swa_attach_pos,
             swa_decoder_start=inputs.swa_decoder_start,
+            swa_hot_restore=inputs.swa_hot_restore,
             swa_skip_lengths=inputs.swa_skip_lengths,
             swa_force_exact=inputs.swa_force_exact,
             swa_seed_replica=inputs.swa_seed_replica,
@@ -775,6 +781,8 @@ class StepContext:
             swa_q_lengths=inputs.swa_q_lengths,
             swa_start_pos=inputs.swa_start_pos,
             swa_save_offsets=inputs.swa_save_offsets,
+            mixed_decode_max_q=inputs.mixed_decode_max_q,
+            moe_valid_token_count=inputs.moe_valid_token_count,
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
             target_hidden_states=inputs.target_hidden_states,

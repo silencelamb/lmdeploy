@@ -330,7 +330,7 @@ class DPForwardMeta:
             raw_values['has_waiting_prefill'] = int(self.has_waiting_prefill)
             raw_values['must_prefill'] = int(self.must_prefill)
         return [
-            raw_values[name]
+            int(raw_values[name])
             for name in self.field_names(
                 is_spec_enabled=is_spec_enabled,
                 is_microbatch_enabled=is_microbatch_enabled,

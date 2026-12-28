@@ -19,6 +19,9 @@ def mixed_prefill_eligible(seq: 'SchedulerSequence') -> bool:
     param = seq.sampling_param
     return (param.max_new_tokens > 0 and seq.logprob_start_pos < 0
             and not seq.return_logits and not seq.return_ce_loss
+            and not (getattr(getattr(seq, '_seq_meta', None), 'prefix_reuse_alignment', 0)
+                     and getattr(seq, 'return_routed_experts', False))
+            and not getattr(seq, 'require_all_logits', False)
             and getattr(param, 'repetition_penalty', 1.0) == 1.0
             and not getattr(param, 'repetition_ngram_size', 0)
             and not getattr(param, 'logits_processors', None)

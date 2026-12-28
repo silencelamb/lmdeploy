@@ -2883,6 +2883,7 @@ def test_graph_bind_mega_moe_token_hint_cpu(tokens):
                                device=torch.device('cpu'))
     graph._ctx_mgr = SimpleNamespace(current_context=lambda: ctx)
     graph._moe_valid_token_count = None
+    graph._use_graph = False
     graph.model = SimpleNamespace(fill_buffers_cudagraph=lambda meta, **kw: kw,
                                   update_context_cudagraph=lambda meta, ctx: None)
     graph._bind_inputs(input_ids=torch.zeros(2, dtype=torch.long))
@@ -2893,3 +2894,35 @@ def test_graph_bind_mega_moe_token_hint_cpu(tokens):
     assert runner._select_token_hint(2, ctx=ctx) == tokens
     ctx.global_is_decoding = lambda: False
     assert runner._select_token_hint(2, ctx=ctx) == runner.capacity
+
+
+@pytest.mark.parametrize('backend, rows', [('mega', 6), ('equal', 128), ('legacy', 128)])
+def test_v41_moe_dp_replay_padding_cpu(monkeypatch, backend, rows):
+    from lmdeploy.pytorch import model_inputs
+    from lmdeploy.pytorch.backends.cuda.moe.v41_mega_moe_fp4 import Sm90V41FP4MegaMoEImpl
+    from lmdeploy.pytorch.models.deepseek_v41 import model
+
+    class Experts:
+        def __call__(self, x, weights, ids):
+            assert x.size(0) == weights.size(0) == ids.size(0) == rows
+            assert (ids[6:] == -1).all() and (weights[6:] == 0).all()
+            return x
+
+    experts = Experts()
+    if backend == 'mega':
+        experts.impl = Sm90V41FP4MegaMoEImpl.__new__(Sm90V41FP4MegaMoEImpl)
+    elif backend == 'equal':
+        experts.impl = SimpleNamespace(requires_dp_equal_rows=True)
+    dist = SimpleNamespace(dp=8, ep=8, moe_tp=1)
+    ctx = SimpleNamespace(dp_meta=SimpleNamespace(dp_post_cut_num_tokens=6, replay_max_tokens=128))
+    monkeypatch.setattr(model_inputs, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    monkeypatch.setattr(model, 'get_dist_manager', lambda: SimpleNamespace(current_config=lambda: dist))
+    monkeypatch.setattr(model, 'get_tp_world_rank', lambda _: (1, 0))
+    monkeypatch.setattr(model, 'FusedMoEV4FP4', lambda *a, **kw: experts)
+    monkeypatch.setattr(model, 'V41SharedExpert', lambda *a, **kw: torch.zeros_like)
+    monkeypatch.setattr(model, 'V41Gate', lambda *a, **kw: lambda x, *a, **kw: (
+        x.new_ones((6, 1)), torch.zeros((6, 1), dtype=kw['ids_dtype'])))
+    args = SimpleNamespace(dim=4, moe_inter_dim=8, n_routed_experts=8, n_activated_experts=1, swiglu_limit=10)
+    moe = model.V41MoE(None, 20, args, torch.float32, 'cpu')
+    x = torch.randn(1, 6, 4)
+    torch.testing.assert_close(moe(x), x)

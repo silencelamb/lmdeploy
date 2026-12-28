@@ -630,6 +630,17 @@ def test_dp_planned_draft_counts(method):
     assert agent.get_planned_draft_num_tokens(inputs) == inputs.input_ids.numel()
     inputs.is_decoding = False
     assert agent.get_planned_draft_num_tokens(inputs) == inputs.input_ids.numel()
+    inputs.is_mixed_batch, inputs.num_decode_seqs = True, 2
+    inputs.prefill_is_last_chunk = torch.tensor([False, False, True, False])
+    assert agent.get_planned_draft_num_tokens(inputs) == (15 if method == 'dspark' else 1036)
+    inputs.num_final_prefill_seqs = 2
+    assert agent.get_planned_draft_num_tokens(inputs) == (20 if method == 'dspark' else 1036)
+    del inputs.num_final_prefill_seqs
+    if method == 'dspark':
+        inputs.seq_emits_token_mask = torch.empty(4, device='meta')
+        with pytest.raises(ValueError, match='host'):
+            agent.get_planned_draft_num_tokens(inputs)
+    inputs.is_mixed_batch = False
     inputs.num_draft_seqs = 3
     assert agent.get_planned_draft_num_tokens(inputs) == (15 if method == 'dspark' else 1036)
     inputs.num_draft_seqs = 4
@@ -1145,7 +1156,8 @@ def test_flatten_uses_actual_slot_capacity(monkeypatch):
     assert constants == [(128, 128), (128, 144)]
 
 
-def test_dp8_gathers_mixed_draft_plan_before_forward(monkeypatch):
+@pytest.mark.parametrize('mixed', [False, True])
+def test_dp8_gathers_mixed_draft_plan_before_forward(monkeypatch, mixed):
     from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
     from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 
@@ -1171,6 +1183,10 @@ def test_dp8_gathers_mixed_draft_plan_before_forward(monkeypatch):
     spec.get_proposal_method = lambda: ProposalMethod.DIFFUSION
     inputs = _inputs([6, 6, 512, 512])
     inputs.is_decoding = False
-    inputs.num_draft_seqs = 3
+    if mixed:
+        inputs.is_mixed_batch, inputs.num_decode_seqs = True, 2
+        inputs.seq_emits_token_mask = torch.tensor([True, True, False, True])
+    else:
+        inputs.num_draft_seqs = 3
     result, _ = asyncio.run(agent._prepare_dp_v1(inputs))
     assert result.dp_meta.dp_draft_num_tokens == [15] * 8

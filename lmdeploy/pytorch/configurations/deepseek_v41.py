@@ -7,7 +7,7 @@ from functools import partial
 import torch
 
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
+from lmdeploy.pytorch.config import ModelCapabilities, ModelConfig, StateCacheSpec
 from lmdeploy.pytorch.consts import (
     V4_PACKED_TOKEN_DIM,
     V41_BLOCK_SIZE,
@@ -360,6 +360,15 @@ class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
 
         config.check_env_func = _check_env_v41
         config.swa_alignment = V41_SWA_ALIGNMENT
+        config.capabilities = ModelCapabilities(
+            supports_mixed_prefill_decode=True,
+            default_mixed_prefill_decode=False,
+            supports_stateful_mixed_prefill_decode=True,
+            mixed_prefill_min_final_chunk_tokens=V41_WINDOW_SIZE,
+            mixed_prefill_chunk_alignment=V41_BLOCK_SIZE,
+            mixed_prefill_reference_tokens=3584,
+            mixed_prefill_sparse_kv_cap=4096,
+        )
         force_exact = bool(kwargs.get('enable_deterministic') or kwargs.get('enable_return_routed_experts')
                            or getattr(dist_config, 'enable_deterministic', False))
         cache_config = kwargs.get('cache_config')

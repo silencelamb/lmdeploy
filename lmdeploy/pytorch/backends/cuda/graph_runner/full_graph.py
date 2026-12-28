@@ -195,11 +195,14 @@ class CUDASingleGraphRunner:
         context._cudagraph_max_tokens = self.meta.max_tokens
         context._cudagraph_is_replay = bool(self._use_graph and self._graph is not None)
         # DP1 can still use DeepEP; keep dummy route masking dynamic during replay.
-        if context.dp_meta is not None or get_deepep_state().enabled():
+        valid = getattr(context, 'moe_valid_token_count', None)
+        if valid is not None or context.dp_meta is not None or get_deepep_state().enabled():
             if self._moe_valid_token_count is None:
                 self._moe_valid_token_count = torch.empty((), dtype=torch.int32, device=self.meta.device)
-            valid_tokens = 0 if context.is_dummy else kwargs['input_ids'].numel()
-            self._moe_valid_token_count.fill_(valid_tokens)
+            if valid is not None and valid is not self._moe_valid_token_count and not context.is_dummy:
+                self._moe_valid_token_count.copy_(valid)
+            else:
+                self._moe_valid_token_count.fill_(0 if context.is_dummy else kwargs['input_ids'].numel())
             context.moe_valid_token_count = self._moe_valid_token_count
         padded_kwargs = self.model.fill_buffers_cudagraph(self.meta, **kwargs)
         self.model.update_context_cudagraph(self.meta, context)

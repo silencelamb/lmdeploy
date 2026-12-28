@@ -179,8 +179,31 @@ class SpecModelAgent(BaseSpecModelAgent):
             # make dummy meta
             self.make_dummy_meta = self.inputs_strategy.create_make_dummy_meta(self.model_config)
 
+    def _check_block_draft_topology(self):
+        """Fail before entering incompatible expert collectives on a bundled draft."""
+        if not self.shares_target_weights:
+            return
+        target = self.dist_ctx.dist_config
+        draft = self.draft_dist_ctx.dist_config
+        if target.dp <= 1:
+            return
+        width = self.proposer.draft_query_len
+        geometry = (draft.dp, draft.attn_tp, draft.ep, draft.moe_tp, width)
+        expected = (target.dp, target.attn_tp, target.ep, target.moe_tp,
+                    self.specdecode_config.dspark.draft_query_len)
+        if dist.is_initialized():
+            group = self.dist_ctx.cpu_group
+            local = torch.tensor(geometry, dtype=torch.int64, device='cpu')
+            peers = local.new_empty((dist.get_world_size(group), len(geometry)))
+            dist.all_gather_into_tensor(peers.flatten(), local, group=group)
+            if not torch.equal(peers, local.expand_as(peers)):
+                raise ValueError('Block draft DP/EP topology or query width differs across ranks.')
+        if geometry != expected:
+            raise ValueError(f'Block draft topology {geometry} does not match target plan {expected}.')
+
     def build_model(self, empty_init: bool, target_model=None, build_model_ctx=None):
         """Build draft model."""
+        self._check_block_draft_topology()
         with self.draft_context():
             self.proposer.build_model(empty_init, target_model=target_model, build_model_ctx=build_model_ctx)
             from ..models.deepseek_v41.dspark import alloc_dspark_draft_probs_scratch
@@ -760,6 +783,15 @@ class SpecModelAgent(BaseSpecModelAgent):
                 and group is not None and draft.attn_tp_group.gpu_group is group
                 and group.size() == target.dist_config.attn_tp)
 
+    def prepare_mixed_verification(self, dense: ModelInputs, extra: ARSpecExtraInputs,
+                                   sampling: SamplingInputs) -> tuple[ModelInputs, ARSpecExtraInputs]:
+        """Pack only the retained decode rows. TP budget selection happens before target DP planning."""
+        av = getattr(self, 'adaptive_verification', None)
+        if av is None:
+            return dense, extra
+        return av.pack_verify_inputs(dense, extra, dist_ctx=self.dist_ctx,
+                                     slots_cpu=getattr(sampling, 'verification_slots_cpu', None))
+
     def _prepare_mixed_block_inputs(self, inputs, extra):
         """Context projection is local. Only the emitters participate in the shared query."""
         k = inputs.num_decode_seqs
@@ -769,7 +801,9 @@ class SpecModelAgent(BaseSpecModelAgent):
             if not final and getattr(self.proposer, 'skip_nonfinal_context', False):
                 cache = getattr(self, 'cache_config', None)
                 floor = getattr(cache, 'mixed_prefill_min_final_chunk_tokens', 0) or 128
-            view, spans = select_prompt_rows(inputs, decode_rows=k, final=final, skip_safe_tail=floor)
+            tail = getattr(self.proposer, 'context_window', 0)
+            view, spans = select_prompt_rows(inputs, decode_rows=k, final=final, skip_safe_tail=floor,
+                                             context_window=tail)
             if view is None:
                 return None, None
 
@@ -786,6 +820,7 @@ class SpecModelAgent(BaseSpecModelAgent):
 
         pending, features = select(False)
         if pending is not None:
+            features.context_lengths = pending.seq_length
             self.proposer.materialize_context(pending, features, self.cache_engine)
         emit, features = select(True)
         # Logical rejection counts include unverified drafts. Convert them
@@ -793,6 +828,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         physical = features.num_rejected_tokens.clone()
         physical[:k] -= self.num_spec_tokens + 1 - emit.seq_length[:k]
         features.context_lengths = emit.seq_length - physical
+        if extra.effective_accepted is not None:
+            features.context_lengths[:k] = extra.effective_accepted[:k]
         return emit, features
 
     def _build_warmup_dp_meta(self, inputs: ModelInputs):

@@ -6,7 +6,7 @@ import torch
 
 from ...model_inputs import ModelInputs
 from ...strategies.ar.model_inputs import select_prompt_rows
-from ...strategies.base.model_agent import ExtraInputs, StoppingCriteria
+from ...strategies.base.model_agent import ExtraInputs, StoppingCriteria, effective_accepted_lengths
 
 
 def _join_logprobs(decode, prefill, width):
@@ -62,24 +62,78 @@ class _MixedStepState:
             empty = inputs.input_ids.new_empty
             extra = ARSpecExtraInputs(next_token_ids=empty(k + f), last_token_indices=empty(k + f),
                                       output_token_ids=empty((k + f, width)), num_rejected_tokens=empty(k + f))
+
+        def stop_partitions():
+            flags, positions, criteria = [], [], []
+            for is_decode in (True, False):
+                if not is_decode and not f:
+                    break
+                rows = slice(k) if is_decode else slice(k, None)
+                stop = self.decode_stopping if is_decode else self.prefill_stopping
+                part = self.decode_dense if is_decode else select_prompt_rows(self.prefill_inputs)[0]
+                part_extra = extra.select_rows(rows)
+                if not is_decode:
+                    part_extra.output_token_ids = part_extra.output_token_ids[:, :1]
+                done, pos, updated = stop.step(extra.next_token_ids[rows], sampling.select_rows(rows).stop_words,
+                                               inputs=part, extra_inputs=part_extra)
+                flags.append(done)
+                positions.append(pos)
+                criteria.append(updated)
+            return torch.cat(flags), torch.cat(positions), criteria
+
+        # The existing TP packet carries both the rejection result and the
+        # leader's stopping decision. Never commit a provisional acceptance.
+        if agent.need_output:
+            stopped, extra.stop_pos, criteria = stop_partitions()
         with agent._broadcast_next_token(extra.next_token_ids, extra, enable=broadcast):
             pass
-        raw = getattr(agent.patched_model, 'get_model', lambda: agent.patched_model)()
-        commit = getattr(raw, 'commit_spec_state', None)
-        if commit is not None and self.decode_exec.state_offsets is not None:
-            commit(agent.state_cache_engine.named_state_caches, self.decode_exec.state_offsets,
-                   self.decode_exec.history_lengths, self.decode_exec.seq_length,
-                   width - extra.num_rejected_tokens[:k])
+        if not agent.need_output:
+            stopped, local_pos, criteria = stop_partitions()
+            if extra.stop_pos is None:
+                extra.stop_pos = local_pos
+        stop_pos = extra.stop_pos
+        decode_extra = extra.select_rows(slice(k))
+        raw = (width - decode_extra.num_rejected_tokens).clamp_min(0)
+        accepted = effective_accepted_lengths(torch.minimum(raw, self.decode_exec.seq_length), stop_pos[:k])
+        committed = False
+        swa = getattr(agent.cache_config, 'swa_alignment', 0)
+        if self.decode_exec.state_offsets is not None:
+            if swa:
+                committed = agent._commit_swa_decode(self.decode_exec, decode_extra)
+                accepted = decode_extra.effective_accepted
+                extra.swa_stopped = torch.cat((decode_extra.swa_stopped, stop_pos[k:] >= 0))
+            else:
+                committed = agent._commit_accepted_state(self.decode_exec, decode_extra, accepted)
+        extra.effective_accepted = torch.cat((accepted, accepted.new_ones(f)))
+        extra.target_state_committed = committed
+        # Old proposal buffers have now been consumed by verification.
+        # Draft materialization reads only the accepted physical prefix.
         extra.target_hidden_states = output['hidden_states']
         extra.target_position_ids = output.get('position_ids')
         extra.target_inputs_embeds = output.get('target_inputs_embeds')
+        decision = extra
         extra = await agent.spec_agent.async_model_forward(inputs, extra, sampling)
+        extra.stop_pos = stop_pos
+        extra.effective_accepted = decision.effective_accepted
+        extra.swa_stopped = decision.swa_stopped
+        extra.target_state_committed = committed
+        av = getattr(agent.spec_agent, 'adaptive_verification', None)
+        if av is not None and agent.need_output:
+            emit, _ = select_prompt_rows(inputs, decode_rows=k)
+            av.record_confidences(extra.draft_confidences, emit.state_offsets,
+                                  slots_cpu=agent._av_decode_slots_cpu)
         if extra.output_draft_token_ids is None:
             # A proposer-less TP follower participates in the post broadcast.
             extra.output_draft_token_ids = inputs.input_ids.new_empty((k + f, width - 1))
         with agent.spec_agent.post_broadcast(extra, agent.dist_ctx, broadcast):
             pass
-        return extra.next_token_ids, extra.output_token_ids, extra.logprobs, extra
+        if swa:
+            columns = torch.arange(width, device=logits.device)
+            mask = columns >= extra.effective_accepted[:, None]
+            extra.output_token_ids = extra.output_token_ids.masked_fill(mask, -1)
+            if extra.logprobs is not None:
+                extra.logprobs.mask_invalid_(mask.flatten())
+        return extra.next_token_ids, extra.output_token_ids, extra.logprobs, extra, stopped, stop_pos, criteria
 
     async def finish(self, agent, inputs, output, sampling, broadcast, routes):
         from .agent import BatchedOutputs
@@ -89,7 +143,10 @@ class _MixedStepState:
         logits = output['logits'][0]
         stopped, positions = [], []
         if spec:
-            anchors, tokens, logprobs, extra = await self._verify(agent, inputs, output, sampling, broadcast)
+            anchors, tokens, logprobs, extra, flags, pos, criteria = await self._verify(
+                agent, inputs, output, sampling, broadcast)
+            stopped.append(flags)
+            positions.append(pos)
         else:
             extra = self.decode_extra
             logprobs = None
@@ -99,6 +156,8 @@ class _MixedStepState:
                 anchors = inputs.input_ids.new_empty(sampling.batch_size)
             with agent._broadcast_next_token(anchors, extra, enable=broadcast):
                 pass
+            if getattr(agent.cache_config, 'swa_alignment', 0):
+                agent._commit_swa_decode(self.decode_exec, extra)
             tokens = anchors
             emit_stop = self.decode_stopping
             if layout.final_rows:
@@ -123,16 +182,15 @@ class _MixedStepState:
             part_meta = metas[:k] if is_decode else [metas[k + i] for i in layout.final_rows]
             policy = sampling.select_rows(rows)
             if spec:
-                stop = self.decode_stopping if is_decode else self.prefill_stopping
+                stop = criteria[0 if is_decode else 1]
                 part_extra = extra.select_rows(rows)
                 if not is_decode:
                     part_extra.output_token_ids = part_extra.output_token_ids[:, :1]
-                flags, pos, stop = stop.step(anchors[rows], policy.stop_words, inputs=part, extra_inputs=part_extra)
-                stopped.append(flags)
-                positions.append(pos)
             else:
                 stop = emit_stop.select_rows(rows)
-                part_extra = extra
+                part_extra = extra if is_decode else self.prefill_extra
+                if not is_decode and getattr(agent.cache_config, 'swa_alignment', 0):
+                    part_extra.swa_stopped = flags[rows]
             commit = agent.step_inputs.step_decode if is_decode else agent.step_inputs.merge_prefill
             commit(part, part_extra, stop, policy.get_delta(), anchors[rows], part_meta,
                    agent.agent_strategy.make_extra_outputs(part_extra))
@@ -140,4 +198,6 @@ class _MixedStepState:
         if agent.need_output:
             return BatchedOutputs(next_token_ids=tokens, stopped=torch.cat(stopped), stop_pos=torch.cat(positions),
                                   logprobs=logprobs, model_metas=metas, all_routed_experts=routes,
+                                  target_state_committed=spec and extra.target_state_committed,
+                                  spec_state_committed=spec and extra.target_state_committed,
                                   extra_outputs=agent.agent_strategy.make_extra_outputs(extra))

@@ -1484,6 +1484,7 @@ class BaseModelAgent:
                 self._chunk_model_metas[key] = metas[j]
 
     def _prepare_inputs_mixed(self, prefill_inputs, delta, sampling_inputs, stopping_criteria, extra_inputs):
+        self._reindex_av_slots(delta)
         self.step_inputs.apply_delta(delta)
         dense = self.step_inputs.model_inputs
         k = prefill_inputs.num_decode_seqs
@@ -1492,7 +1493,10 @@ class BaseModelAgent:
         decode, extra = dense, self.step_inputs.extra_inputs
         prepare = getattr(self.spec_agent, 'prepare_mixed_verification', None)
         if prepare is not None:
-            decode, extra = prepare(dense, extra, sampling_inputs.select_rows(slice(k)))
+            policy = sampling_inputs.select_rows(slice(k))
+            if getattr(self.spec_agent, 'adaptive_verification', None) is not None:
+                policy.verification_slots_cpu = self._av_decode_slots_cpu
+            decode, extra = prepare(dense, extra, policy)
         inputs = pack_mixed_model_inputs(decode, prefill_inputs)
         state = _MixedStepState(dense, decode, extra, self.step_inputs.stopping_criteria,
                                 prefill_inputs, extra_inputs, stopping_criteria)
@@ -1588,7 +1592,7 @@ class BaseModelAgent:
             return inputs, extra_inputs, stopping_criteria, None, next_token_ids, None
 
         av = getattr(self.spec_agent, 'adaptive_verification', None)
-        if av is not None:
+        if av is not None and inputs.draft_batch_size():
             av.record_confidences(getattr(extra_inputs, 'draft_confidences', None), inputs.state_offsets,
                                   slots_cpu=av_slots_cpu)
 
@@ -1909,6 +1913,15 @@ class BaseModelAgent:
         mixed = None
         if inputs is not None and not inputs.is_dummy and getattr(inputs, 'is_mixed_batch', False):
             inputs, mixed = self._prepare_inputs_mixed(inputs, delta, sampling_inputs, stopping_criteria, extra_inputs)
+            av = getattr(self.spec_agent, 'adaptive_verification', None)
+            if av is not None and inputs.prefill_layout.final_rows:
+                slots = _av_prefill_slots_cpu
+                if slots is None or self._av_decode_slots_cpu is None:
+                    self._av_decode_slots_cpu = None
+                else:
+                    final_slots = slots[list(inputs.prefill_layout.final_rows)]
+                    av.reset_slots(final_slots)
+                    self._av_decode_slots_cpu = np.concatenate((self._av_decode_slots_cpu, final_slots))
         elif inputs is None:
             # decoding step, update prev_inputs with delta
             need_update_inputs = True
@@ -1926,7 +1939,8 @@ class BaseModelAgent:
         elif not inputs.is_dummy:
             # prefill step
             av_prefill = getattr(getattr(self, 'spec_agent', None), 'adaptive_verification', None)
-            if av_prefill is not None and not inputs.is_decoding and _av_prefill_slots_cpu is not None:
+            if (av_prefill is not None and not inputs.is_decoding and _av_prefill_slots_cpu is not None
+                    and inputs.draft_batch_size()):
                 av_prefill.reset_slots(_av_prefill_slots_cpu)
             if delta is not None and self.step_inputs.model_inputs is not None:
                 self._reindex_av_slots(delta)
@@ -2150,7 +2164,7 @@ class BaseModelAgent:
                     av_slots_cpu=publication_slots,
                 ))
 
-        if getattr(getattr(self, 'cache_config', None), 'swa_alignment', 0):
+        if mixed is None and getattr(getattr(self, 'cache_config', None), 'swa_alignment', 0):
             if not inputs.is_decoding or not self.spec_agent.is_enabled():
                 self._commit_swa_decode(inputs, extra_inputs, batched_output)
             elif batched_output is not None and not inputs.is_dummy:

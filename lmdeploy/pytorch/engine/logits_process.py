@@ -250,6 +250,8 @@ class SamplingInputs:
     # for repetition_penalty and ngram
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
+    # Worker-local slot mirror for host budget selection, never derived from CUDA IDs.
+    verification_slots_cpu: np.ndarray | None = None
 
     # n gram
     repetition_ngram_size: torch.Tensor | None = None
@@ -321,6 +323,7 @@ class SamplingInputs:
             top_k = result.top_k.tolist()
             result.max_top_k = max(top_k) if min(top_k) > 0 else 0
             result.has_greedy = 1 in top_k
+            result.has_random_top_k = max(top_k) > 1
         if host and result.top_p is not None and not result.top_p.is_cuda:
             result.min_top_p = result.top_p.min().item()
         if host and result.repetition_ngram_size is not None and not result.repetition_ngram_size.is_cuda:
@@ -334,6 +337,12 @@ class SamplingInputs:
             old = getattr(delta, f.name)
             if old is None:
                 continue
+            if f.name == 'max_ignore_eos':
+                self.max_ignore_eos = max(old, self.max_ignore_eos or 0)
+                self.has_ignore_eos = self.max_ignore_eos > 0
+                continue
+            if f.name == 'ngram_window':
+                continue  # Retention bound, not a per-request tensor.
             fresh = getattr(self, f.name)
             if old.size(0) != k or not 0 <= k <= self.batch_size:
                 raise ValueError('Invalid decode sampling row count.')
@@ -341,7 +350,7 @@ class SamplingInputs:
                 tail = old.new_full((self.batch_size - k, *old.shape[1:]), -1)
             else:
                 tail = fresh[k:]
-            if f.name == 'all_ids':
+            if f.name in ('all_ids', 'generated_ids'):
                 width = max(old.size(1), tail.size(1))
                 old = torch.nn.functional.pad(old, (0, width - old.size(1)), value=-1)
                 tail = torch.nn.functional.pad(tail, (0, width - tail.size(1)), value=-1)
