@@ -2771,7 +2771,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._uncommitted_online_update: bool = False
         self._online_update_aborted = False
         self._online_update_tx_id = 0
-        self._pre_update_tx_id = 0
+        self._committed_online_tx_id = 0
         self._decoder_swa_valid_floor: torch.Tensor | None = None
         self._has_any_skipped_decoder_swa = False
         self._external_weights_ctx: dict[str, Any] | None = None
@@ -3006,8 +3006,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             self._online_engram_touched_layers.clear()
             self._wrote_weights_in_update = False
             self._uncommitted_online_update = True
-            self._pre_update_tx_id = self._online_update_tx_id
-            self._online_update_tx_id += 1
+            self._online_update_tx_id = getattr(self, '_committed_online_tx_id', 0) + 1
             self._online_capabilities_synced = False
             if not self._online_update_aborted:
                 self._online_update_touched_moe_layers.clear()
@@ -3025,6 +3024,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     def commit_weight_update(self) -> None:
         """A global commit makes the current manifest authoritative."""
+        self._committed_online_tx_id = getattr(self, '_committed_online_tx_id', 0) + 1
+        self._online_update_tx_id = self._committed_online_tx_id
+        self._in_online_weight_update = False
         self._last_update_touched_moe_layers.clear()
         getattr(self, '_last_update_touched_engram_layers', set()).clear()
         self._uncommitted_online_update = False
@@ -3036,15 +3038,15 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     def abort_weight_update(self, *, force: bool | None = None) -> None:
         """Preserve an untouched model on validation errors, invalidate in-place writes."""
+        committed_tx = getattr(self, '_committed_online_tx_id', None)
+        if committed_tx is not None:
+            self._online_update_tx_id = committed_tx
         self._clear_online_fp8_pairs()
         self._load_buffers.clear()
         online_engram = getattr(self, '_online_update_touched_engram_layers', None)
         last_engram = getattr(self, '_last_update_touched_engram_layers', None)
         if force is not True and not self._uncommitted_online_update and not self._in_online_weight_update:
             return
-        if (self._uncommitted_online_update and not force and not self._wrote_weights_in_update
-                and not self._initial_load_completed_this_update):
-            self._online_update_tx_id = getattr(self, '_pre_update_tx_id', self._online_update_tx_id)
         self._uncommitted_online_update = False
         if force is False and not self._wrote_weights_in_update and not self._initial_load_completed_this_update:
             self._in_online_weight_update = False
