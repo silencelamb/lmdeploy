@@ -3851,8 +3851,10 @@ def test_p1_s1_b_non_store_graph_refresh_failure_skips_commit_on_all_ranks(tmp_p
     )
 
 
-def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
+@pytest.mark.parametrize('av', [False, True])
+def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle(av):
     """P1-S1-DP-SLEEP: DP>1 sleep() must not circular-deadlock waiting for _step_idle while parked on to_wakeup."""
+    import weakref
     from unittest.mock import patch
 
     from lmdeploy.pytorch.config import DistConfig
@@ -3892,7 +3894,12 @@ def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
         agent.spec_agent = SimpleNamespace(get_model=lambda: None, on_sleep=lambda level: None)
         agent.all_context = nullcontext
 
-        async def _prepare_dp_v1(_inputs):
+        if av:
+            agent.spec_agent.adaptive_verification = SimpleNamespace(max_width=6)
+            agent._av_decode_slots_cpu = None
+
+        async def _prepare_dp_v1(_inputs, waiting, must, **kwargs):
+            assert not waiting and not must
             while not agent.state.is_sleeping:
                 await asyncio.sleep(0.005)
             return None, True
@@ -3900,10 +3907,15 @@ def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
         agent._prepare_dp_v1 = _prepare_dp_v1
         dummy_inputs = SimpleNamespace(is_dummy=True, is_decoding=True, ssm_state_meta=None)
 
+        dummy = torch.tensor([0])
+        ref = weakref.ref(dummy)
+        step = agent._async_step(inputs=dummy_inputs, extra_inputs=dummy)
+        del dummy
+
         async def _step_loop():
             agent._step_idle.clear()
             try:
-                await agent._async_step(inputs=dummy_inputs)
+                await step
             finally:
                 agent._step_idle.set()
 
@@ -3919,6 +3931,7 @@ def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
             await asyncio.sleep(0.01)
             await asyncio.wait_for(agent.sleep(level=1), timeout=5.0)
             assert not agent.state.to_sleep.is_set() and agent._step_idle.is_set()
+            assert ref() is None
             agent.state.to_wakeup.set()
             await asyncio.wait_for(loop_task, timeout=5.0)
 

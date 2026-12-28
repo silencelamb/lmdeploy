@@ -2926,3 +2926,25 @@ def test_v41_moe_dp_replay_padding_cpu(monkeypatch, backend, rows):
     moe = model.V41MoE(None, 20, args, torch.float32, 'cpu')
     x = torch.randn(1, 6, 4)
     torch.testing.assert_close(moe(x), x)
+
+
+@pytest.mark.parametrize('rows, valid, expected', [(1, 0, [0, None, None]), (7, 5, [4, 1, None]), (7, 7, [4, 3, None])])
+def test_mega_moe_chunk_local_valid_count_cpu(monkeypatch, rows, valid, expected):
+    from lmdeploy.pytorch.backends.cuda.moe import v41_mega_moe_fp4 as mega
+
+    ctx = SimpleNamespace(is_dummy=False, moe_valid_token_count=torch.tensor(valid, dtype=torch.int32),
+                          dp_meta=SimpleNamespace(dp_token_counts=(rows, 9)))
+    monkeypatch.setattr(mega, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    seen = []
+
+    def chunk(hidden, *args, valid_count, is_dummy, **kwargs):
+        assert is_dummy == (hidden.size(0) == 0)
+        seen.append(valid_count)
+        return hidden
+
+    runner = SimpleNamespace(workspace=SimpleNamespace(num_max_tokens_per_rank=4), dp_size=2,
+                             prefill_runner=None, hidden_size=8, _run_chunk=chunk)
+    mega.Sm90V41FP4MegaMoE.forward(runner, torch.zeros(rows, 8), torch.ones(rows, 1),
+                                   torch.zeros(rows, 1, dtype=torch.int32), None, None)
+    assert [v.item() if v is not None else None for v in seen] == expected
+    assert ctx.moe_valid_token_count.item() == valid

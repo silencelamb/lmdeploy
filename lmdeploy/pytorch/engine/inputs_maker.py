@@ -197,7 +197,9 @@ class InputsMakerConfig(MixedPrefillConfig):
                                          and getattr(cache_config, 'device_type', 'cuda') == 'cuda'),
             max_mixed_prefill_tokens=getattr(cache_config, 'max_mixed_prefill_tokens', 0),
             mixed_prefill_target_step_ms=getattr(cache_config, 'mixed_prefill_target_step_ms', 16.0),
-            mixed_prefill_min_final_chunk_tokens=capabilities.mixed_prefill_min_final_chunk_tokens,
+            mixed_prefill_min_final_chunk_tokens=(
+                0 if getattr(cache_config, 'swa_alignment', 0) > 0 and not getattr(cache_config, 'bounded_swa', False)
+                else capabilities.mixed_prefill_min_final_chunk_tokens),
             mixed_prefill_chunk_alignment=capabilities.mixed_prefill_chunk_alignment,
             enable_microbatch=getattr(engine.dist_config, 'enable_microbatch', False),
             model_paradigm=getattr(model_config, 'model_paradigm', 'ar'),
@@ -634,14 +636,19 @@ class _ForwardInputsTask:
             elif live:
                 self._try_decode()
             return True
-        if (not has_room and queue and not (live and maker._dp_mixed_phase_deferred())
-                and (queue.deferred_waiter is not None or maker._delayer_should_release()
-                     or maker._zero_budget_rounds >= cfg.prefill_interval)
-                and (self.state.prefill or maker._last_forward_kind == 'decode'
-                     or maker._delayer_should_release())):
-            if self._drain_mixed_chunk():
-                maker._zero_budget_rounds = 0
-                return True
+        if not has_room and has_slot and not (live and maker._dp_mixed_phase_deferred()):
+            release = maker._delayer_should_release()
+            due = release or queue.deferred_waiter is not None or maker._zero_budget_rounds >= cfg.prefill_interval
+            if due and (self.state.prefill or maker._last_forward_kind == 'decode' or release):
+                # Decide before reserving decode blocks. A saturated verifier
+                # can only release a new waiter on a standalone prefill turn.
+                if not queue and waiting:
+                    maker._zero_budget_rounds = 0
+                    self.state.prefill = True
+                    return False
+                if queue and self._drain_mixed_chunk():
+                    maker._zero_budget_rounds = 0
+                    return True
         if not live:
             self.state.prefill = True
             if queue:

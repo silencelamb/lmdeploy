@@ -616,7 +616,7 @@ def test_proposerless_follower_uses_resolved_query_width():
     assert agent.get_planned_draft_num_tokens(_dense(2, 4)) == 6
 
 
-@pytest.mark.parametrize('kind', ['mixed', 'nonfinal', 'dummy', 'decode'])
+@pytest.mark.parametrize('kind', ['mixed', 'nonfinal', 'dummy', 'decode', 'microbatch'])
 def test_dp8_metadata_and_query_plan(monkeypatch, kind):
     from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta, GatheredDPForwardMeta
     from lmdeploy.pytorch.model_inputs import DPMeta
@@ -628,7 +628,7 @@ def test_dp8_metadata_and_query_plan(monkeypatch, kind):
     rows[-1].kv_token_limit = 8
     if kind == 'mixed':
         inputs = pack_mixed_model_inputs(_dense(1, 4), maker.create_mixed_prefill_inputs(rows, 1))
-    elif kind == 'nonfinal':
+    elif kind in ('nonfinal', 'microbatch'):
         inputs = maker.create_mixed_prefill_inputs(rows[-1:], 0)
         inputs.is_chunk = True
     else:
@@ -638,13 +638,16 @@ def test_dp8_metadata_and_query_plan(monkeypatch, kind):
     agent = object.__new__(worker.BaseModelAgent)
     agent.rank = 0
     agent.cache_config = NS(enable_mixed_prefill_decode=True)
-    agent.enable_microbatch = False
+    agent.enable_microbatch = kind == 'microbatch'
+    agent.enable_microbatch_prefill_batchsize_threshold = 1
+    agent.enable_microbatch_prefill_token_threshold = 1
     agent.state = NS(is_sleeping=False)
     agent.dist_config = NS(world_size=8)
     agent.dist_ctx = NS(cpu_group=None)
     agent._dp_schedule_round = 0
     graph = NS(padding_batch_size=None)
-    raw = NS(get_post_cut_num_tokens=Mock(return_value=7 if kind == 'mixed' else inputs.input_ids.numel()),
+    planned = 7 if kind in ('mixed', 'microbatch') else inputs.input_ids.numel()
+    raw = NS(get_post_cut_num_tokens=Mock(return_value=planned),
              prepare_mixed_dp_meta=Mock())
     agent.patched_model = NS(update_inputs=lambda inputs: inputs, get_model=lambda: raw, get_meta=lambda: graph)
     spec = object.__new__(BaseSpecModelAgent)
@@ -653,9 +656,10 @@ def test_dp8_metadata_and_query_plan(monkeypatch, kind):
     spec.method = 'dflash'
     spec.num_spec_tokens = 3
     spec.proposer = NS(draft_query_len=3)
-    schema = dict(is_spec_enabled=True, is_microbatch_enabled=False, is_block_spec_enabled=True, is_mixed_enabled=True)
+    schema = dict(is_spec_enabled=True, is_microbatch_enabled=agent.enable_microbatch,
+                  is_block_spec_enabled=True, is_mixed_enabled=True)
     peers = DPForwardMeta(True, False, 12, False, 3, 48, draft_num_tokens=9, block_query_ready=True,
-                          post_cut_num_tokens=12, num_decode_seqs=3)
+                          post_cut_num_tokens=12, num_decode_seqs=3, enable_microbatch=agent.enable_microbatch)
     captured = []
 
     class Gather:
@@ -679,7 +683,8 @@ def test_dp8_metadata_and_query_plan(monkeypatch, kind):
     assert gathered.any_mixed_batch == (kind == 'mixed')
     assert meta.dp_is_mixed_batch == (kind == 'mixed')
     assert meta.dp_is_decoding == (kind in ('decode', 'dummy'))
-    assert meta.dp_post_cut_num_tokens == (raw.get_post_cut_num_tokens.return_value,) + (12,) * 7
+    expected = inputs.input_ids.numel() if kind == 'microbatch' else planned
+    assert meta.dp_post_cut_num_tokens == (expected,) + (12,) * 7
     k = int(kind in ('mixed', 'decode'))
     f = int(kind == 'mixed')
     assert meta.dp_num_decode_seqs == (k,) + (3,) * 7
@@ -1953,3 +1958,25 @@ def test_dp_prefill_period_aligns_mixed_admission_and_bounds_deferral():
             break
     else:
         pytest.fail('Mixed prefill starved beyond dp_prefill_period bound')
+
+
+@pytest.mark.parametrize('delayer', [True, False])
+def test_saturated_mixed_releases_standalone_waiter_before_decode_admission(delayer):
+    maker, _, _ = _maker(True, budget=0, max_batches=64, limit=128)
+    maker.config.enable_prefill_delayer = delayer
+    maker.config.dp = 2
+    maker.config.prefill_interval = 2
+    _start(maker, 32)
+    waiter = _add(maker, 100, 4)
+    maker.observe_dp_round(3, target_round=5)
+    maker._zero_budget_rounds = 0 if delayer else 1
+    held = maker._make_forward_inputs(False)
+    assert held['inputs'] is None and held['delta'] is not None
+    _dispatch(maker, held)
+    maker._last_forward_kind = 'decode'
+    maker.observe_dp_round(4, target_round=5)
+    assert maker._delayer_should_release() is delayer
+    maker.create_model_inputs_delta = Mock(side_effect=AssertionError('double admission'))
+    released = maker._make_forward_inputs(maker.do_prefill() if delayer else False)
+    assert released['running'] == [waiter] and not released['inputs'].is_mixed_batch
+    assert maker._zero_budget_rounds == 0

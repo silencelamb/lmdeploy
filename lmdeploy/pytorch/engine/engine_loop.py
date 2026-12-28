@@ -791,11 +791,12 @@ class EngineLoop:
             hot_cap = getattr(getattr(hot, 'index', None), 'capacity', 0)
             hot_active = isinstance(hot_cap, int) and hot_cap > 0
             protect = False
-            if hot_active and model_inputs is None and delta is not None:
+            if hot_active and delta is not None:
+                k = len(running) if model_inputs is None else model_inputs.num_decode_seqs
                 align = self.scheduler.cache_config.swa_alignment
                 protect = any(seq.prefix_cache.swa_replica_step > seq.prefix_cache.swa_committed_step
                               and seq.num_history_ids % align + 2 * delta.max_q_seqlen >= align
-                              for seq in running)
+                              for seq in running[:k])
             forward_inputs, next_running = (None, None) if protect else await self._prefetch_next_inputs()
             if receipt is not None:
                 await asyncio.shield(receipt)

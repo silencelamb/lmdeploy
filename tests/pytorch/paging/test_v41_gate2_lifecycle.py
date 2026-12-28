@@ -35,7 +35,8 @@ def _maker(scheduler):
 
 
 def _prefill(maker, seq):
-    inputs = SimpleNamespace(is_dummy=False, is_chunk=False, is_first_chunk=True, is_last_chunk=True,
+    inputs = SimpleNamespace(is_dummy=False, is_decoding=False, is_chunk=False, is_first_chunk=True,
+                             is_last_chunk=True,
                              seq_length=torch.tensor([seq.num_token_ids]), swa_seed_replica=False,
                              log_info=lambda: 'test prefill')
     maker._set_swa_prefill(inputs, [seq])
@@ -1424,3 +1425,55 @@ def test_live_dp_reject_drains_only_trainer_group(monkeypatch):
     worker._load_updated_weight_bucket.assert_not_called()
     assert worker.get_weight_update_state() == (False, 0, None)
     assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+
+
+@pytest.mark.parametrize('crossing_row', [0, 1])
+def test_mixed_hot_prefetch_guards_only_decode_prefix(crossing_row):
+    events = []
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.scheduler = SimpleNamespace(hot_swa=SimpleNamespace(index=SimpleNamespace(capacity=1)),
+                                     cache_config=SimpleNamespace(swa_alignment=128))
+    loop.inputs_maker = loop.state_checkpoints = Mock()
+    loop._finish_forward_output = Mock(return_value=None)
+    loop._prefetch_next_inputs = AsyncMock(side_effect=lambda: (events.append('prefetch'), None))
+    loop.executor = SimpleNamespace(get_output_async=AsyncMock(side_effect=lambda: events.append('output')))
+    rows = [SimpleNamespace(num_history_ids=116 if i == crossing_row else 0,
+                            prefix_cache=SimpleNamespace(swa_replica_step=128, swa_committed_step=0,
+                                                         swa_inflight_tokens=6)) for i in range(2)]
+    packet = dict(inputs=SimpleNamespace(num_decode_seqs=1, is_mixed_batch=True, ssm_prefill_meta=None),
+                  delta=SimpleNamespace(max_q_seqlen=6, ssm_checkpoint_state_ids=None), cache_inputs=None)
+    asyncio.run(loop._main_loop_get_outputs(rows, packet))
+    assert events == (['output', 'prefetch'] if crossing_row == 0 else ['prefetch', 'output'])
+    assert [row.prefix_cache.swa_inflight_tokens for row in rows] == [0, 6]
+
+
+def test_ipc_inline_disconnect_rolls_back_hot_dispatch(monkeypatch):
+    import socket
+
+    from lmdeploy.pytorch.engine.executor.ray_local_ipc import LocalIPCServer, _AsyncSeqPacketChannel
+
+    scheduler = _scheduler()
+    maker = _maker(scheduler)
+    hot = scheduler.hot_swa
+    seq = scheduler.add_session(1).add_sequence(range(160))
+    scheduler.schedule(is_prefill=True)
+    _queue_prefill(maker, seq, _inputs(scheduler, seq))
+    server = LocalIPCServer(1)
+    sock, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    peer.close()
+    server._channels[0] = _AsyncSeqPacketChannel(sock, Mock(), lambda exc: server._on_channel_error(0, exc))
+    monkeypatch.setattr(hot, 'rollback_dispatch', Mock(wraps=hot.rollback_dispatch))
+    monkeypatch.setattr(hot, 'dispatched', Mock(wraps=hot.dispatched))
+    maker.executor.may_partially_submit = True
+    maker.executor.forward_async = AsyncMock(side_effect=server.send_all)
+    try:
+        with pytest.raises(RuntimeError, match='disconnected'):
+            asyncio.run(maker._send_next_inputs_impl())
+        hot.dispatched.assert_not_called()
+        assert hot.rollback_dispatch.call_args.kwargs['uncertain'] is True
+        assert hot.rollback_dispatch.call_args.args[0] and hot.retained
+    finally:
+        server.close()
+        scheduler.end_session(1)
+        scheduler.finish_kv_transfers_after_worker_drain()
+        scheduler.shutdown()

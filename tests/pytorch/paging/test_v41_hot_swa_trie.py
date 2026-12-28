@@ -258,3 +258,51 @@ def test_ragged_host_prefill_metadata():
     assert packet.swa_sum_uncompressed_kv == 128 + 200 + 256
     assert packet.swa_q_lengths == (128, 200, 256)
     assert not packet.swa_force_exact
+
+
+def test_pinned_hot_leaf_is_not_reclaimable():
+    scheduler = _scheduler()
+    try:
+        _, leaf = _seed(scheduler, length=128, hot_step=128)
+        trie = scheduler.block_trie
+        slot = scheduler.hot_swa.index.lookup(leaf)
+        assert slot is not None and not trie.has_evictable_blocks()
+        assert trie.evict(1) == 0
+        scheduler.hot_swa.index.unpin(slot)
+        assert trie.has_evictable_blocks() and trie.evict(1) == 1
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize('policy, floor', [('exact', 0), (ALWAYS, 128)])
+def test_effective_checkpoint_tail_floor(policy, floor):
+    from lmdeploy.pytorch.config import ModelCapabilities
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerConfig
+    from lmdeploy.pytorch.long_context import plan_long_context_chunk
+
+    caps = ModelCapabilities(mixed_prefill_min_final_chunk_tokens=128)
+    cache = CacheConfig(4, 64, 0, 64, states_shapes=[((4,), torch.float32)], num_state_caches=8,
+                        enable_prefix_caching=True, prefill_save_alignment=128, prefill_save_last_only=True,
+                        swa_recovery_policy=policy)
+    cache.resolve_mixed(caps, explicit=True)
+    update_cache_config(cache)
+    assert cache.mixed_prefill_min_final_chunk_tokens == floor
+    # A late capability resolution must not reintroduce a tail restriction on exact exports.
+    cache.resolve_mixed(caps, explicit=True)
+    scheduler = Scheduler(SchedulerConfig(4, 2048), cache, seq_meta=SequenceMeta(64, strategy=ARSequenceStrategy()))
+    try:
+        model = SimpleNamespace(capabilities=caps, use_mrope=False, enable_replayssm=False)
+        engine = SimpleNamespace(cache_config=cache, engine_config=SimpleNamespace(prefill_interval=16),
+                                 model_config=model,
+                                 misc_config=SimpleNamespace(enable_chunked_prefill=False),
+                                 dist_config=SimpleNamespace(dp=1), specdecode_config=None)
+        cfg = InputsMakerConfig.from_engine(engine)
+        tail = cfg.mixed_prefill_min_final_chunk_tokens
+        assert tail == scheduler.seq_meta.mixed_prefill_min_final_chunk_tokens == floor
+        if policy == 'exact':
+            for length in (160, 288, 1056):
+                seq = scheduler.add_session(length).add_sequence(range(length))
+                plan = plan_long_context_chunk(seq, 2048, min_final_chunk_tokens=tail)
+                assert (plan.chunk_size, plan.checkpoint_step) == (length, length - 32)
+    finally:
+        scheduler.shutdown()

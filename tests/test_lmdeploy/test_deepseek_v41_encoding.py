@@ -1939,7 +1939,7 @@ def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -
         model._attn_metadata_cls,
         'from_step_context',
         staticmethod(
-            lambda *a, **kw: SimpleNamespace(
+            lambda *a, **kw: model._attn_metadata_cls(
                 is_decoding=True,
                 max_q_seqlen=4,
                 start_pos=torch.tensor([10], dtype=torch.int32),
@@ -2029,7 +2029,7 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
         model._attn_metadata_cls,
         'from_step_context',
         staticmethod(
-            lambda *a, **kw: SimpleNamespace(
+            lambda *a, **kw: model._attn_metadata_cls(
                 is_decoding=True,
                 max_q_seqlen=1,
                 start_pos=torch.tensor([0], dtype=torch.int32),

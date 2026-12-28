@@ -29,11 +29,12 @@ def test_model_device_independence_and_cached_dispatch():
     )
     for expected in ('model.py', 'engram.py', 'dspark.py', 'dspark_av.py', 'dspark_sampling.py', 'dspark_config.py'):
         assert (root / expected).is_file(), expected
-    for path in root.rglob('*.py'):
+    nn = root.parents[1] / 'nn'
+    for path in (*root.rglob('*.py'), nn / 'activation.py', nn / 'hc_prepost.py', nn / 'multinomial_sampling.py'):
         source = path.read_text()
         assert not forbidden.search(source), path
         for fn in ast.walk(ast.parse(source)):
-            if not isinstance(fn, ast.FunctionDef) or fn.name == '__init__':
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.name == '__init__':
                 continue
             for call in ast.walk(fn):
                 if isinstance(call, ast.Call):
@@ -382,6 +383,9 @@ def test_dspark_model_caches_ops_without_altering_module_hierarchy():
 
 
 def test_multinomial_sampling_caches_impl_per_backend(monkeypatch):
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
     from lmdeploy.pytorch.nn import multinomial_sampling as ms_mod
 
     builds = 0
@@ -402,12 +406,15 @@ def test_multinomial_sampling_caches_impl_per_backend(monkeypatch):
             builds += 1
             return _FakeImpl()
 
-    monkeypatch.setattr(ms_mod, 'get_backend', lambda: _FakeBackend)
-    try:
-        scores = torch.ones((2, 4))
-        seeds = torch.zeros(2, dtype=torch.long)
-        ms_mod.multinomial_sampling(scores, seeds, seeds)
-        ms_mod.multinomial_sampling(scores, seeds, seeds)
-        assert builds == 1 and calls == 2
-    finally:
-        ms_mod._MULTINOMIAL_SAMPLING_IMPL_CACHE.pop(_FakeBackend, None)
+    class _SecondBackend(_FakeBackend):
+        pass
+
+    lookup = Mock(side_effect=[_FakeBackend, _SecondBackend])
+    monkeypatch.setattr(ms_mod, 'get_backend', lookup)
+    monkeypatch.setattr(ms_mod, '_MULTINOMIAL_SAMPLING_IMPL_CACHE', {})
+    scores = torch.ones((2, 4))
+    seeds = torch.zeros(2, dtype=torch.long)
+    for device_type in ('cuda', 'cuda', 'ascend', 'cuda'):
+        with get_device_manager().context(DeviceContext(device_type)):
+            ms_mod.multinomial_sampling(scores, seeds, seeds)
+    assert lookup.call_count == builds == 2 and calls == 4

@@ -3645,8 +3645,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         cg = (group_ok and not tail_lora and not self.enable_deterministic
               and self._local_replay_cg_capable(num_tokens=192))
         live = os.getenv('LMDEPLOY_V41_REPLAY_CG_LIVE_CAPTURE', '0') == '1'
-        placeholder_ok = (os.getenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1').strip().lower()
-                          not in ('0', 'off', 'false', 'no'))
+        placeholder_ok = DeepseekV41ForCausalLM._placeholder_env_enabled()
         min_dropped = max(int(envs.v41_decoder_replay_min_dropped), 1)
         # A different MQA dispatch path can also imply a different gather sequence.
         device = self.layers[0].hc_attn_fn.device if self.layers else self.device
@@ -3776,14 +3775,21 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         return True
 
     @staticmethod
+    def _placeholder_env_enabled():
+        value = os.getenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1')
+        return value.strip().lower() not in ('0', 'off', 'false', 'no')
+
+    def _allow_nonfinal_placeholder(self):
+        enabled = getattr(self, '_synced_placeholder_enabled', None)
+        return self._placeholder_env_enabled() if enabled is None else enabled
+
+    @staticmethod
     def _nonfinal_placeholder(context, save_offsets, max_q, window_size, bsz, *, enabled_override: bool | None = None):
         del max_q
-        if enabled_override is False:
-            return False
         if enabled_override is None:
-            env_flag = os.getenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1').strip().lower()
-            if env_flag in ('0', 'off', 'false', 'no'):
-                return False
+            enabled_override = DeepseekV41ForCausalLM._placeholder_env_enabled()
+        if not enabled_override:
+            return False
         save = getattr(context, 'has_state_save', None)
         exact = getattr(context, 'has_exact_end_state_save', None)
         cache_inputs = getattr(context, 'cache_inputs', None)
@@ -3891,21 +3897,25 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     def _swa_modes(self, context, return_ce_loss=False):
         """Keep legacy contexts working while honoring the resolved engine policy."""
-        cfg = getattr(context, 'cache_config', None)
+        cfg = getattr(context, 'cache_config', None) or getattr(self, '_cache_config', None)
         decoder = getattr(cfg, 'decoder_swa_bounded_replay', None)
         encoder = getattr(cfg, 'encoder_swa_bounded_replay', None)
         override = getattr(cfg, 'swa_allow_approx_in_exact', envs.v41_allow_approx_replay_in_exact)
         if getattr(cfg, 'swa_recovery_policy', None) == 'exact':
             return 'off', 'off'
-        if not override and (self.enable_return_routed_experts or self._any_rank_return_routed_experts
+        # ModelInputs carries the actual indices. StepContext keeps their presence as a host flag.
+        indexed = (getattr(context, 'has_logits_indices', False) or getattr(context, 'logits_indices', None) is not None
+                   or getattr(context, 'seq_logit_length', None) is not None)
+        if not override and (self.enable_return_routed_experts
+                             or getattr(self, '_any_rank_return_routed_experts', False)
                              or self.enable_deterministic or getattr(context, 'swa_force_exact', False)
                              or getattr(context, 'return_routed_experts', False)
                              or getattr(context, 'require_all_logits', False)
-                             or (getattr(context, 'has_logits_indices', False)
-                                 and not getattr(context, 'is_mixed_batch', False))
+                             or (indexed and not getattr(context, 'is_mixed_batch', False))
                              or getattr(context, 'return_ce_loss', False) or return_ce_loss):
             return 'off', 'off'
-        return encoder or 'mask', decoder or ('compact' if envs.v41_decoder_replay else 'off')
+        enabled = getattr(self, '_synced_replay_enabled', envs.v41_decoder_replay)
+        return encoder or 'mask', decoder or ('compact' if enabled else 'off')
 
     @staticmethod
     def _write_cut_kv(attn, x, caches, meta, rope, shared_state, slots, compact, skip_lengths):
@@ -3937,27 +3947,61 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             meta, kept, floor, slots, window_size=window, max_q_seqlen=max_q,
             sum_uncompressed_kv=uncompressed, sum_q_seqlen=total)
 
+    def _with_prompt_floor(self, meta, slots, floor):
+        """Rebuild only the full-width prompt domain, leaving paged verification intact."""
+        part = meta.prefill_part or meta
+        k = meta.num_decode_seqs
+        prompt = self._build_tail_meta(
+            part, part.q_seqlens, floor[k:], slots[k:], self.args.window_size,
+            part.max_q_seqlen, part.sum_q_seqlen,
+            part.sum_q_seqlen + part.q_seqlens.numel() * self.args.window_size)
+        return replace(meta, prefill_part=prompt) if k else prompt
+
+    def _decoder_replay_supported(self, context):
+        """Rank-wide replay constraints, independent of which rows this rank can trim."""
+        cfg = getattr(context, 'cache_config', None) or getattr(self, '_cache_config', None)
+        configured = getattr(cfg, 'decoder_swa_bounded_replay', None)
+        if configured in ('off', 'mask') or (
+            not configured and not getattr(self, '_synced_replay_enabled', envs.v41_decoder_replay)
+        ):
+            return False
+        transfer = getattr(cfg, 'kv_transfer_config', None)
+        return (not getattr(context, 'enable_microbatch', False) and get_dcp_world_rank()[0] == 1
+                and not (getattr(transfer, 'kv_connector', None) == 'MooncakeStoreConnector'
+                         and getattr(cfg, 'has_store_checkpoints', False))
+                and self._can_use_decoder_replay() and not self._has_early_aux_hidden_states(self._decoder_replay_cut))
+
+    def _replay_has_lora(self, context):
+        layers = getattr(self, 'layers', ())
+        return (_has_lora(context) or getattr(self, '_synced_tail_has_lora', False)
+                or any(_layer_has_lora(layers[i]) for i in range(self._decoder_replay_cut or 0, len(layers))))
+
+    def _can_use_layout_replay(self, context):
+        """Identical host-only eligibility for DP announcement and local execution."""
+        cfg = getattr(context, 'cache_config', None) or getattr(self, '_cache_config', None)
+        layout = getattr(context, 'prefill_layout', None)
+        return (not getattr(context, 'is_dummy', False) and not getattr(context, 'is_decoding', False)
+                and bool(getattr(layout, 'remaining', ()))
+                and (getattr(context, 'is_mixed_batch', False) or getattr(cfg, 'bounded_swa', False))
+                and getattr(context, 'state_save_dst_slots', None) is None
+                and self._swa_modes(context)[1] == 'compact'
+                and self._decoder_replay_supported(context) and not self._replay_has_lora(context))
+
     @staticmethod
-    def _tail_lengths(layout, window):
+    def _tail_lengths(layout, window, *, allow_placeholder=True):
         """The same host-only plan drives the scalar exchange and the physical gather."""
-        return tuple(min(q, window) if j in layout.final_rows or left < window else 0
+        return tuple(min(q, window) if not allow_placeholder or j in layout.final_rows or left < window else 0
                      for j, (q, left) in enumerate(zip(layout.lengths, layout.remaining, strict=True)))
+
+    def _layout_tail_lengths(self, layout):
+        return self._tail_lengths(layout, self.args.window_size, allow_placeholder=self._allow_nonfinal_placeholder())
 
     def get_post_cut_num_tokens(self, inputs: ModelInputs) -> int:
         total = inputs.input_ids.numel()
-        layout = inputs.prefill_layout
-        cfg = getattr(self, '_cache_config', None)
-        if (inputs.is_dummy or inputs.is_decoding or not layout or not layout.remaining
-                or getattr(self, '_synced_tail_has_lora', False)
-                or getattr(self, '_any_rank_return_routed_experts', False)
-                or inputs.swa_force_exact or inputs.seq_logit_length is not None
-                or inputs.local_adapter_ids is not None or inputs.state_save_dst_slots is not None
-                or getattr(cfg, 'decoder_swa_bounded_replay', None) in ('mask', 'off')
-                or getattr(cfg, 'swa_recovery_policy', None) == 'exact'
-                or self.enable_deterministic or self.enable_return_routed_experts
-                or not self._can_use_decoder_replay() or self._has_early_aux_hidden_states(self._decoder_replay_cut)):
+        if not self._can_use_layout_replay(inputs):
             return total
-        keep = self._tail_lengths(layout, self.args.window_size)
+        layout = inputs.prefill_layout
+        keep = self._layout_tail_lengths(layout)
         return max(1, total - sum(layout.lengths) + sum(keep))
 
     def prepare_mixed_dp_meta(self, inputs: ModelInputs, meta: DPForwardMeta) -> None:
@@ -3971,7 +4015,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         """Compact whole prompt rows and ragged tails, preserving every physical verifier token."""
         layout = context.prefill_layout
         window = self.args.window_size
-        lengths = self._tail_lengths(layout, window)
+        lengths = self._layout_tail_lengths(layout)
         k = meta.num_decode_seqs
         n = meta.sum_q_seqlen - sum(layout.lengths)
         offset = n
@@ -4052,28 +4096,24 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         equivalence (e.g. RL logprob evaluation) should disable replay via
         ``LMDEPLOY_V41_DECODER_REPLAY=0`` or ``enable_deterministic=True``.
         """
-        cut = self._decoder_replay_cut
-        if (_has_lora(context) or getattr(self, '_synced_tail_has_lora', False)
-                or any(_layer_has_lora(self.layers[i]) for i in range(cut or 0, len(self.layers)))):
-            return None
         if v41_meta.is_decoding or batch_dim != 1:
             return None
-        if (getattr(getattr(context, 'dp_meta', None), 'dp_post_cut_num_tokens', None) is not None
-                and not getattr(getattr(context, 'prefill_layout', None), 'remaining', None)):
+        counts = getattr(getattr(context, 'dp_meta', None), 'dp_post_cut_num_tokens', None)
+        layout = getattr(context, 'prefill_layout', None)
+        if counts is not None or (save_offsets is None and getattr(layout, 'remaining', ())):
+            if save_offsets is None and self._can_use_layout_replay(context):
+                return self._layout_replay(context, v41_meta, safe_state_ids, active_decoder_kv_floor)
+            # An exchanged full count cannot fall through to legacy trimming.
+            if counts is not None:
+                return None
+        if self._replay_has_lora(context) or self._swa_modes(context)[1] != 'compact':
             return None
         if getattr(context, 'is_dummy', False) and not (
             getattr(self, '_prepare_replay_graphs', False) and getattr(context, 'dp_meta', None) is None
             and v41_meta.q_seqlens.numel() == 1 and (v41_meta.max_q_seqlen or 0) >= 1024
         ):
             return None
-        if self._swa_modes(context)[1] != 'compact':
-            return None
 
-        layout = getattr(context, 'prefill_layout', None)
-        if (layout is not None and getattr(layout, 'remaining', ()) and save_offsets is None
-                and (getattr(context, 'is_mixed_batch', False)
-                     or getattr(getattr(context, 'cache_config', None), 'bounded_swa', False))):
-            return self._layout_replay(context, v41_meta, safe_state_ids, active_decoder_kv_floor)
         configured = getattr(getattr(context, 'cache_config', None), 'decoder_swa_bounded_replay', None)
         window_size = self.args.window_size
         max_q = int(v41_meta.max_q_seqlen or 0)
@@ -4208,35 +4248,16 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         return_ce_loss: bool = False,
     ) -> _V41DecoderReplayPlan | None:
         """Build ``_V41DecoderReplayPlan(cut, kept_rows, replay_meta, dp_updates)`` or ``None``."""
-        cfg = getattr(context, 'cache_config', None)
-        configured = getattr(cfg, 'decoder_swa_bounded_replay', None)
-        if configured in ('off', 'mask') or (
-            not configured and not getattr(self, '_synced_replay_enabled', envs.v41_decoder_replay)
-        ):
-            return None
-        local_allowed = self._swa_modes(context, return_ce_loss)[1] == 'compact'
-        if not local_allowed and getattr(context, 'dp_meta', None) is None:
-            return None
         if v41_meta.q_seqlens.is_cuda and torch.cuda.is_current_stream_capturing():
             return None
-        if getattr(context, 'enable_microbatch', False):
-            return None
-        if get_dcp_world_rank()[0] > 1:
-            return None
-        if not self._can_use_decoder_replay():
+        if not self._decoder_replay_supported(context):
             return None
         cut = self._decoder_replay_cut
-        assert cut is not None
-        if self._has_early_aux_hidden_states(cut):
-            return None
-        cache_cfg = getattr(context, 'cache_config', None)
-        kv_transfer = getattr(cache_cfg, 'kv_transfer_config', None)
-        if (getattr(kv_transfer, 'kv_connector', None) == 'MooncakeStoreConnector'
-                and getattr(cache_cfg, 'has_store_checkpoints', False)):
-            return None
-
+        local_allowed = self._swa_modes(context, return_ce_loss)[1] == 'compact'
         dp_meta = getattr(context, 'dp_meta', None)
         if dp_meta is None:
+            if not local_allowed:
+                return None
             local = self._build_local_decoder_replay(
                 context, v41_meta, safe_state_ids, batch_dim, num_tokens=num_tokens, save_offsets=save_offsets,
                 save_offsets_host=save_offsets_host, active_decoder_kv_floor=active_decoder_kv_floor
@@ -4277,6 +4298,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
         counts = getattr(dp_meta, 'dp_post_cut_num_tokens', None)
         if counts is not None:
+            rank = torch_dist.get_rank() if torch_dist.is_initialized() else 0
+            if not 0 <= rank < len(counts) or counts[rank] != local_kept:
+                raise RuntimeError(f'DP replay mismatch on rank {rank}: kept {local_kept}, announced {counts}')
             updates = self._build_dp_replay_updates(dp_meta, local_kept, list(counts))
             return _V41DecoderReplayPlan(cut, rows, replay_meta, updates)
 
@@ -5070,12 +5094,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                     else:
                         h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
                     pending_post = None
-                if (active_floor is not None and lid == self._decoder_replay_cut and replay_rows is None
-                        and v41_meta.decode_part is None):
-                    # Full-logit, deterministic, LoRA and DP fallback still need the read floor.
-                    v41_meta = self._build_tail_meta(
-                        v41_meta, v41_meta.q_seqlens, active_floor, safe_state_ids, args.window_size,
-                        v41_meta.max_q_seqlen, num_tokens, num_tokens + safe_state_ids.numel() * args.window_size)
+                if (active_floor is not None and lid == self._decoder_replay_cut
+                        and replay_rows is None and not full_cut):
+                    v41_meta = self._with_prompt_floor(v41_meta, safe_state_ids, active_floor)
                 if replay_cut is not None and lid == replay_cut:
                     if replay_dp_updates is not None:
                         saved_dp_meta = self._apply_dp_replay_updates(replay_dp_updates)
@@ -5099,7 +5120,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                                            shared_state, safe_state_ids, compact_kv, skip_lengths)
                         skip_kv_write = True
                         pre_attn_in = attn_in_full
-                        if replay_rows is None and (decoder_mode != 'off' or decoder_start is not None):
+                        if replay_rows is None and (
+                                decoder_mode != 'off' or decoder_start is not None or active_floor is not None):
                             # A hot hit restores encoder layers only. Even with truncation
                             # off, decoder rows preceding the restore have no live storage.
                             floor = decoder_start
@@ -5108,15 +5130,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                                 floor = tail if floor is None else torch.maximum(tail, floor)
                             if active_floor is not None:
                                 floor = active_floor if floor is None else torch.maximum(active_floor, floor)
-                            # A full-width mask/LoRA fallback must also keep
-                            # the verifier on its paged attention path.
-                            part = v41_meta.prefill_part or v41_meta
-                            k = v41_meta.num_decode_seqs
-                            prompt = self._build_tail_meta(
-                                part, part.q_seqlens, floor[k:], safe_state_ids[k:], args.window_size,
-                                part.max_q_seqlen, part.sum_q_seqlen,
-                                part.sum_q_seqlen + part.q_seqlens.numel() * args.window_size)
-                            v41_meta = replace(v41_meta, prefill_part=prompt) if k else prompt
+                            v41_meta = self._with_prompt_floor(v41_meta, safe_state_ids, floor)
                     if replay_rows is not None:
                         assert replay_meta is not None
                         pre_attn_in = attn_in_full.index_select(1, replay_rows).contiguous()
@@ -5149,7 +5163,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                         if replay_meta.replay_slots is not None:
                             safe_state_ids = replay_meta.replay_slots
                             layout = context.prefill_layout
-                            keep_lengths = self._tail_lengths(layout, args.window_size)
+                            keep_lengths = self._layout_tail_lengths(layout)
                             dropped = [j + context.num_decode_seqs for j, length in enumerate(keep_lengths)
                                        if not length]
                             if dropped:
@@ -5419,7 +5433,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
         if write_window and active_floor is not None:
             if replay_meta is not None and replay_meta.replay_slots is not None:
-                kept = self._tail_lengths(context.prefill_layout, args.window_size)
+                kept = self._layout_tail_lengths(context.prefill_layout)
                 k = context.num_decode_seqs
                 live = [slice(k + i, k + i + 1) for i, length in enumerate(kept) if length]
                 if live:

@@ -1405,7 +1405,10 @@ class BaseModelAgent:
         if mixed_enabled:
             meta = inputs.dp_meta
             meta.dp_is_mixed_batch = gathered_meta.any_mixed_batch
-            meta.dp_post_cut_num_tokens = tuple(gathered_meta.all_post_cut_num_tokens)
+            # Microbatching is agreed by this same exchange. If enabled, all
+            # ranks keep their full rows even if a local layout was trimmable.
+            meta.dp_post_cut_num_tokens = tuple(
+                all_num_tokens if inputs.enable_microbatch else gathered_meta.all_post_cut_num_tokens)
             meta.dp_num_decode_seqs = tuple(gathered_meta.all_num_decode_seqs)
             meta.dp_num_final_prefill_seqs = tuple(gathered_meta.all_num_final_prefill_seqs)
             query_batches = tuple(k + f for k, f in zip(meta.dp_num_decode_seqs, meta.dp_num_final_prefill_seqs))
@@ -1998,6 +2001,7 @@ class BaseModelAgent:
                     guided_active=guided_active,
                 )
                 extra_inputs = extra_inputs_box[0]
+                extra_inputs_box.clear()
                 dp_handled_av = True
             else:
                 inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, dp_has_waiting_prefill, dp_must_prefill)

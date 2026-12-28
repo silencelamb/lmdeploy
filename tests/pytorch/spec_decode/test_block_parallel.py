@@ -332,7 +332,8 @@ def test_scoring_only_rank_participates_with_aux_hidden(
     aux = torch.zeros(1, 3, 12)
     calls = []
 
-    async def prepare(inputs):
+    async def prepare(inputs, waiting, must):
+        assert not waiting and not must
         return inputs, False
 
     async def forward(*args, **kwargs):

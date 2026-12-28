@@ -126,7 +126,9 @@ class Scheduler:
             if compact_capacity is None and self.is_ssm and cache_config.enable_prefix_caching
             and not cache_config.use_mooncake_store else 0)
         seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
-        seq_meta.mixed_prefill_min_final_chunk_tokens = cache_config.mixed_prefill_min_final_chunk_tokens
+        seq_meta.mixed_prefill_min_final_chunk_tokens = (
+            0 if cache_config.swa_alignment > 0 and not cache_config.bounded_swa
+            else cache_config.mixed_prefill_min_final_chunk_tokens)
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
 

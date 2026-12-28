@@ -2,10 +2,18 @@
 import torch
 
 from ..backends import get_backend
-from ..backends.multinomial_sampling import MultinomialSamplingBuildSpec, MultinomialSamplingImpl
+from ..backends.multinomial_sampling import MultinomialSamplingBuildSpec
+from ..devices import get_device_manager
 
-_MULTINOMIAL_SAMPLING_SPEC = MultinomialSamplingBuildSpec()
-_MULTINOMIAL_SAMPLING_IMPL_CACHE: dict[type, MultinomialSamplingImpl] = {}
+
+class _MultinomialSampling:
+    """Resolve the active backend only on first use of a device type."""
+
+    def __init__(self):
+        self.forward = get_backend().build_op(MultinomialSamplingBuildSpec()).forward
+
+
+_MULTINOMIAL_SAMPLING_IMPL_CACHE: dict[str, _MultinomialSampling] = {}
 
 
 def multinomial_sampling(scores: torch.Tensor,
@@ -13,9 +21,9 @@ def multinomial_sampling(scores: torch.Tensor,
                          offsets: torch.LongTensor,
                          indices: torch.Tensor = None):
     """Multinomial sampling op."""
-    backend = get_backend()
-    impl = _MULTINOMIAL_SAMPLING_IMPL_CACHE.get(backend)
+    device_type = get_device_manager().current_context().device_type
+    impl = _MULTINOMIAL_SAMPLING_IMPL_CACHE.get(device_type)
     if impl is None:
-        impl = backend.build_op(_MULTINOMIAL_SAMPLING_SPEC)
-        _MULTINOMIAL_SAMPLING_IMPL_CACHE[backend] = impl
+        impl = _MultinomialSampling()
+        _MULTINOMIAL_SAMPLING_IMPL_CACHE[device_type] = impl
     return impl.forward(scores, seeds, offsets, indices)

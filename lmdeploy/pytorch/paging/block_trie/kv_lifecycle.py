@@ -109,6 +109,7 @@ class KVBlockLifecycle:
         for leaf in self.leaves:
             if (self._is_leaf_eviction_candidate(leaf)
                     and not self.state_checkpoints.is_pinned(leaf)
+                    and not (self.hot_swa and self.hot_swa.index.is_pinned(leaf))
                     and int(self.allocator.get_ref_count(leaf.block_id)) == 1):
                 return True
         return False

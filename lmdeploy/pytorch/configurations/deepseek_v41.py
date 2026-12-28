@@ -148,6 +148,9 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
     cfg.swa_alignment = V41_SWA_ALIGNMENT
     cfg.swa_allow_approx_in_exact = override
     cfg.swa_recovery_policy = policy
+    if exact:
+        # Exact exports may checkpoint inside the final decoder window.
+        cfg.mixed_prefill_min_final_chunk_tokens = 0
     for side in ('encoder', 'decoder'):
         name = side + '_swa_bounded_replay'
         default = 'off' if exact else 'compact'

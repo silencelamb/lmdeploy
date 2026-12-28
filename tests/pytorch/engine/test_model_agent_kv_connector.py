@@ -527,7 +527,8 @@ def test_model_agent_dp_connector_only_step_finishes_after_rendezvous(monkeypatc
         def clear_connector_metadata(self):
             events.append('clear')
 
-    async def prepare_dp(inputs):
+    async def prepare_dp(inputs, waiting, must):
+        assert not waiting and not must
         events.append(('prepare_dp', inputs))
         return None, False
 

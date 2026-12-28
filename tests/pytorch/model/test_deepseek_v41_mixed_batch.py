@@ -249,6 +249,9 @@ def test_replay_domains_and_flat_kv_capacity_cpu(mixed):
         assert not prompt[1].is_decoding and prompt[1].cu_q_seqlens.tolist() == [0, 192, 224, 288]
         assert decode[3] is not prompt[3] and decode[1].prefill_index_k_cache is not prompt[1].prefill_index_k_cache
         assert prompt[1].max_kv_seqlen == max(attn.kv_seqlens[2:]).item()
+        floor = torch.tensor([0, 0, 80, 90, 100])
+        rebuilt = _replay_model()._with_prompt_floor(meta, slots, floor)
+        assert rebuilt.decode_part is meta.decode_part and rebuilt.prefill_part.kv_floor.tolist() == [80, 90, 100]
     model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     model.args = NS(window_size=128)
     model._attn_metadata_cls = cls
@@ -273,11 +276,44 @@ def test_replay_domains_and_flat_kv_capacity_cpu(mixed):
         assert build.call_args.kwargs['sum_uncompressed_kv'] == 1
 
 
-async def _dp_worker(rank, size, group):
-    from unittest.mock import patch
+@pytest.mark.parametrize('finals', [(), (0,)])
+def test_mixed_proposal_probabilities_survive_standalone_prefill(finals):
+    from lmdeploy.pytorch.models.deepseek_v41.dspark import run_dspark_propose_epilogue
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
-    from lmdeploy.pytorch.engine.model_agent.dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
-    from lmdeploy.pytorch.engine.model_agent.shm_dist_gather import MAX_FIELDS
+    scratch = torch.empty(8, 2, 4)
+
+    def sample(hidden, ids, *, draft_probs_out, **kwargs):
+        draft_probs_out.fill_(hidden[0, 0, 0])
+        return torch.zeros(len(draft_probs_out), 2, dtype=torch.long), None, draft_probs_out
+
+    model = NS(_draft_probs_scratch=scratch, dspark_draft_query_len=2, sample_proposal=sample)
+    agent = SpecModelAgent.__new__(SpecModelAgent)
+    agent.num_spec_tokens = 2
+    agent.proposer = NS(skip_nonfinal_context=True, num_speculative_tokens=2, _draft_model=lambda: model)
+    policy = NS(max_top_k=0, temperature=None, has_greedy=False)
+    mixed = _inputs([3, 3, 128], k=2, layout=PrefillLayout((128,), finals, (0 if finals else 128,)))
+    n = 2 + len(finals)
+    extra = ARSpecExtraInputs(num_rejected_tokens=torch.zeros(n, dtype=torch.long))
+    emit, features = agent._prepare_mixed_block_inputs(mixed, extra)
+    assert not emit.is_decoding and emit.seq_length.numel() == n
+
+    def propose(view, extra, value):
+        query = _inputs([2] * view.seq_length.numel(), decode=True)
+        outputs = dict(hidden_states=torch.full((1, query.input_ids.numel(), 4), value))
+        run_dspark_propose_epilogue(agent.proposer, view, extra, query, outputs, policy)
+        return extra.draft_probs
+
+    live = propose(emit, features, .75)
+    new = propose(_inputs([8]), ARSpecExtraInputs(), .25)
+    assert live.data_ptr() == scratch.data_ptr() and live.shape[0] == n
+    assert new.data_ptr() == scratch[-1:].data_ptr()
+    assert live.eq(.75).all() and new.eq(.25).all()
+
+
+def _replay_model():
+    from lmdeploy.pytorch.backends.default.op_backend import DefaultOpsBackend
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
 
     model = object.__new__(DeepseekV41ForCausalLM)
@@ -285,8 +321,116 @@ async def _dp_worker(rank, size, group):
     model.args = NS(window_size=128)
     model.enable_return_routed_experts = model.enable_deterministic = False
     model._decoder_replay_cut = 20
+    model._cache_config = NS(bounded_swa=True, decoder_swa_bounded_replay='compact',
+                             block_size=64, num_gpu_blocks=64)
     model._can_use_decoder_replay = lambda: True
     model._has_early_aux_hidden_states = lambda cut: False
+    model._attn_metadata_cls = DefaultOpsBackend.get_v41_attention_metadata_cls()
+    return model
+
+
+def _replay_plan(model, inputs, counts):
+    from lmdeploy.pytorch.backends.attention import AttentionMetadata
+    from lmdeploy.pytorch.model_inputs import DPMeta
+
+    ctx = NS(**vars(inputs))
+    ctx.cache_config = model._cache_config
+    ctx.dp_meta = DPMeta(dp_post_cut_num_tokens=counts)
+    ctx.has_logits_indices = ctx.logits_indices is not None
+    del ctx.logits_indices, ctx.seq_logit_length
+    attn = AttentionMetadata(inputs.is_decoding, inputs.block_offsets, q_seqlens=inputs.seq_length,
+                             kv_seqlens=inputs.history_lengths + inputs.seq_length)
+    meta = model._attn_metadata_cls.from_step_context(attn, ctx, slot=inputs.state_offsets)
+    return model._build_decoder_replay_plan(ctx, meta, inputs.state_offsets, 1)
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('synced, env, tail', [(False, '1', 128), (True, '0', 0), (None, '0', 128), (None, '1', 0)])
+def test_layout_replay_placeholder_policy(monkeypatch, mixed, synced, env, tail):
+    monkeypatch.setenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', env)
+    model = _replay_model()
+    model._synced_placeholder_enabled = synced
+    inputs = _inputs([6, 512] if mixed else [512], k=int(mixed), layout=PrefillLayout((512,), (), (512,)))
+    count = model.get_post_cut_num_tokens(inputs)
+    plan = _replay_plan(model, inputs, (count,))
+    assert count == plan.rows.numel() == (6 + tail if mixed else max(1, tail))
+    assert plan.replay_meta.replay_placeholder == (not mixed and not tail)
+    with pytest.raises(RuntimeError, match='DP replay mismatch'):
+        _replay_plan(model, inputs, (count + 1,))
+
+
+@pytest.mark.parametrize('gate', ['lora', 'tail_lora', 'microbatch', 'dcp', 'store', 'disabled', 'exact', 'save'])
+def test_layout_replay_exclusions(monkeypatch, gate):
+    from lmdeploy.pytorch.models.deepseek_v41 import model as mod
+
+    model = _replay_model()
+    cfg = model._cache_config
+    cfg.swa_allow_approx_in_exact = True
+    inputs = _inputs([512], layout=PrefillLayout((512,), (0,), (0,)))
+    if gate == 'lora':
+        inputs.local_adapter_ids = torch.tensor([0])
+    elif gate == 'tail_lora':
+        model._synced_tail_has_lora = True
+    elif gate == 'microbatch':
+        inputs.enable_microbatch = True
+    elif gate == 'dcp':
+        monkeypatch.setattr(mod, 'get_dcp_world_rank', lambda: (2, 0))
+    elif gate == 'store':
+        cfg.kv_transfer_config = NS(kv_connector='MooncakeStoreConnector')
+        cfg.has_store_checkpoints = True
+    elif gate == 'disabled':
+        cfg.decoder_swa_bounded_replay = None
+        model._synced_replay_enabled = False
+    elif gate == 'exact':
+        cfg.swa_recovery_policy = 'exact'
+    else:
+        inputs.state_save_dst_slots = torch.tensor([1])
+    count = model.get_post_cut_num_tokens(inputs)
+    assert count == 512
+    plan = _replay_plan(model, inputs, (count,))
+    assert plan is None or plan.rows is None
+
+
+def _check_scoring_replay_group(rank, group):
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
+
+    cfg = DistConfig(dp=2, dp_rank=rank, attn_tp=1, moe_tp=2)
+    ctx = DistContext(rank=rank, dist_config=cfg, dcp_group=DistGroup(),
+                      moe_tp_group=DistGroup(rank=rank, gpu_gather_group=group))
+    model = _replay_model()
+    with get_dist_manager().context(ctx):
+        for override in (False, True):
+            model._cache_config.swa_allow_approx_in_exact = override
+            if rank == 0:
+                inputs = _inputs([512], layout=PrefillLayout((512,), (), (0,)))
+                inputs.swa_force_exact = True
+                inputs.logits_indices = torch.arange(512)
+                inputs.seq_logit_length = torch.tensor([512])
+            else:
+                inputs = _inputs([6], decode=True, k=1)
+            counts = torch.empty(2, dtype=torch.long)
+            dist.all_gather_into_tensor(counts, torch.tensor([model.get_post_cut_num_tokens(inputs)]), group=group)
+            sizes = counts.tolist()
+            plan = _replay_plan(model, inputs, tuple(sizes))
+            rows = plan.rows.numel() if plan.rows is not None else inputs.input_ids.numel()
+            assert plan.dp_updates.moe_tp_sizes == sizes == [128 if override else 512, 6]
+            # Exercise uneven splits with Gloo, which requires equal rows for all_gather.
+            out = torch.empty(sum(sizes), dtype=torch.long)
+            dist.all_to_all_single(out, torch.full((2 * rows,), rank), sizes, [rows, rows], group=group)
+            assert out.tolist() == [0] * sizes[0] + [1] * sizes[1]
+
+
+async def _dp_worker(rank, size, group):
+    from unittest.mock import patch
+
+    from lmdeploy.pytorch.engine.model_agent.dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
+    from lmdeploy.pytorch.engine.model_agent.shm_dist_gather import MAX_FIELDS
+
+    _check_scoring_replay_group(rank, group)
+    model = _replay_model()
     flags = dict(is_spec_enabled=True, is_block_spec_enabled=True, is_microbatch_enabled=True, is_mixed_enabled=True)
     for turn, expected in enumerate(((135, 6), (1, 2), (128, 40))):
         cases = (

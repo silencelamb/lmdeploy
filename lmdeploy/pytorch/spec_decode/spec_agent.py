@@ -823,6 +823,9 @@ class SpecModelAgent(BaseSpecModelAgent):
             features.context_lengths = pending.seq_length
             self.proposer.materialize_context(pending, features, self.cache_engine)
         emit, features = select(True)
+        # The context view stays prefill-shaped, but its proposals replace
+        # the complete decode batch, including when no prompt graduates.
+        emit.num_decode_seqs = k
         # Logical rejection counts include unverified drafts. Convert them
         # to physical suffixes for paged draft context visibility only.
         physical = features.num_rejected_tokens.clone()
