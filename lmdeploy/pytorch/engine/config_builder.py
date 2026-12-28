@@ -66,7 +66,10 @@ class ConfigBuilder:
         """Build scheduler config."""
         scheduler_config = SchedulerConfig(max_batches=engine_config.max_batch_size,
                                            max_session_len=engine_config.session_len,
-                                           prefill_interval=engine_config.prefill_interval)
+                                           prefill_interval=engine_config.prefill_interval,
+                                           max_prefill_token_num=engine_config.max_prefill_token_num,
+                                           enable_mixed_prefill_decode=engine_config.enable_mixed_prefill_decode,
+                                           max_mixed_prefill_tokens=engine_config.max_mixed_prefill_tokens)
         return scheduler_config
 
     @staticmethod
@@ -82,6 +85,8 @@ class ConfigBuilder:
             num_gpu_blocks=engine_config.num_gpu_blocks,
             cache_max_entry_count=engine_config.cache_max_entry_count,
             max_prefill_token_num=engine_config.max_prefill_token_num,
+            enable_mixed_prefill_decode=engine_config.enable_mixed_prefill_decode,
+            max_mixed_prefill_tokens=engine_config.max_mixed_prefill_tokens,
             cudagraph_capture_batch_sizes=engine_config.cudagraph_capture_batch_sizes,
             enable_prefix_caching=engine_config.enable_prefix_caching,
             prefix_cache_state_budget=engine_config.prefix_cache_state_budget,
@@ -110,6 +115,7 @@ class ConfigBuilder:
             kv_transfer_config=copy.deepcopy(engine_config.kv_transfer_config))
         if model_config is not None and (model_config.state_cache_specs or not model_config.states_shapes):
             cache_config.bind_store_state_specs(model_config.state_cache_specs)
+        cache_config.mixed_explicit = getattr(engine_config, '_mixed_explicit', False)
         return cache_config
 
     @staticmethod

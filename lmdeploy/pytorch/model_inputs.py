@@ -68,6 +68,10 @@ class DPMeta:
     block_plan: Any = None
     max_kv_seqlen: int | None = None
     dp_token_counts: tuple[int, ...] | None = None
+    dp_is_mixed_batch: bool = False
+    dp_post_cut_num_tokens: tuple[int, ...] | None = None
+    dp_num_decode_seqs: tuple[int, ...] | None = None
+    dp_num_final_prefill_seqs: tuple[int, ...] | None = None
 
     @staticmethod
     def _gather_tp_sizes(tp: int, seqlen: int, num_tokens: list[int], dist_ctx: dist.DistContext, layer_type: str):
@@ -294,6 +298,32 @@ class ModelInputsDelta:
         return f'num_tokens={bs * self.max_q_seqlen}, batch_size={bs}, is_decoding={self.is_decoding}'
 
 
+@dataclass(frozen=True)
+class PrefillLayout:
+    """Small host mirror for shape decisions without synchronizing GPU masks."""
+    lengths: tuple[int, ...]
+    final_rows: tuple[int, ...]
+    remaining: tuple[int, ...]
+    keys: tuple[tuple[int, int], ...] = ()
+    active_keys: tuple[tuple[int, int], ...] = ()
+
+
+def _is_nonfinal_with_safe_tail(batch: 'ModelInputs | StepContext', floor: int = 0) -> bool:
+    """Only skip intermediate work when the host can prove the remaining tail is sufficient."""
+    if batch.is_mixed_batch or not batch.is_chunk or batch.is_last_chunk:
+        return False
+    if not floor:
+        floor = getattr(getattr(batch, 'cache_config', None), 'mixed_prefill_min_final_chunk_tokens', 0) or 128
+    if batch.prefill_layout is not None:
+        remaining = batch.prefill_layout.remaining
+    else:
+        tokens = batch.remaining_prompt_tokens
+        if tokens is None or tokens.is_cuda or tokens.device.type != 'cpu':
+            return False
+        remaining = tokens.tolist()
+    return bool(remaining) and all(r >= floor for r in remaining)
+
+
 @dataclass
 class ModelInputs:
     """Input of the model."""
@@ -365,10 +395,51 @@ class ModelInputs:
     block_table_parent_version: int = 0
     block_copy_col_start: int = 0
 
+    num_decode_seqs: int = 0
+    is_mixed_batch: bool = False
+    prefill_is_last_chunk: torch.BoolTensor | None = None
+    seq_emits_token_mask: torch.BoolTensor | None = None
+    remaining_prompt_tokens: torch.LongTensor | None = None
+    prefill_layout: PrefillLayout | None = None
+
     def __post_init__(self):
+        if self.is_mixed_batch:
+            self.is_decoding = False
+            # Direct CPU producers may only supply the public masks. Production
+            # packets carry this immutable sidecar through H2D and worker clones.
+            if self.prefill_layout is None:
+                if self.seq_length.device.type != 'cpu':
+                    raise ValueError('Mixed device inputs require host prefill layout.')
+                last = self.prefill_is_last_chunk
+                emit = self.seq_emits_token_mask
+                if last is None or emit is None:
+                    raise ValueError('Mixed inputs require prompt and emission masks.')
+                start = self.num_decode_seqs if self.logits_indices is not None else 0
+                finals = tuple(i for i, flag in enumerate((last & emit)[start:].tolist()) if flag)
+                remaining = self.remaining_prompt_tokens
+                if remaining is None:
+                    raise ValueError('Mixed inputs require remaining prompt lengths.')
+                self.prefill_layout = PrefillLayout(tuple(self.seq_length[start:].tolist()), finals,
+                                                    tuple(remaining[start:].tolist()))
         ids = self.ssm_source_state_ids
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
             raise ValueError('Compact source binding requires contiguous per-request int64 IDs.')
+
+    @property
+    def is_nonfinal_with_safe_tail(self) -> bool:
+        return _is_nonfinal_with_safe_tail(self)
+
+    def has_safe_nonfinal_tail(self, floor: int) -> bool:
+        """Check the draft cache's configured floor against the same host metadata."""
+        return _is_nonfinal_with_safe_tail(self, floor)
+
+    def draft_batch_size(self) -> int:
+        """Real draft queries, excluding scoring, dummy and unfinished prompt rows."""
+        if self.is_dummy or self.seq_logit_length is not None or (self.is_chunk and not self.is_last_chunk):
+            return 0
+        if self.prefill_layout is not None and not self.is_decoding:
+            return self.num_decode_seqs + len(self.prefill_layout.final_rows)
+        return self.seq_length.numel()
 
     def step(self,
              input_ids: torch.Tensor,
@@ -424,13 +495,19 @@ class ModelInputs:
             target_hidden_states=self.target_hidden_states,
             target_position_ids=self.target_position_ids,
             target_inputs_embeds=self.target_inputs_embeds,
-            prefill_next_token_ids=self.prefill_next_token_ids,
             may_cross_swa_boundary=self.may_cross_swa_boundary,
             merge_into_decode=self.merge_into_decode,
             max_q_seqlen=width,
             history_lengths=self.history_lengths + step_seqlens,
             max_kv_seqlen=self.max_kv_seqlen + width,
             sum_kv_seqlen=self.sum_kv_seqlen + width * self.seq_length.numel(),
+            num_decode_seqs=0,
+            is_mixed_batch=False,
+            prefill_is_last_chunk=None,
+            seq_emits_token_mask=None,
+            remaining_prompt_tokens=None,
+            prefill_layout=None,
+            prefill_next_token_ids=None,
             logits_indices=None,
             seq_logit_length=None,
             is_chunk=self.is_chunk,
@@ -585,6 +662,17 @@ class StepContext:
 
     swa_replica_buf: torch.Tensor | None = None
 
+    num_decode_seqs: int = 0
+    is_mixed_batch: bool = False
+    prefill_is_last_chunk: torch.BoolTensor | None = None
+    seq_emits_token_mask: torch.BoolTensor | None = None
+    remaining_prompt_tokens: torch.LongTensor | None = None
+    prefill_layout: PrefillLayout | None = None
+
+    @property
+    def is_nonfinal_with_safe_tail(self) -> bool:
+        return _is_nonfinal_with_safe_tail(self)
+
     @classmethod
     def new(
         cls,
@@ -702,6 +790,12 @@ class StepContext:
             block_table_version=inputs.block_table_version,
             block_table_parent_version=inputs.block_table_parent_version,
             block_copy_col_start=inputs.block_copy_col_start,
+            num_decode_seqs=inputs.num_decode_seqs,
+            is_mixed_batch=inputs.is_mixed_batch,
+            prefill_is_last_chunk=inputs.prefill_is_last_chunk,
+            seq_emits_token_mask=inputs.seq_emits_token_mask,
+            remaining_prompt_tokens=inputs.remaining_prompt_tokens,
+            prefill_layout=inputs.prefill_layout,
         )
 
         if defer:

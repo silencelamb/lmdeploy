@@ -11,7 +11,7 @@ from ...config import CacheConfig, ModelConfig
 from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
-from ..block_parallel import prepare_query
+from ..block_parallel import has_query, prepare_query
 from .base import (
     SPEC_PROPOSERS,
     BaseSpecProposer,
@@ -175,10 +175,13 @@ class DSpark(DFlash):
             self._prepare_context_materialization(model_inputs, extra_inputs)
         query_inputs = self._build_query_inputs(model_inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_starts)
-        self._materialize_context(context_inputs, target_hidden, cache_engine,
+        if not self._can_skip_context(model_inputs, cache_engine):
+            self._materialize_context(context_inputs, target_hidden, cache_engine,
                                   **({'accepted_lengths': context_lengths} if self._is_bundled() else {}))
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         outputs = self._forward(query_inputs, cache_engine=cache_engine)
+        if not has_query(model_inputs):
+            return model_inputs.input_ids.new_zeros((model_inputs.seq_length.numel(), self.num_speculative_tokens))
         from ...models.deepseek_v41.dspark import run_dspark_propose_epilogue
         return run_dspark_propose_epilogue(self, model_inputs, extra_inputs, query_inputs, outputs, sampling_inputs)
 

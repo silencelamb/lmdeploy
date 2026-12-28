@@ -16,6 +16,7 @@ from lmdeploy.messages import ScheduleMetrics
 from lmdeploy.pytorch import envs as _envs
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
+from ..config import compute_mixed_prefill_budget as compute_mixed_prefill_budget
 from ..disagg.config import EngineRole
 from ..kv_connector import KVConnectorStepInput
 from ..messages import MessageStatus, SchedulerSequence, SchedulerSession, SequenceManager, SequenceMeta
@@ -125,6 +126,7 @@ class Scheduler:
             if compact_capacity is None and self.is_ssm and cache_config.enable_prefix_caching
             and not cache_config.use_mooncake_store else 0)
         seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
+        seq_meta.mixed_prefill_min_final_chunk_tokens = cache_config.mixed_prefill_min_final_chunk_tokens
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
 
@@ -409,7 +411,9 @@ class Scheduler:
                  prealloc_size: int = 0,
                  allow_long_prefill: bool = True,
                  prefer_long_prefill: bool = False,
-                 token_budget: int | None = None):
+                 token_budget: int | None = None,
+                 priority_seq: SchedulerSequence | None = None,
+                 min_prealloc_size: int | None = None):
         """Select the next prefill batch.
 
         Decode capacity is admitted by :meth:`schedule_running`.
@@ -431,6 +435,8 @@ class Scheduler:
             turn_policy=turn_policy,
             prealloc_size=prealloc_size,
             token_budget=token_budget,
+            priority_seq=priority_seq,
+            min_prealloc_size=min_prealloc_size,
         )
         return SchedulerOutput(
             running=running,
@@ -438,6 +444,16 @@ class Scheduler:
             swap_out_map={},
             copy_map={},
         )
+
+    def schedule_mixed_prefill(self, token_budget, max_seqs, prealloc_size=0, allow_nonfinal_long_prefill=True,
+                               min_final_chunk_tokens=0, chunk_alignment=0, eligible_fn=None, token_capacity=None,
+                               min_prealloc_size: int | None = None):
+        """Admit new prompt rows after the decode allocation has been fixed."""
+        available = self.scheduler_config.max_batches - self.num_ready() - self.num_running()
+        return self._prefill_scheduler.schedule_mixed_prefill(
+            self.waiting, self.hanging, token_budget, min(max_seqs, available), prealloc_size,
+            allow_nonfinal_long_prefill, min_final_chunk_tokens, chunk_alignment, eligible_fn, token_capacity,
+            min_prealloc_size=min_prealloc_size)
 
     @record_function('schedule_running')
     def schedule_running(self, running: SeqList, num_required_tokens: int = 1, prealloc_size: int = 1):
@@ -462,17 +478,19 @@ class Scheduler:
             if num_required_blocks == 0:
                 continue
 
-            if eviction_helper.try_make_capacity_for(
-                seq,
-                self.hanging + self.waiting,
-                prealloc_size,
-            ):
-                self.block_manager.allocate(seq, prealloc_size)
-                self.block_trie.allocate(seq)
-                continue
-
-            self.preempt_seqs((seq, ))
-            valid_mask[idx] = False
+            # A prefill admitted with minimum headroom may reach another
+            # page boundary before the next interval. Apply the same floor.
+            allocation = prealloc_size
+            evictable = self.hanging + self.waiting
+            if not eviction_helper.try_make_capacity_for(seq, evictable, allocation):
+                if (not self.cache_config.enable_mixed_prefill_decode or num_required_tokens >= allocation
+                        or not eviction_helper.try_make_capacity_for(seq, evictable, num_required_tokens)):
+                    self.preempt_seqs((seq, ))
+                    valid_mask[idx] = False
+                    continue
+                allocation = num_required_tokens
+            self.block_manager.allocate(seq, allocation)
+            self.block_trie.allocate(seq)
         return valid_mask
 
     def finish_swa(self, seq: SchedulerSequence) -> None:

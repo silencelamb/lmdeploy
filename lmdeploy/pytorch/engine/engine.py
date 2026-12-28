@@ -212,6 +212,8 @@ class Engine(EngineBase):
             trust_remote_code=trust_remote_code,
         )
         self.executor.init()
+        scheduler_config.resolve_mixed(self.model_config.capabilities, cache_config.mixed_explicit)
+        scheduler_config.max_prefill_token_num = self.executor.cache_config.max_prefill_token_num
 
         # strategies
         self.strategy_factory = build_strategy_factory(self.model_config, self.executor.misc_config,
@@ -372,7 +374,12 @@ class Engine(EngineBase):
         window_size = self.cache_config.window_size
         if window_size > 0 and window_size <= max_tokens:
             max_tokens = (1 << 63) - 1
-        max_tokens -= scheduler_block_size
+        # A wide speculative verifier can require more than a full page
+        # even with interval preallocation disabled.
+        required = 0
+        if getattr(self, 'specdecode_config', None) is not None:
+            required = self.engine_strategy.get_num_required_tokens()
+        max_tokens -= max(scheduler_block_size, required)
         if session_len is None:
             session_len = max_tokens
         else:

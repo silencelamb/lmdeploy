@@ -55,6 +55,7 @@ class ARSpecExtraInputs(ExtraInputs):
     # Per-step decision after stop handling and attention TP broadcast.
     effective_accepted: torch.Tensor | None = None
     swa_stopped: torch.Tensor | None = None
+    context_lengths: torch.Tensor | None = None
     # Single-use proof for the current proposal only, never scheduler state.
     draft_tokens_tp_synced: bool = False
 
@@ -130,6 +131,28 @@ class ARSpecExtraInputs(ExtraInputs):
                                  num_rejected_tokens=merged_rejected, proposal=proposal,
                                  draft_confidences=confidences, draft_probs=merged_probs,
                                  _draft_probs_base=base)
+
+    def select_rows(self, rows):
+        """Retain one emitted partition without retaining target activations."""
+        def take(value):
+            return None if value is None else value[rows]
+
+        return ARSpecExtraInputs(
+            output_draft_token_ids=take(self.output_draft_token_ids),
+            num_rejected_tokens=take(self.num_rejected_tokens),
+            output_token_ids=take(self.output_token_ids),
+            next_token_ids=take(self.next_token_ids),
+            last_token_indices=take(self.last_token_indices),
+            stop_pos=take(self.stop_pos),
+            effective_accepted=take(self.effective_accepted),
+            swa_stopped=take(self.swa_stopped),
+            context_lengths=take(self.context_lengths),
+            target_state_committed=self.target_state_committed,
+            verification_layout=self.verification_layout,
+            draft_confidences=take(self.draft_confidences),
+            draft_probs=take(self.draft_probs),
+            _draft_probs_base=self._draft_probs_base,
+            proposal=self.proposal.select(rows) if self.proposal is not None else None)
 
     def update(self, delta: 'ModelInputsDelta'):
         """Retain all tensors when the row order is unchanged."""
