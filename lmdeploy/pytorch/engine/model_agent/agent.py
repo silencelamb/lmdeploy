@@ -44,6 +44,11 @@ from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_r
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_engine.state import swa_window_cache
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+from lmdeploy.pytorch.engine.compile_utils import (
+    configure_distributed_inductor_compile_threads,
+    reset_compile_stance,
+    set_post_warmup_compile_stance,
+)
 from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
 from lmdeploy.pytorch.engine.weight_update import (
@@ -601,6 +606,10 @@ class BaseModelAgent:
         self.backend_config = backend_config
         self.misc_config = misc_config
         self.dist_config = dist_ctx.dist_config
+        configure_distributed_inductor_compile_threads(
+            self.dist_config,
+            getattr(self.device_ctx, 'device_type', 'cuda'),
+        )
         rank = dist_ctx.rank
 
         self.model_path = model_path
@@ -828,6 +837,7 @@ class BaseModelAgent:
     def warmup(self):
         """warmup."""
         from lmdeploy.pytorch.envs import skip_warmup
+        reset_compile_stance()
         if skip_warmup:
             if self.rank == 0:
                 logger.warning('Engine warmup is skipped. Set LMDEPLOY_SKIP_WARMUP=0 to enable warmup.')
@@ -894,6 +904,10 @@ class BaseModelAgent:
         elapsed_seconds = time.perf_counter() - warmup_start
         if self.rank == 0:
             logger.info(f'Engine warmup completed in {elapsed_seconds:.2f} seconds.')
+        set_post_warmup_compile_stance(
+            self.dist_config,
+            getattr(self.device_ctx, 'device_type', 'cuda'),
+        )
 
     def _slice_outs(self, inputs: torch.Tensor, seq_length: torch.LongTensor):
         """Slice outputs."""
@@ -2493,6 +2507,7 @@ class BaseModelAgent:
 
     def build_graph_runner(self):
         """Build graph runner."""
+        reset_compile_stance()
         with self.all_context():
             backend = get_backend()
             self.patched_model = backend.build_graph_runner(self.patched_model,
@@ -3941,6 +3956,7 @@ class BaseModelAgent:
 
     def release(self):
         """release."""
+        reset_compile_stance()
         self._shutdown_kv_connector()
         self._discard_outputs()
         self._d2h_stream = None
