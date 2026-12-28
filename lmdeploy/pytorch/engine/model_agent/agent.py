@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -990,7 +991,8 @@ class BaseModelAgent:
         ret = await self.async_forward(
             inputs,
             cache_inputs=cache_inputs,
-            require_all_logits=self._requires_all_logits(
+            require_all_logits=BaseModelAgent._requires_all_logits(
+                self,
                 inputs,
                 return_logits=return_logits,
                 return_ce_loss=return_ce_loss,
@@ -1287,10 +1289,10 @@ class BaseModelAgent:
             if get_tokens is None:
                 post_cut = num_tokens
             elif require_all_logits:
-                try:
-                    post_cut = get_tokens(inputs, require_all_logits=True)
-                except TypeError:
-                    post_cut = num_tokens
+                params = inspect.signature(get_tokens).parameters
+                accepts_kw = ('require_all_logits' in params
+                              or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()))
+                post_cut = get_tokens(inputs, require_all_logits=True) if accepts_kw else num_tokens
             else:
                 post_cut = get_tokens(inputs)
             dp_forward_meta.post_cut_num_tokens = post_cut
@@ -1992,7 +1994,8 @@ class BaseModelAgent:
             inputs.num_decode_seqs = inputs.seq_length.numel()
         if dp > 1:
             # update inputs for dp
-            req_all_logits = self._requires_all_logits(
+            req_all_logits = BaseModelAgent._requires_all_logits(
+                self,
                 inputs,
                 return_logits=return_logits or return_ce_loss,
                 return_ce_loss=return_ce_loss,
