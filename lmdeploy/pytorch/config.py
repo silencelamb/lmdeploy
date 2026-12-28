@@ -4,7 +4,7 @@ import enum
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from math import gcd
+from math import ceil, gcd
 from typing import Any, Literal
 
 import torch
@@ -1118,6 +1118,8 @@ class MiscConfig(MixedPrefillConfig):
     enable_return_routed_experts: bool = False
     enable_chunked_prefill: bool = False
     memdecode_config: MemDecodeConfig = None
+    enable_prefill_delayer: bool = False
+    prefill_delayer_min_trigger_ranks: int | None = None
 
     @classmethod
     def from_engine_config(cls, engine_config: PytorchEngineConfig):
@@ -1127,6 +1129,13 @@ class MiscConfig(MixedPrefillConfig):
                                  unmasking_strategy=dllm_unmasking_strategy,
                                  denoising_steps=engine_config.dllm_denoising_steps,
                                  confidence_threshold=engine_config.dllm_confidence_threshold)
+        # Resolve once using the normalized DP topology, before distributing
+        # the gather schema and threshold to the workers.
+        dp = engine_config.dp
+        min_ranks = engine_config.prefill_delayer_min_trigger_ranks
+        if min_ranks is None:
+            ratio = engine_config.prefill_delayer_queue_min_ratio
+            min_ranks = dp if ratio is None else ceil(dp * ratio)
         misc_config = cls(
             custom_module_map=engine_config.custom_module_map,
             empty_init=engine_config.empty_init,
@@ -1140,6 +1149,9 @@ class MiscConfig(MixedPrefillConfig):
             enable_chunked_prefill=False,
             enable_mixed_prefill_decode=getattr(engine_config, 'enable_mixed_prefill_decode', False),
             max_mixed_prefill_tokens=getattr(engine_config, 'max_mixed_prefill_tokens', 0),
+            enable_prefill_delayer=(engine_config.enable_prefill_delayer and dp > 1
+                                    and engine_config.role == EngineRole.Hybrid),
+            prefill_delayer_min_trigger_ranks=max(1, min(dp, min_ranks)),
         )
         return misc_config
 

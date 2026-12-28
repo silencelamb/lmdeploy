@@ -238,6 +238,7 @@ class BatchedOutputs:
     spec_state_committed: bool = False
     # A draft cache alone cannot prove the target rolled back to the stop.
     target_state_committed: bool = False
+    dp_prefill_target_round: int | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -557,6 +558,8 @@ class BaseModelAgent:
         trust_remote_code (bool): Trust remote code
     """
 
+    _prefill_delayer_enabled = False
+
     def __init__(
         self,
         model_path: str,
@@ -601,7 +604,6 @@ class BaseModelAgent:
         self.cache_stream = torch.cuda.Stream()
 
         self.dist_ctx = dist_ctx
-        self._dp_schedule_round = 0
         self.device_ctx = device_ctx
 
         device = 'cuda'
@@ -612,6 +614,7 @@ class BaseModelAgent:
             self.dist_config,
             getattr(self.device_ctx, 'device_type', 'cuda'),
         )
+        self._init_dp_schedule()
         rank = dist_ctx.rank
 
         self.model_path = model_path
@@ -711,10 +714,23 @@ class BaseModelAgent:
         self._prev_chunk_last_logit: torch.Tensor | None = None
         self._av_decode_slots_cpu: np.ndarray | None = None
 
+    def _init_dp_schedule(self):
+        self._dp_schedule_round = 0
+        self._dp_prefill_target_round = 0
+        self._dp_pure_decode_rounds = 0
+        dp = self.dist_config.dp
+        self._prefill_delayer_enabled = bool(getattr(self.misc_config, 'enable_prefill_delayer', False)) and dp > 1
+        min_ranks = getattr(self.misc_config, 'prefill_delayer_min_trigger_ranks', None)
+        self._prefill_delayer_min_trigger_ranks = int(min_ranks or dp)
+
     def reset_runtime_state(self):
         """Discard request-local decode and chunk state after sleep cancels
         sessions."""
         _clear_dummy_cache(self)
+        # Sleep reaches this point after the DP rendezvous. Keep the shared
+        # clock monotonic, but discard any pending admission from before sleep.
+        self._dp_prefill_target_round = 0
+        self._dp_pure_decode_rounds = 0
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self._decode_block_buffer = None
         self.ssm_state_cursor = None
@@ -1157,10 +1173,12 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
-        if _envs.dp_prefill_period > 1 and self.dist_config.dp > 1:
+        if (_envs.dp_prefill_period > 1 or self._prefill_delayer_enabled) and self.dist_config.dp > 1:
             # Last nonempty collective, including when this reply only
             # reports connector progress. All-dummy polls leave it unchanged.
             output.dp_schedule_round = self._dp_schedule_round
+        if self._prefill_delayer_enabled:
+            output.dp_prefill_target_round = self._dp_prefill_target_round
         event = torch.cuda.Event()
         event.record()
         self._out_que.put_nowait((output, self._stage_decode_output(output, event)))
@@ -1175,10 +1193,39 @@ class BaseModelAgent:
         with self.agent_strategy.broadcast_next_token(next_token_ids, extra_inputs, dist_ctx) as handle:
             yield handle
 
+    def _advance_dp_schedule(self, meta: GatheredDPForwardMeta, global_is_decoding: bool,
+                             all_num_tokens: list[int], trace_admission: bool):
+        """Advance once per nonempty collective, including locally idle ranks."""
+        self._dp_schedule_round += 1
+        round_id = self._dp_schedule_round
+        if self._prefill_delayer_enabled:
+            # Each engine replicates its signals across its attention TP group.
+            attn_tp = max(1, self.dist_config.attn_tp)
+            num_waiting = int(meta.has_waiting_prefill.sum().item()) // attn_tp
+            any_must = bool(meta.must_prefill.any().item())
+            if (global_is_decoding and self._dp_prefill_target_round <= round_id and num_waiting > 0
+                    and (any_must or num_waiting >= self._prefill_delayer_min_trigger_ranks)):
+                # R+1 can already be queued. Keep the target fixed until R+2
+                # even if every engine reports another trigger on R+1.
+                self._dp_prefill_target_round = round_id + 2
+
+            self._dp_pure_decode_rounds = self._dp_pure_decode_rounds + 1 if global_is_decoding else 0
+            if trace_admission:
+                logger.debug('DP prefill delayer round=%d global_is_decoding=%s pure_decode_rounds=%d '
+                             'waiting_ranks=%d any_must=%s target_round=%d',
+                             round_id, bool(global_is_decoding), self._dp_pure_decode_rounds,
+                             num_waiting, any_must, self._dp_prefill_target_round)
+        if trace_admission and not global_is_decoding:
+            prefill = ~meta.is_dummy.bool() & ~meta.is_decoding.bool()
+            logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
+                         round_id, time.time(), int(prefill.sum()), all_num_tokens)
+
     @record_function('prepare_dp')
     async def _prepare_dp_v1(
         self,
         inputs: ModelInputs,
+        dp_has_waiting_prefill: bool = False,
+        dp_must_prefill: bool = False,
         *,
         planned_num_tokens: int | None = None,
         av: Any = None,
@@ -1216,6 +1263,8 @@ class BaseModelAgent:
                                         batch_size=batch_size,
                                         max_kv_seqlen=inputs.max_kv_seqlen,
                                         draft_num_tokens=draft_num_tokens,
+                                        has_waiting_prefill=dp_has_waiting_prefill,
+                                        must_prefill=dp_must_prefill,
                                         block_query_ready=(not is_dummy
                                                            and not self._is_prefill_input_logprobs(inputs)
                                                            and (not inputs.is_chunk or inputs.is_last_chunk)))
@@ -1250,6 +1299,7 @@ class BaseModelAgent:
                 is_spec_enabled=is_spec_enabled,
                 is_microbatch_enabled=is_microbatch_enabled,
                 is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=mixed_enabled,
+                is_prefill_delayer_enabled=self._prefill_delayer_enabled,
             ),
             world_size,
             device=device,
@@ -1260,6 +1310,7 @@ class BaseModelAgent:
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
             is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=mixed_enabled,
+            is_prefill_delayer_enabled=self._prefill_delayer_enabled,
         )
 
         # check is_decoding
@@ -1276,14 +1327,8 @@ class BaseModelAgent:
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
         trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
-        if _envs.dp_prefill_period > 1 or trace_admission:
-            # Alignment counts the same collective on every rank, including
-            # locally dummy ranks. Rank zero can also trace a baseline run.
-            self._dp_schedule_round += 1
-            if trace_admission and not global_is_decoding:
-                prefill = (~gathered_meta.is_dummy.bool() & ~gathered_meta.is_decoding.bool()).tolist()
-                logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
-                             self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
+        if _envs.dp_prefill_period > 1 or self._prefill_delayer_enabled or trace_admission:
+            self._advance_dp_schedule(gathered_meta, global_is_decoding, all_num_tokens, trace_admission)
         if global_is_decoding:
             if av is not None:
                 padding_batch_size = max(all_batch_sizes)
@@ -1820,6 +1865,8 @@ class BaseModelAgent:
         cache_inputs: CacheCheckpointInputs | None = None,
         kv_connector_metadata=None,
         _av_prefill_slots_cpu: np.ndarray | None = None,
+        dp_has_waiting_prefill: bool = False,
+        dp_must_prefill: bool = False,
     ):
         """Async forward task."""
         if getattr(self, '_bundled_update_pending', False) and (
@@ -1929,7 +1976,7 @@ class BaseModelAgent:
                     planned_num_tokens = bs + max(0, int(local_budget))
                 extra_inputs_box = [extra_inputs]
                 inputs, is_all_sleeping = await self._prepare_dp_v1(
-                    inputs,
+                    inputs, dp_has_waiting_prefill, dp_must_prefill,
                     planned_num_tokens=planned_num_tokens,
                     av=av,
                     extra_inputs_box=extra_inputs_box,
@@ -1939,7 +1986,7 @@ class BaseModelAgent:
                 extra_inputs = extra_inputs_box[0]
                 dp_handled_av = True
             else:
-                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs)
+                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, dp_has_waiting_prefill, dp_must_prefill)
             # skip dummy forward.
             if inputs is None:
                 start_kv_connector_save(self.kv_connector, connector_step)

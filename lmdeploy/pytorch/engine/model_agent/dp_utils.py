@@ -260,6 +260,8 @@ class DPForwardMeta:
     draft_num_tokens: int | None = None
     enable_microbatch: bool | None = None
     block_query_ready: bool = False
+    has_waiting_prefill: bool = False
+    must_prefill: bool = False
 
     post_cut_num_tokens: int | None = None
     num_decode_seqs: int = 0
@@ -281,10 +283,16 @@ class DPForwardMeta:
     )
     BLOCK_FIELDS: ClassVar[tuple[str, ...]] = ('block_query_ready',)
     MICRO_BATCH_FIELDS: ClassVar[tuple[str, ...]] = ('enable_microbatch', )
+    DELAYER_FIELDS: ClassVar[tuple[str, ...]] = ('has_waiting_prefill', 'must_prefill')
+
+    def __post_init__(self):
+        if self.is_dummy or self.is_sleeping:
+            self.has_waiting_prefill = self.must_prefill = False
 
     @classmethod
     def field_names(cls, *, is_spec_enabled: bool, is_microbatch_enabled: bool,
-                    is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False) -> tuple[str, ...]:
+                    is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False,
+                    is_prefill_delayer_enabled: bool = False) -> tuple[str, ...]:
         """Get the serialization schema for DP forward metadata."""
         field_names = cls.BASE_FIELDS
         if is_spec_enabled:
@@ -295,10 +303,13 @@ class DPForwardMeta:
             field_names += cls.MICRO_BATCH_FIELDS
         if is_mixed_enabled:
             field_names += cls.MIXED_FIELDS
+        if is_prefill_delayer_enabled:
+            field_names += cls.DELAYER_FIELDS
         return field_names
 
     def values(self, *, is_spec_enabled: bool, is_microbatch_enabled: bool,
-               is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False) -> list[int]:
+               is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False,
+               is_prefill_delayer_enabled: bool = False) -> list[int]:
         """Serialize local metadata for scalar all-gather."""
         raw_values = {
             'post_cut_num_tokens': self.num_tokens if self.post_cut_num_tokens is None else self.post_cut_num_tokens,
@@ -315,12 +326,16 @@ class DPForwardMeta:
             'enable_microbatch': int(self.enable_microbatch or False),
             'block_query_ready': int(self.block_query_ready),
         }
+        if is_prefill_delayer_enabled:
+            raw_values['has_waiting_prefill'] = int(self.has_waiting_prefill)
+            raw_values['must_prefill'] = int(self.must_prefill)
         return [
             raw_values[name]
             for name in self.field_names(
                 is_spec_enabled=is_spec_enabled,
                 is_microbatch_enabled=is_microbatch_enabled,
                 is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=is_mixed_enabled,
+                is_prefill_delayer_enabled=is_prefill_delayer_enabled,
             )
         ]
 
@@ -338,6 +353,8 @@ class GatheredDPForwardMeta:
     draft_num_tokens: torch.Tensor | None = None
     enable_microbatch: torch.Tensor | None = None
     block_query_ready: torch.Tensor | None = None
+    has_waiting_prefill: torch.Tensor | None = None
+    must_prefill: torch.Tensor | None = None
     post_cut_num_tokens: torch.Tensor | None = None
     num_decode_seqs: torch.Tensor | None = None
     is_mixed_batch: torch.Tensor | None = None
@@ -361,12 +378,14 @@ class GatheredDPForwardMeta:
 
     @classmethod
     def from_values(cls, values: torch.Tensor, *, is_spec_enabled: bool, is_microbatch_enabled: bool,
-                    is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False):
+                    is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False,
+                    is_prefill_delayer_enabled: bool = False):
         """Deserialize gathered scalar values into named tensors."""
         field_names = DPForwardMeta.field_names(
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
             is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=is_mixed_enabled,
+            is_prefill_delayer_enabled=is_prefill_delayer_enabled,
         )
         columns = dict(zip(field_names, values.unbind(dim=1)))
         return cls(**columns)
