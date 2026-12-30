@@ -131,6 +131,7 @@ with set_envs():
 
     # executor
     executor_backend = os.getenv('LMDEPLOY_EXECUTOR_BACKEND', None)
+    ray_local_ipc = env_to_bool('LMDEPLOY_RAY_LOCAL_IPC', True)
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)
